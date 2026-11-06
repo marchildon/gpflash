@@ -6,6 +6,11 @@ Two layers:
 - The C++ interface, re-exported from ``gpflash._core`` under its C++ names and shapes
   (``TrainingData``, ``select_hp_with_max_mll``, ``GpPosterior``, ...), where points are
   columns: ``X_ndim_ntrain_mat`` is (n_dim, n_train).
+
+Fits and queries release the GIL. The cache calls (``peek_info``, ``peek_kernel_id``, ``load_posterior``,
+``load_posterior_verified``, ``GpPosterior.save_precompute`` and the ``GaussianProcess`` methods that call them) read
+and write HDF5, which is not built thread-safe, so GpFlash runs them one at a time: a second cache call waits for the
+first, even on another file.
 """
 
 from ._core import (

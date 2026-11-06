@@ -5,12 +5,15 @@
  * Reading never creates, modifies, or removes a file -- every failure is a throw. Only save_precompute writes,
  * and it writes one file, removing nothing but its own scratch file.
  *
- * Not safe to call concurrently, reads included, even on different files; see Hdf5Store.hpp.
+ * Safe to call from several threads: each entry point holds detail::cache_mutex for its whole call, since HDF5 is not
+ * built thread-safe (Hdf5Store.hpp). A second call waits for the first, even on another file. The caller's own HDF5
+ * calls take no part in the lock and must not overlap these.
  */
 #pragma once
 
 #include <armadillo>
 #include <cstdio>  // std::remove
+#include <mutex>   // std::lock_guard
 #include <string>
 #include <utility>  // std::move
 
@@ -27,7 +30,10 @@ namespace cache {
 
 // What the file says about itself, without loading the arrays. Raises on an unreadable file, one another format
 // version wrote, or an impossible stored value; the kernel and hash checks need what only the load path is given.
-inline CacheInfo peek_info(const std::string& path) { return detail::load_cache_info(path, "peek_info"); }
+inline CacheInfo peek_info(const std::string& path) {
+    const std::lock_guard<std::mutex> cache_lock(detail::cache_mutex());
+    return detail::load_cache_info(path, "peek_info");
+}
 
 // The kernel a file was written with, so it can be loaded without naming that kernel in advance.
 inline kernel::KernelId peek_kernel_id(const std::string& path) { return peek_info(path).post_model_info.kernel_id; }
@@ -93,6 +99,7 @@ inline void save_precompute(
         const gpflash::detail::PosteriorPrecompute& post_precompute,
         const std::string& note = "",
         const bool include_variance_data = true) {
+    const std::lock_guard<std::mutex> cache_lock(detail::cache_mutex());
     detail::write_precompute_file(
             path,
             post_model_info,
@@ -167,6 +174,7 @@ inline PosteriorContents load_precompute(
         const std::string& path,
         const kernel::KernelId expected_kernel_id,
         const arma::u64* expected_input_hash_ptr = nullptr) {
+    const std::lock_guard<std::mutex> cache_lock(detail::cache_mutex());
     // The same validated header read peek_info uses, so neither can accept a file the other rejects. A NaN
     // mll or a negative hp_sig2_k throws here, in release as well as debug.
     const CacheInfo cache_info = detail::load_cache_info(path, "load_precompute");
@@ -183,6 +191,7 @@ inline PosteriorContents load_precompute_for_kernel(
         const std::string& path,
         const char* caller,
         const arma::u64* expected_input_hash_ptr = nullptr) {
+    const std::lock_guard<std::mutex> cache_lock(detail::cache_mutex());
     const CacheInfo cache_info = detail::load_cache_info(path, caller);
     PosteriorContents post_contents = detail::load_precompute_after_header(
             path, cache_info, kern_fun.kernel_id(), expected_input_hash_ptr, caller);
@@ -195,6 +204,7 @@ namespace detail {
 
 // load_precompute_for_kernel at the kernel the file names, its header read once.
 inline PosteriorContents load_precompute_for_file_kernel(const std::string& path, const char* caller) {
+    const std::lock_guard<std::mutex> cache_lock(cache_mutex());
     const CacheInfo cache_info = load_cache_info(path, caller);
     const kernel::KernelBase& kern_fun = kernel::kernel_by_id(cache_info.post_model_info.kernel_id);
     PosteriorContents post_contents = load_precompute_after_header(

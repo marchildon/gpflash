@@ -130,9 +130,13 @@ cores through OpenMP.
 ## Threads
 
 Fits and queries run in parallel with OpenMP and release the GIL, so other Python threads run
-meanwhile. `OMP_NUM_THREADS` sets the thread count. Loading two different OpenMP runtimes into
-one process, for example GpFlash's alongside another library's, can slow both down; if that
-happens, set `OMP_NUM_THREADS` or import one library at a time.
+meanwhile. The cache calls (`peek_info`, `peek_kernel_id`, `load_posterior`, `load_posterior_verified`,
+`GpPosterior.save_precompute` and the `GaussianProcess` methods that call them) read and write HDF5,
+which is not built thread-safe, so GpFlash runs them one at a time: a second cache call waits for the
+first, even on another file. `OMP_NUM_THREADS` sets the thread count. On macOS the module carries its
+own OpenMP runtime, linked in and hidden, so it loads beside another library's, such as PyTorch's.
+Two runtimes in one process can still slow each other down when both run threads at once; if that
+happens, set `OMP_NUM_THREADS`.
 
 ## Building from source
 

@@ -127,6 +127,20 @@ def test_unchecked_query_matches_checked(gp, data):
     )
 
 
+def test_unchecked_query_still_checks_dimension(gp, data):
+    # Cleared, the flag skips only the finiteness scan: the C++ query, which the wrapper's own check does not guard,
+    # still refuses points of another dimension rather than reading past the training features.
+    _, _, X_post_mat = data
+    post_opts = gpflash.PosteriorOptions()
+    post_opts.check_query_points = False
+    X_wrong_mat = np.asfortranarray(np.hstack([X_post_mat, X_post_mat]).T)
+    with pytest.raises(gpflash.InvalidInputError, match="X_ndim_npost_mat"):
+        gp.posterior().eval(X_wrong_mat, post_opts)
+    post_opts.return_mean = post_opts.return_var = False
+    with pytest.raises(gpflash.InvalidInputError, match="X_ndim_npost_mat"):
+        gp.posterior().eval(X_wrong_mat, post_opts)
+
+
 def test_hyperparameters_and_fit(gp):
     hp_val_struct = gp.hp_val_struct()
     assert hp_val_struct.hp_sig2_k > 0.0
@@ -315,3 +329,49 @@ def test_concurrent_predictions_agree(gp, data):
         thread.join()
     for result in results:
         np.testing.assert_array_equal(result, expected)
+
+
+def test_concurrent_cache_calls_agree(data, tmp_path):
+    # The GIL is released during cache calls too, which HDF5, not built thread-safe, only survives because GpFlash runs
+    # them one at a time. Without that lock this fails or crashes, how often depending on the timing.
+    X_train_mat, f_train_vec, X_post_mat = data
+    optz_opts = make_optz_opts(gpflash.KernelId.SqExp)
+    paths = [tmp_path / f"gp_{i_file}.h5" for i_file in range(4)]
+    for i_file, path in enumerate(paths):
+        gpflash.GaussianProcess(optz_opts).fit(X_train_mat, (1.0 + i_file) * f_train_vec).save_precompute(path)
+    expected = [predict_mean(gpflash.GaussianProcess.load_posterior(path), X_post_mat) for path in paths]
+    saved_gp = gpflash.GaussianProcess.load_posterior(paths[0])
+    results = [[] for _ in paths]
+    errors = []
+
+    def load(i_file):
+        for _ in range(10):
+            results[i_file].append(predict_mean(gpflash.GaussianProcess.load_posterior(paths[i_file]), X_post_mat))
+
+    def peek():
+        for _ in range(10):
+            for path in paths:
+                assert gpflash.peek_info(str(path)).n_train == X_train_mat.shape[0]
+
+    def save():
+        for _ in range(10):
+            saved_gp.save_precompute(tmp_path / "gp_saved.h5")
+
+    def run(task, *args):
+        try:
+            task(*args)
+        except Exception as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=run, args=(load, i_file)) for i_file in range(len(paths))]
+    threads += [threading.Thread(target=run, args=(peek,)), threading.Thread(target=run, args=(save,))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    for result_list, expected_mean in zip(results, expected, strict=True):
+        assert len(result_list) == 10
+        for result in result_list:
+            np.testing.assert_array_equal(result, expected_mean)
+    gpflash.load_posterior(str(tmp_path / "gp_saved.h5"))

@@ -16,15 +16,15 @@ struct PosteriorOptions {
     bool return_mean_gradient = false;
     bool return_var_gradient = false;
 
-    // Whether to check the query points' row count and finiteness, on by default. Clearing it saves a scan of
-    // n_dim values per point.
+    // Whether to check that every query coordinate is finite, on by default. Clearing it saves a scan of n_dim values
+    // per point. The row count is always checked, since a wrong one would read out of bounds.
     bool check_query_points = true;
 };
 
 namespace detail {
 
-// Whether no quantity was asked for, whatever check_query_points says. Not an error: a query then returns an empty
-// PosteriorResult, which is what every field already means when its flag is clear.
+// Whether no quantity was asked for. Not an error: a query then returns an empty PosteriorResult, which is what every
+// field already means when its flag is clear. Asked after the query points' checks, so a wrong row count still raises.
 inline bool is_empty_request(const PosteriorOptions& post_opts) {
     return !post_opts.return_mean && !post_opts.return_var && !post_opts.return_mean_gradient
             && !post_opts.return_var_gradient;

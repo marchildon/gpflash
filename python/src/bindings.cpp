@@ -7,7 +7,8 @@
  *
  * Array fields are converted on every get and set, so they are values, not views: assign a whole array to change
  * one. A query's points are read in place when they are already float64 and column-major, which the transpose of a
- * C-ordered (n_points, n_dim) array is. Every computation releases the GIL so other Python threads run meanwhile.
+ * C-ordered (n_points, n_dim) array is. Every computation releases the GIL so other Python threads run meanwhile;
+ * cache saves and loads still run one at a time, on the C++ cache's lock, since HDF5 is not built thread-safe.
  *
  * Serial only: the module is built without GPFLASH_HAVE_MPI, so a fit runs on the calling process. MPI stays with
  * the C++ library.

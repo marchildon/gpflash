@@ -39,9 +39,13 @@ namespace detail {
 // ── Validation ───────────────────────────────────────────────────────────────
 
 // The query points, before any of them reaches the kernel. A point of another dimension would read past the training
-// features, and a non-finite one has no distance to them, so a stationary kernel would return its far-field answer.
+// features, so its row count is always checked; a non-finite one has no distance to them, so a stationary kernel would
+// return its far-field answer, and that scan is skipped when the caller clears check_query_points.
 inline void check_post_points(
-        const arma::mat& X_ndim_npost_mat, const PosteriorPrecompute& post_precompute, const char* field_name) {
+        const arma::mat& X_ndim_npost_mat,
+        const PosteriorPrecompute& post_precompute,
+        const PosteriorOptions& post_opts,
+        const char* field_name) {
     const char* caller = "GpPosterior::eval";
     check_mat_n_rows(
             X_ndim_npost_mat,
@@ -49,7 +53,7 @@ inline void check_post_points(
             field_name,
             caller,
             "One row per input dimension the posterior was built with.");
-    check_all_finite_vals(X_ndim_npost_mat, field_name, caller);
+    if (post_opts.check_query_points) check_all_finite_vals(X_ndim_npost_mat, field_name, caller);
 }
 
 // What the options alone cannot say: whether this precompute can serve them.
@@ -69,8 +73,7 @@ inline PosteriorResult eval_precompute(
         const PosteriorPrecompute& post_precompute,
         const arma::vec& x_post_vec,
         const PosteriorOptions& post_opts) {
-    // Skipped only when the caller vouches for the points; see PosteriorOptions::check_query_points.
-    if (post_opts.check_query_points) check_post_points(x_post_vec, post_precompute, "x_post_vec");
+    check_post_points(x_post_vec, post_precompute, post_opts, "x_post_vec");
     // Nothing asked for, nothing to build.
     if (is_empty_request(post_opts)) return PosteriorResult{};
     check_posterior_request(post_opts, post_precompute);
@@ -165,7 +168,7 @@ inline PosteriorResult eval_precompute(
         const PosteriorPrecompute& post_precompute,
         const arma::mat& X_ndim_npost_mat,
         const PosteriorOptions& post_opts) {
-    if (post_opts.check_query_points) check_post_points(X_ndim_npost_mat, post_precompute, "X_ndim_npost_mat");
+    check_post_points(X_ndim_npost_mat, post_precompute, post_opts, "X_ndim_npost_mat");
     // Nothing asked for, nothing to build.
     if (is_empty_request(post_opts)) return PosteriorResult{};
     check_posterior_request(post_opts, post_precompute);

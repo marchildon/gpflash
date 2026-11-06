@@ -6,8 +6,9 @@
  * HDF5 error dump. Added on top: exceptions naming the array and file, an existence probe, a read straight into
  * caller memory, an atomic replace, and strings as byte arrays.
  *
- * Not safe to call concurrently: HDF5 is linked without --enable-threadsafe, so its global state makes two
- * simultaneous calls unsafe even to different files.
+ * HDF5 is linked without --enable-threadsafe, so its global state makes two simultaneous calls unsafe even to
+ * different files. The cache's entry points (PosteriorCache.hpp) therefore each hold cache_mutex for their whole call;
+ * these primitives take no lock of their own.
  */
 #pragma once
 
@@ -21,6 +22,7 @@
 #include <algorithm>  // std::find
 #include <cstdio>     // std::rename, std::remove
 #include <fstream>    // has_file
+#include <mutex>      // cache_mutex
 #include <string>
 #include <vector>  // list_open_files
 
@@ -42,6 +44,14 @@ constexpr const char* store_file_extension = ".h5";
 inline bool has_file(const std::string& path) { return std::ifstream(path.c_str(), std::ios::binary).good(); }
 
 namespace detail {
+
+// The one lock every cache entry point holds, so that two threads' cache calls run one after the other. One whole call,
+// not each array: a failed save closes every file opened since its start, which must not include another thread's. A
+// function-local static, so one lock per program, or per shared library on platforms that keep their symbols apart.
+inline std::mutex& cache_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
 
 // Every failure in the cache, named for the function that raised it. One type for all of them, so a caller can
 // tell a rejected file from an unrelated exception such as a failed allocation.

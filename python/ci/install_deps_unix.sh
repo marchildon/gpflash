@@ -6,7 +6,8 @@
 #
 #   Linux: OpenBLAS (LAPACK in C, so no libgfortran), HDF5 and Armadillo, built into the prefix.
 #   macOS: Accelerate for BLAS/LAPACK; HDF5 and Armadillo built into the prefix, as on Linux; Homebrew's libomp, the
-#          one library taken as installed. delocate bundles HDF5 and libomp.
+#          one library taken as installed, whose libomp.a the module links statically (python/CMakeLists.txt).
+#          delocate bundles HDF5.
 #
 # Usage: GPFLASH_DEPS_PREFIX=<dir> bash install_deps_unix.sh. The prefix goes on CMAKE_PREFIX_PATH for the wheel build.
 set -euo pipefail

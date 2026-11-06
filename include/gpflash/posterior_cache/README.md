@@ -38,7 +38,9 @@ The package `README.md` shows the calls. `load_posterior(path)` checks the file 
 it whenever they are in hand. A prediction-only build has `load_posterior` alone. To replace a file, save over it.
 The format layer itself is `save_precompute` and `load_precompute` in `PosteriorCache.hpp`.
 
-No two cache calls, reads or saves, may run at once, even on different files: HDF5 is linked without thread safety.
+HDF5 is linked without thread safety, so the cache calls hold one process-wide lock for their whole run: two threads
+may call them at once, and the second waits for the first, even on another file. The lock covers GpFlash's calls only;
+the caller's own HDF5 use must not overlap them.
 
 ## When errors are raised
 

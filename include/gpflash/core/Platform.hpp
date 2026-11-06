@@ -21,7 +21,8 @@
 
 // ── Vector math (GCC, glibc, x86-64) ─────────────────────────────────────────
 // glibc declares its SIMD exp, log, pow, sin and cos only under __FAST_MATH__; without them GCC cannot vectorize the
-// kernel loops. Needs -fno-math-errno. GPFLASH_NO_VECTOR_MATH keeps the scalar versions.
+// kernel loops. Needs -fno-math-errno. The declarations are global, so they cover every call to these five functions
+// in a file that includes a GpFlash header, the caller's own included. GPFLASH_NO_VECTOR_MATH keeps the scalar ones.
 #include <cmath>
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__GLIBC__) && !defined(__FAST_MATH__) \
         && !defined(GPFLASH_NO_VECTOR_MATH)

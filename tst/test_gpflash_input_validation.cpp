@@ -813,8 +813,8 @@ bool test_public_entry_points(const char* name) {
 // Asserts a posterior query rejects a point of the wrong dimension or with a non-finite coordinate, naming the
 // argument, in both the single-point and the batch call. Unchecked, the first reads past the training features and
 // the second returns the far-field answer, which looks valid. With PosteriorOptions::check_query_points cleared, a
-// valid point gives the same result and a non-finite one is not rejected by name; a wrong dimension is not tried,
-// since unchecked it reads out of bounds.
+// valid point gives the same result and a non-finite one is not rejected by name, but a wrong dimension still is,
+// even when no quantity is asked for.
 bool test_post_points(const char* name) {
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = make_points(3, 10);
@@ -876,19 +876,34 @@ bool test_post_points(const char* name) {
     const auto eval_mat_unchecked = [&] { posterior.eval(X_inf_mat, post_opts_unchecked); };
     const bool unchecked_skipped = !rejects_naming("x_post_vec", eval_vec_unchecked)
             && !rejects_naming("X_ndim_npost_mat", eval_mat_unchecked);
+    gpflash::PosteriorOptions empty_opts_unchecked = post_opts_unchecked;
+    empty_opts_unchecked.return_mean = false;
+    empty_opts_unchecked.return_var = false;
+    const bool unchecked_dimension_rejected = rejects_naming(
+                                                      "x_post_vec",
+                                                      [&] {
+                                                          posterior.eval(arma::vec{0.2, 0.4}, post_opts_unchecked);
+                                                      })
+            && rejects_naming("X_ndim_npost_mat", [&] { posterior.eval(make_points(4, 4), post_opts_unchecked); })
+            && rejects_naming("X_ndim_npost_mat", [&] { posterior.eval(make_points(2, 4), empty_opts_unchecked); });
 
     char detail[kDetailLen];
     std::snprintf(
             detail,
             sizeof(detail),
-            "good %d  dimension rejected %d  non-finite rejected %d  unchecked same %d  unchecked skipped %d",
+            "good %d  dimension rejected %d  non-finite rejected %d  unchecked same %d  unchecked skipped %d  "
+            "unchecked dimension rejected %d",
             static_cast<int>(good_ok),
             static_cast<int>(dimension_rejected),
             static_cast<int>(non_finite_rejected),
             static_cast<int>(unchecked_same),
-            static_cast<int>(unchecked_skipped));
+            static_cast<int>(unchecked_skipped),
+            static_cast<int>(unchecked_dimension_rejected));
     return report(
-            name, good_ok && dimension_rejected && non_finite_rejected && unchecked_same && unchecked_skipped, detail);
+            name,
+            good_ok && dimension_rejected && non_finite_rejected && unchecked_same && unchecked_skipped
+                    && unchecked_dimension_rejected,
+            detail);
 }
 
 // Asserts each matrix's bound method is one of the enum's methods.

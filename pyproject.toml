@@ -96,7 +96,7 @@ environment = { CMAKE_PREFIX_PATH = "/opt/gpflash_deps", BLA_VENDOR = "OpenBLAS"
 
 [tool.cibuildwheel.macos]
 before-all = "bash {project}/python/ci/install_deps_unix.sh"
-# MACOSX_DEPLOYMENT_TARGET is set per runner by the workflow, to match the Homebrew libraries delocate bundles.
+# MACOSX_DEPLOYMENT_TARGET is set per runner by the workflow, to match Homebrew's libomp, which the module links in.
 environment = { CMAKE_PREFIX_PATH = "/tmp/gpflash_deps", CMAKE_ARGS = "-DOpenMP_ROOT=$(brew --prefix libomp)" }
 
 [tool.cibuildwheel.windows]

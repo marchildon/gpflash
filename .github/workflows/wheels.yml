@@ -72,8 +72,8 @@ jobs:
           key: windows-deps-${{ hashFiles('python/ci/install_deps_windows.ps1') }}
       - uses: pypa/cibuildwheel@v4.2.1
         env:
-          # The oldest macOS the wheel runs on. It must not be older than the Homebrew libraries delocate bundles,
-          # which are built for the runner's own macOS.
+          # The oldest macOS the wheel runs on. It must not be older than Homebrew's libomp, which the module links
+          # statically and which is built for the runner's own macOS.
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_deployment_target }}
       - name: Check Windows libraries
         id: windows_deps_check

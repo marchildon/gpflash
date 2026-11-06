@@ -3,6 +3,25 @@
 Every release of GpFlash and what it changed. Version numbers follow
 [semantic versioning](https://semver.org); before 1.0, a minor release may change the interface.
 
+## 0.3.1 (2026-11-05)
+
+### Fixed
+
+- The cache calls (`peek_info`, `peek_kernel_id`, `save_precompute`, `load_posterior`, `load_posterior_verified` and
+  the `load_precompute` functions) may run on several threads at once: they hold one process-wide lock, so a second
+  call waits for the first, even on another file. HDF5 is not built thread-safe, and two calls that overlapped,
+  as Python threads could since the bindings release the GIL, could crash or corrupt its state.
+- A query checks its points' row count even with `PosteriorOptions::check_query_points` cleared, which now skips only
+  the finiteness check. Before, clearing it let a point of the wrong dimension read out of bounds. A query that asks
+  for nothing now raises on a wrong row count too, rather than returning an empty result.
+- **Python:** the macOS wheel links the OpenMP runtime statically and exports only the module's entry point, so it
+  runs in a process that has imported PyTorch, which loads its own copy of the runtime.
+
+### Changed
+
+- The README and `core/Platform.hpp` say that GpFlash's declarations of glibc's vector `exp`, `log`, `pow`, `sin` and
+  `cos` apply to every call to them in a file that includes a GpFlash header, the caller's own included.
+
 ## 0.3.0 (2026-10-18)
 
 ### Changed

@@ -161,11 +161,13 @@ class GaussianProcess:
         The flags and their defaults are C++'s PosteriorOptions; a quantity not asked for is None in the
         result. The variance costs O(n_train^2) per point against O(n_train) for the mean, so pass
         return_var=False when only the mean is needed, and for a posterior saved without variance data.
-        check_query_points=False skips the check of the points' dimension and finiteness, for speed.
+        check_query_points=False skips the check that the points are finite, for speed; their dimension is
+        always checked.
         """
         posterior = self._fitted_posterior()
         X_post_points_mat = _as_points_mat(X_post_mat, "X_post_mat")
         n_dim = X_post_points_mat.shape[1]
+        # C++ checks this too, whatever check_query_points says; here for a message in this (n_post, n_dim) layout.
         if n_dim != posterior.n_dim():
             raise _core.InvalidInputError(
                 f"X_post_mat has {n_dim} columns; the model was fitted in {posterior.n_dim()} dimensions."

@@ -340,9 +340,10 @@ the first three rows, or an Armadillo configured otherwise, at compile time (`li
 Compile as C++14 or later with OpenMP enabled, and add:
 
 - `-funroll-loops`: faster batch posterior evaluation.
-- `-fno-math-errno`: with GCC on x86-64 Linux, lets the kernels' `exp`, `log`, `pow`, `sin` and `cos` vectorize. The
-  vectorized functions can differ from the scalar ones in the last bits; define `GPFLASH_NO_VECTOR_MATH` to keep the
-  scalar ones.
+- `-fno-math-errno`: with GCC on x86-64 Linux, lets the kernels' `exp`, `log`, `pow`, `sin` and `cos` vectorize.
+  GpFlash declares glibc's vector versions of these five functions, so they also apply to your own calls to them in
+  any file that includes a GpFlash header. The vectorized functions can differ from the scalar ones in the last bits;
+  define `GPFLASH_NO_VECTOR_MATH` to keep the scalar ones everywhere.
 
 Do not use `-ffast-math` or `-Ofast`: they fold `std::isfinite` to true, which disables the input validation, and
 `core/Platform.hpp` rejects them.

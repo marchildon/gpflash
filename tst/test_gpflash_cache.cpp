@@ -23,8 +23,8 @@
 //  17) bound_method_round_trip     non-default eig_max bound methods survive a save and a resave
 //  18) summary_reports_mean_model_constant  to_summary_string puts every field on its own line, the mean model
 //                                  constant, the variance data and the symmetry kind in each state
-//  19) failed_save_removes_scratch_file  a save that fails part way through raises and leaves neither the .tmp nor
-//                                  the destination behind
+//  19) failed_save_removes_scratch_file  a save that fails part way through raises, leaves neither the .tmp nor
+//                                  the destination behind, and closes its own files but not the caller's
 //  20) default_cache_path_names_kernel_and_shape  the default file name, bare and after a directory either way
 //  21) header_slot_layout_is_pinned  every slot sits at its literal position, a header written slot by slot reads
 //                                  back with every field in its own slot, and every declared slot is visited
@@ -37,15 +37,18 @@
 //  25) disagreeing_parts_are_rejected  a mirror and the header's symmetry, the header's counts and the arrays', or a
 //                                  per-point vector or the packed factor and n_train, that disagree are refused, as
 //                                  is a packed factor the header promises and the file lacks
+//  26) concurrent_cache_calls      loads, peeks and a save on several threads at once give what serial calls give
 //
 // Every stored array is derived from the fit, so the file carries an input hash. load_posterior skips that
 // check, for when the raw dataset is gone; load_posterior_verified makes it.
+#include <algorithm>  // std::all_of
 #include <armadillo>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 #if !defined(_WIN32)
 #include <sys/resource.h>  // setrlimit, the file-size limit that fails a save part way through
@@ -874,8 +877,9 @@ bool test_save_refuses_foreign_destination() {
 }
 
 // -----------------------------------------------------------------------
-// Test 19: a save whose writes fail part way through must raise, remove its .tmp scratch file and leave no file open.
-// A file-size limit of half the full file lets the header arrays through and fails a later array. Skipped on
+// Test 19: a save whose writes fail part way through must raise, remove its .tmp scratch file and leave none of its
+// own files open, while a file the caller held open before the save stays open. A file-size limit of half the full
+// file lets the header arrays through and fails a later array. Skipped on
 // Windows, which has no such limit, and on HDF5 1.10 (GPFLASH_HDF5_CLOSES_AFTER_FAILED_WRITE).
 #if !defined(_WIN32) && GPFLASH_HDF5_CLOSES_AFTER_FAILED_WRITE
 bool test_failed_save_removes_scratch_file() {
@@ -886,6 +890,9 @@ bool test_failed_save_removes_scratch_file() {
     posterior.save_precompute(path);
     const std::streamsize full_file_size = gpf_fs::file_size(path);
     gpf_fs::remove(path);
+    // Before the size limit, so the limit does not fail its create.
+    const std::string caller_path = "test_cache_failed_save_caller.h5";
+    const hid_t caller_file_id = H5Fcreate(caller_path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
 
     // Ignored, so a write past the limit fails with EFBIG instead of ending the process.
     const auto previous_handler = std::signal(SIGXFSZ, SIG_IGN);
@@ -900,20 +907,24 @@ bool test_failed_save_removes_scratch_file() {
 
     const bool scratch_removed = !std::ifstream(temp_path).good();
     const bool destination_absent = !std::ifstream(path).good();
-    const bool files_closed = H5Fget_obj_count(H5F_OBJ_ALL, H5F_OBJ_FILE) == 0;
+    const bool caller_file_kept = caller_file_id >= 0 && H5Iis_valid(caller_file_id) > 0;
+    const bool files_closed = H5Fget_obj_count(H5F_OBJ_ALL, H5F_OBJ_FILE) == 1;  // the caller's alone
+    if (caller_file_kept) H5Fclose(caller_file_id);
+    gpf_fs::remove(caller_path);
     gpf_fs::remove(temp_path);
     gpf_fs::remove(path);
 
-    const bool pass = raised && scratch_removed && destination_absent && files_closed;
+    const bool pass = raised && scratch_removed && destination_absent && files_closed && caller_file_kept;
     char detail[gpflash_test::kDetailLen];
     std::snprintf(
             detail,
             sizeof(detail),
-            "raised %d  scratch_removed %d  destination_absent %d  files_closed %d",
+            "raised %d  scratch_removed %d  destination_absent %d  files_closed %d  caller_file_kept %d",
             raised ? 1 : 0,
             scratch_removed ? 1 : 0,
             destination_absent ? 1 : 0,
-            files_closed ? 1 : 0);
+            files_closed ? 1 : 0,
+            caller_file_kept ? 1 : 0);
     report("failed_save_removes_scratch_file", pass, detail);
 
     return pass;
@@ -1490,6 +1501,85 @@ bool test_disagreeing_parts_are_rejected() {
     return pass;
 }
 
+// Test 26: HDF5 is not built thread-safe, so the cache entry points serialize on one lock. Each loader thread reloads
+// its own file and checks its predictions against a serial load's, while one thread peeks at every file and another
+// saves a further one. Without the lock this fails or crashes, how often depending on the timing.
+bool test_concurrent_cache_calls() {
+    const int n_file = 4, n_repeat = 10;
+    const FitInputs fit_inputs = make_fit_inputs();
+    const int n_train = static_cast<int>(fit_inputs.train_data.X_ndim_ntrain_mat.n_cols);
+    const arma::mat X_post_mat = fit_inputs.train_data.X_ndim_ntrain_mat.cols(0, 4) + 0.1;
+    std::vector<std::string> path_vec;
+    std::vector<arma::vec> mean_serial_vec;
+    for (int i_file = 0; i_file < n_file; ++i_file) {
+        FitInputs file_inputs = make_fit_inputs();
+        file_inputs.hp_val_struct.hp_sig2_k = 1.0 + i_file;  // a different posterior per file
+        path_vec.push_back("test_cache_concurrent_" + std::to_string(i_file) + ".h5");
+        make_posterior(file_inputs.train_data, file_inputs.hp_val_struct, file_inputs.model_opts)
+                .save_precompute(path_vec.back());
+        mean_serial_vec.push_back(load_posterior(path_vec.back()).eval(X_post_mat).mean_post_vec);
+    }
+    const GpPosterior posterior_saved =
+            make_posterior(fit_inputs.train_data, fit_inputs.hp_val_struct, fit_inputs.model_opts);
+    const std::string save_path = "test_cache_concurrent_save.h5";
+
+    // One flag per thread, char rather than bool so the threads write separate elements.
+    std::vector<char> load_ok_vec(n_file, 1);
+    char peek_ok = 1, save_ok = 1;
+    std::vector<std::thread> thread_vec;
+    for (int i_file = 0; i_file < n_file; ++i_file)
+        thread_vec.emplace_back([&, i_file] {
+            try {
+                for (int i_repeat = 0; i_repeat < n_repeat; ++i_repeat)
+                    if (!arma::approx_equal(
+                                load_posterior(path_vec[i_file]).eval(X_post_mat).mean_post_vec,
+                                mean_serial_vec[i_file],
+                                "absdiff",
+                                0.0))
+                        load_ok_vec[i_file] = 0;
+            } catch (...) {
+                load_ok_vec[i_file] = 0;
+            }
+        });
+    thread_vec.emplace_back([&] {
+        try {
+            for (int i_repeat = 0; i_repeat < n_repeat; ++i_repeat)
+                for (const std::string& path : path_vec)
+                    if (cache::peek_info(path).n_train != n_train) peek_ok = 0;
+        } catch (...) {
+            peek_ok = 0;
+        }
+    });
+    thread_vec.emplace_back([&] {
+        try {
+            for (int i_repeat = 0; i_repeat < n_repeat; ++i_repeat) posterior_saved.save_precompute(save_path);
+        } catch (...) {
+            save_ok = 0;
+        }
+    });
+    for (std::thread& thread : thread_vec) thread.join();
+
+    const bool loads_match = std::all_of(load_ok_vec.begin(), load_ok_vec.end(), [](const char ok) { return ok != 0; });
+    const bool saved_loads = !throws([&] { load_posterior(save_path); });
+    const bool files_closed = H5Fget_obj_count(H5F_OBJ_ALL, H5F_OBJ_FILE) == 0;
+    for (const std::string& path : path_vec) gpf_fs::remove(path);
+    gpf_fs::remove(save_path);
+
+    const bool pass = loads_match && peek_ok != 0 && save_ok != 0 && saved_loads && files_closed;
+    char detail[gpflash_test::kDetailLen];
+    std::snprintf(
+            detail,
+            sizeof(detail),
+            "loads_match %d  peeks %d  saves %d  saved_loads %d  files_closed %d",
+            loads_match ? 1 : 0,
+            peek_ok != 0 ? 1 : 0,
+            save_ok != 0 ? 1 : 0,
+            saved_loads ? 1 : 0,
+            files_closed ? 1 : 0);
+    report("concurrent_cache_calls", pass, detail);
+    return pass;
+}
+
 }  // namespace
 
 int main() {
@@ -1530,6 +1620,7 @@ int main() {
     ok &= test_summary_written_at_is_utc_or_unknown();
     ok &= test_factor_stored_packed();
     ok &= test_disagreeing_parts_are_rejected();
+    ok &= test_concurrent_cache_calls();
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
 
     return ok ? 0 : 1;
