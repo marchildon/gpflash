@@ -1,5 +1,9 @@
 """The binding layer: names, enums, struct fields, array conversion and error mapping."""
 
+import copy
+import threading
+import time
+
 import numpy as np
 import pytest
 
@@ -22,6 +26,7 @@ def test_enums_are_native():
         gpflash.NumericalOptzAlgorithm,
         gpflash.OptzStopReason,
         gpflash.SymmetryKind,
+        gpflash.HpPriorKind,
     ):
         assert issubclass(enum_type, enum.Enum)
     assert gpflash.KernelId["SqExp"] is gpflash.KernelId.SqExp
@@ -37,6 +42,26 @@ def test_structs_print_their_fields():
     train_data = gpflash.TrainingData()
     train_data.X_ndim_ntrain_mat = np.ones((3, 7))
     assert repr(train_data) == "TrainingData(n_dim=3, n_train=7, sig2_f_val=0.0)"
+
+
+def test_structs_copy():
+    # copy.deepcopy goes through the C++ copy constructor, so an object holding one copies whole; the copy is
+    # independent of the original.
+    optz_opts = gpflash.OptzOptions()
+    optz_opts.hp_gamma_prior.kind = gpflash.HpPriorKind.LogNormal
+    optz_opts.hp_gamma_prior.ln_mean = 0.5
+    optz_copy = copy.deepcopy(optz_opts)
+    optz_copy.max_evals = optz_opts.max_evals + 1
+    assert optz_copy.hp_gamma_prior.ln_mean == 0.5 and optz_opts.max_evals != optz_copy.max_evals
+    structs = (
+        gpflash.HpVal(),
+        gpflash.ModelOptions(),
+        gpflash.TrainingData(),
+        gpflash.PosteriorOptions(),
+        gpflash.PosteriorBuildOptions(),
+    )
+    for struct in structs:
+        assert type(copy.copy(struct)) is type(struct) and type(copy.deepcopy(struct)) is type(struct)
 
 
 def test_kernel_names_round_trip():
@@ -67,9 +92,28 @@ def test_defaults_match_cpp():
     optz_opts = gpflash.OptzOptions()
     assert not optz_opts.use_multistart
     assert optz_opts.numerical_optz_algorithm == gpflash.NumericalOptzAlgorithm.Sqp
+    assert optz_opts.hp_gamma_prior.kind == gpflash.HpPriorKind.None_
     hp_val_struct = gpflash.HpVal()
     assert hp_val_struct.hp_sig2_k < 0.0
     assert hp_val_struct.hp_gamma_vec.shape == (0,)
+
+
+def test_fit_with_prior_reports_the_log_prior():
+    # A fit with a prior reports it, in the summary too, and a bad prior raises InvalidInputError.
+    rng = np.random.default_rng(0)
+    train_data = gpflash.TrainingData()
+    train_data.X_ndim_ntrain_mat = rng.uniform(size=(2, 20))
+    train_data.f_val_train_vec = np.sin(3.0 * train_data.X_ndim_ntrain_mat[0])
+    train_data.sig2_f_val = -1.0
+    optz_opts = gpflash.OptzOptions()
+    optz_opts.hp_sig2_f_val_prior.kind = gpflash.HpPriorKind.LogNormal
+    optz_opts.hp_sig2_f_val_prior.ln_mean = -4.0
+    mll_optz_result = gpflash.select_hp_with_max_mll(train_data, optz_opts)
+    assert mll_optz_result.has_hp_prior()
+    assert "ln prior" in mll_optz_result.to_summary_string()
+    optz_opts.hp_sig2_f_val_prior.ln_stddev = 0.0
+    with pytest.raises(gpflash.InvalidInputError, match=r"hp_sig2_f_val_prior\.ln_stddev"):
+        gpflash.select_hp_with_max_mll(train_data, optz_opts)
 
 
 def test_array_fields_round_trip_and_are_copies():
@@ -112,7 +156,7 @@ def test_copy_constructor_is_independent():
 def test_invalid_hyperparameters_raise_invalid_input():
     train_data = gpflash.TrainingData()
     train_data.X_ndim_ntrain_mat = np.random.default_rng(0).random((2, 5))
-    train_data.f_train_vec = np.zeros(5)
+    train_data.f_val_train_vec = np.zeros(5)
     hp_val_struct = gpflash.HpVal()
     hp_val_struct.hp_gamma_vec = [1.0]  # n_dim is 2
     with pytest.raises(gpflash.InvalidInputError, match="hp_gamma_vec"):
@@ -124,3 +168,58 @@ def test_exception_hierarchy():
     assert issubclass(gpflash.NumericalFailureError, ArithmeticError)
     assert issubclass(gpflash.NotImplementedFeatureError, NotImplementedError)
     assert _core.InvalidInputError is gpflash.InvalidInputError
+
+
+def test_queries_during_inplace_conditioning():
+    # Queries release the GIL; conditioning in place takes the posterior lock exclusively, so a concurrent query sees
+    # the posterior between two conditionings, never mid-change.
+    rng = np.random.default_rng(3)
+    n_train, n_cond, n_obs, n_reader = 200, 10, 5, 4
+
+    def make_data(n_point):
+        train_data = gpflash.TrainingData()
+        train_data.X_ndim_ntrain_mat = rng.random((2, n_point))
+        train_data.f_val_train_vec = rng.random(n_point)
+        train_data.sig2_f_val = 0.01
+        return train_data
+
+    hp_val_struct = gpflash.HpVal()
+    hp_val_struct.hp_gamma_vec = [1.5, 1.5]
+    hp_val_struct.hp_sig2_k = 0.8
+    post_build_opts = gpflash.PosteriorBuildOptions()
+    post_build_opts.n_post_cond_obs_max = n_cond * n_obs
+    posterior = gpflash.make_posterior(make_data(n_train), hp_val_struct, gpflash.ModelOptions(), post_build_opts)
+    X_post_mat = rng.random((2, 100))
+    obs_list = [make_data(n_obs) for _ in range(n_cond)]
+
+    # Every state the readers may see, from copies conditioned the same way.
+    expected = [posterior.eval(X_post_mat).var_post_vec]
+    stage = posterior
+    for obs_data in obs_list:
+        stage = stage.condition_on_observations(obs_data, keep_base_posterior=True)
+        expected.append(stage.eval(X_post_mat).var_post_vec)
+
+    done = threading.Event()
+    n_bad, n_read = [0] * n_reader, [0] * n_reader
+
+    def reader(i_thread):
+        while not done.is_set():
+            n_read[i_thread] += 1
+            try:
+                var_vec = posterior.eval(X_post_mat).var_post_vec
+                n_bad[i_thread] += not any(np.allclose(var_vec, exp, rtol=1e-12, atol=0.0) for exp in expected)
+            except (gpflash.InvalidInputError, RuntimeError):  # a size check that read the posterior mid-change
+                n_bad[i_thread] += 1
+
+    threads = [threading.Thread(target=reader, args=(i,)) for i in range(n_reader)]
+    for thread in threads:
+        thread.start()
+    while min(n_read) == 0:  # every reader querying, so the conditionings overlap their queries
+        time.sleep(1e-4)
+    for obs_data in obs_list:
+        posterior.condition_on_observations(obs_data)
+    done.set()
+    for thread in threads:
+        thread.join()
+    assert posterior.n_cond_obs() == n_cond * n_obs and n_bad == [0] * n_reader
+    np.testing.assert_allclose(posterior.eval(X_post_mat).var_post_vec, expected[-1], rtol=1e-12, atol=0.0)

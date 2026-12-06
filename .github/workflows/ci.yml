@@ -1,8 +1,10 @@
-# Builds the C++ library and runs its tests (ctest) on Linux and macOS, after every push to main.
+# The C++ and Python tests, after every push to main, weekly (weekly.yml), and on request (workflow_dispatch):
 #
-# Linux installs everything the tests can use, so it runs the full suite: the formatting check with clang-format 15,
-# ruff's check of the Python files, and the MPI optimizer test with MPICH. macOS runs the rest, with Apple clang and Homebrew's libraries, as the README's
-# macOS build does. A manual run (workflow_dispatch) tests any branch on request.
+# - Linux (GCC): every C++ test, with the clang-format and ruff checks and the MPI test.
+# - Linux (GCC), reduced: the same without the posterior cache or HDF5, with Armadillo's bounds checks, and with one
+#   version of each SIMD loop.
+# - macOS (Apple clang): the C++ tests, without the MPI test or the clang-format check.
+# - Python (Linux): the package built from source with torch, so gpflash.torch's tests run, which the wheels skip.
 name: CI
 
 on:
@@ -24,8 +26,13 @@ jobs:
         include:
           - name: Linux (GCC)
             os: ubuntu-24.04
+            cmake_args: ""
+          - name: Linux (GCC), reduced
+            os: ubuntu-24.04
+            cmake_args: -DGPFLASH_USE_HDF5=OFF -DGPFLASH_ARMA_NO_DEBUG=OFF -DCMAKE_CXX_FLAGS=-DGPFLASH_NO_SIMD_CLONES
           - name: macOS (Apple clang)
             os: macos-15
+            cmake_args: ""
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -50,7 +57,7 @@ jobs:
 
       - name: Configure (Linux)
         if: runner.os == 'Linux'
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
 
       # The MPI test runs on Linux only: the macOS runner has too few cores for its 4 processes.
       - name: Configure (macOS)
@@ -58,7 +65,31 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOpenMP_ROOT="$(brew --prefix libomp)" -DGPFLASH_BUILD_MPI_TEST=OFF
 
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --parallel 4
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+  python_torch:
+    name: Python with torch (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-python@v6.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install the libraries the module links
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libarmadillo-dev libopenblas-dev libhdf5-dev libnlopt-cxx-dev
+
+      # The CPU build of torch: a fraction of the default download, and the tests need no GPU.
+      - name: Install the package and torch
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install ".[test]"
+
+      - name: Test
+        run: pytest python/tests

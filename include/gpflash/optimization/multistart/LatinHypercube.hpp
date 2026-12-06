@@ -58,7 +58,7 @@ inline void shuffle_portable(std::vector<int>& permutation_vec, std::mt19937_64&
 //
 // One pass over each column, which is the whole cost: O(n_sample n_dim_sample) with one permutation buffer reused.
 // The axis loop is the outer one so the writes run down a column, Armadillo being column-major.
-inline arma::mat build_latin_hypercube_unit_cube(const int n_sample, const int n_dim_sample, std::mt19937_64& rng) {
+inline arma::mat calc_latin_hypercube_unit_cube_mat(const int n_sample, const int n_dim_sample, std::mt19937_64& rng) {
     arma::mat unit_cube_mat(n_sample, n_dim_sample);
 
     std::vector<int> permutation_vec(static_cast<std::size_t>(n_sample));

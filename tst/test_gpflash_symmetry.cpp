@@ -21,9 +21,11 @@
 #include "gpflash/optimization/HpOptimizer.hpp"
 #include "gpflash/posterior_build/PosteriorBuild.hpp"  // make_posterior, load_posterior_verified
 #include "gpflash/posterior_cache/CacheInputHash.hpp"  // calc_posterior_input_hash
-#include "gpflash/posterior_cache/PosteriorCache.hpp"  // peek_info
 #include "gpflash/posterior_eval/GpPosterior.hpp"
 #include "gpflash/training/EvalMllDispatch.hpp"
+#if GPFLASH_HAVE_POSTERIOR_CACHE
+#include "gpflash/posterior_cache/PosteriorCache.hpp"  // peek_info
+#endif
 
 using gpflash_test::draw_uniform_vec;
 using gpflash_test::kDetailLen;
@@ -40,6 +42,26 @@ namespace {
 
 // Seeds each test's own std::mt19937_64, so its data depends neither on the Armadillo version nor on test order.
 constexpr std::uint64_t kDataSeed = 57;
+
+// fill_symmetry_kmat_lower_tri into a matrix of its own, returned.
+arma::mat calc_symmetry_kmat_lower(
+        const gpflash::kernel::KernelBase& kern_fun,
+        const arma::mat& Ydot_nfeature_ntrain_mat,
+        const gpflash::SymmetrySpec& symmetry_spec,
+        const double* hp_kern_extra_ptr,
+        arma::vec& ydot_train_sq_norm_vec_out,
+        arma::vec* kern_common_rdot_mirror_packed_vec_out) {
+    arma::mat K_sym_mat_lower;
+    gpflash::detail::fill_symmetry_kmat_lower_tri(
+            kern_fun,
+            Ydot_nfeature_ntrain_mat,
+            symmetry_spec,
+            hp_kern_extra_ptr,
+            ydot_train_sq_norm_vec_out,
+            kern_common_rdot_mirror_packed_vec_out,
+            K_sym_mat_lower);
+    return K_sym_mat_lower;
+}
 
 // One cosine-free closed form, the squared exponential on a scaled squared distance.
 double calc_sq_exp(const double rdot_sq_norm) { return std::exp(-0.5 * rdot_sq_norm); }
@@ -141,7 +163,7 @@ bool test_kmat_vs_closed_form(const char* name, const bool is_even_symmetry, con
     const double parity_sign = is_even_symmetry ? 1.0 : -1.0;
 
     arma::vec ydot_train_sq_norm_vec, kern_common_rdot_mirror_packed_vec;
-    const arma::mat K_sym_mat_lower = gpflash::detail::build_symmetry_kmat_lower_tri(
+    const arma::mat K_sym_mat_lower = calc_symmetry_kmat_lower(
             gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::SqExp),
             Ydot_nfeature_ntrain_mat,
             symmetry_spec,
@@ -213,7 +235,7 @@ bool test_sq_norms_are_the_points(const char* name) {
     symmetry_spec.mirror_sign_vec = arma::vec{-1.0, 1.0, 1.0, -1.0};  // two flipped, two preserved
 
     arma::vec ydot_train_sq_norm_vec;
-    const arma::mat K_sym_mat_lower = gpflash::detail::build_symmetry_kmat_lower_tri(
+    const arma::mat K_sym_mat_lower = calc_symmetry_kmat_lower(
             gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::SqExp),
             Ydot_nfeature_ntrain_mat,
             symmetry_spec,
@@ -283,7 +305,7 @@ bool test_rejects_degenerate_spec(const char* name) {
 //
 // Every piece of the two-term gradient has to be right at once: the mirrored pair pass reading the packed factor,
 // its h taken at x_il - s_l x_jl, the varying diagonal the sum creates, and the nugget's own two-term derivative.
-// Differencing the MLL value, a separate code path from the gradient, makes it independent. n_train > n_dim keeps
+// Differencing the MLL value, a separate code path from the MLL gradient, makes it independent. n_train > n_dim keeps
 // the nugget load-bearing, and n_train > PERF_GRAD_MIN_PAIR_PER_DIM n_dim sends the early columns down the
 // pair-inner loop and the late ones down the dimension-inner loop.
 bool test_mll_hp_grad_vs_fd(
@@ -294,17 +316,17 @@ bool test_mll_hp_grad_vs_fd(
     const int n_dim = 3, n_train = 20;
     const arma::mat X_ndim_ntrain_mat = make_points(n_dim, n_train);
     std::mt19937_64 rng(kDataSeed);
-    const arma::vec f_train_vec = draw_uniform_vec(rng, n_train, 2.0, 3.0);
+    const arma::vec f_val_train_vec = draw_uniform_vec(rng, n_train, 2.0, 3.0);
     const arma::vec hp_gamma_vec = make_hp_gamma_vec(n_dim);
     const arma::vec hp_kern_extra_vec = make_hp_kern_extra_vec(kernel_id, n_dim);
-    const gpflash::TrainingData train_data{X_ndim_ntrain_mat, f_train_vec, sig2_f_val};
+    const gpflash::TrainingData train_data{X_ndim_ntrain_mat, f_val_train_vec, sig2_f_val};
     gpflash::ModelOptions model_opts;
     model_opts.kernel_id = kernel_id;
-    model_opts.cond_max = 1.0e4;
+    model_opts.cond_max = 1.0e3;
     model_opts.symmetry_spec.mirror_sign_vec = arma::vec{1.0, -1.0, -1.0};
     model_opts.symmetry_spec.is_even_symmetry = is_even_symmetry;
-    // The constant is even, so the odd model fits x_1, the flipped dimension's odd power, instead. One weight each,
-    // which leaves no neglected mean model term in the gradient at this cond_max.
+    // The constant is even, so the odd model fits x_1, a flipped dimension's odd power, instead. One weight each,
+    // which leaves no neglected mean model term in the MLL gradient at this cond_max.
     if (!is_even_symmetry) {
         model_opts.has_mean_model_constant = false;
         model_opts.mean_model_degree_vec = arma::uvec{0, 1, 0};
@@ -312,13 +334,12 @@ bool test_mll_hp_grad_vs_fd(
     const double parity_sign = is_even_symmetry ? 1.0 : -1.0;
     const bool is_noise_free = gpflash::detail::classify_noise_request(sig2_f_val) == gpflash::NoiseRequest::NoiseFree;
     const double hp_sig2_k = is_noise_free ? 1.0 : 2.3;
-    // Several periods across these points curve the periodic MLL enough that the objective step's truncation error
-    // exceeds the tolerance. A central difference's error goes as the step squared, so a tenth of the step clears it.
+    // Several periods across these points curve the periodic MLL enough that the step's truncation error exceeds the
+    // tolerance, and a tenth of the step clears it.
     const bool is_periodic = kernel_id == gpflash::kernel::KernelId::Periodic;
-    const double fd_step = is_periodic ? 0.1 * kFdStepObj : kFdStepObj;
-    const double tol_fd = is_periodic ? gpflash_test::kTolFdObjOsc : kTolFdObj;
+    const double fd_step = is_periodic ? 0.1 * gpflash_test::kFdStepGrad : gpflash_test::kFdStepGrad;
 
-    // hp_gamma then the extras, the order the gradient returns them in.
+    // hp_gamma then the extras, the order the MLL gradient returns them in.
     const arma::vec hp_vec = arma::join_cols(hp_gamma_vec, hp_kern_extra_vec);
     const auto mll_at_hp = [&](const arma::vec& hp_at_vec, const bool eval_grad) {
         gpflash::HpVal hp_val_struct;
@@ -332,17 +353,11 @@ bool test_mll_hp_grad_vs_fd(
             mll_result.mll_hp_grad_struct.d_mll_d_hp_gamma_vec,
             mll_result.mll_hp_grad_struct.d_mll_d_hp_kern_extra_vec);
 
-    double worst = 0.0;
-    for (arma::uword i_hp = 0; i_hp < hp_vec.n_elem; ++i_hp) {
-        arma::vec hp_plus_vec = hp_vec, hp_minus_vec = hp_vec;
-        hp_plus_vec(i_hp) += fd_step;
-        hp_minus_vec(i_hp) -= fd_step;
-        const double mll_plus = mll_at_hp(hp_plus_vec, /*eval_grad=*/false).mll;
-        const double mll_minus = mll_at_hp(hp_minus_vec, /*eval_grad=*/false).mll;
-        const double grad_fd = (mll_plus - mll_minus) / (2.0 * fd_step);
-        const double grad_err = std::fabs(d_mll_d_hp_vec(i_hp) - grad_fd) / std::max(std::fabs(grad_fd), kFdScaleFloor);
-        worst = std::max(worst, grad_err);
-    }
+    // One ratio over every entry: an entry near zero would otherwise turn rounding into a large relative error.
+    const double worst = gpflash_test::rel_err(
+            d_mll_d_hp_vec, gpflash_test::calc_fd4_grad_vec(hp_vec, fd_step, [&](const arma::vec& hp_at_vec) {
+                return mll_at_hp(hp_at_vec, /*eval_grad=*/false).mll;
+            }));
 
     char detail[kDetailLen];
     std::snprintf(
@@ -353,7 +368,7 @@ bool test_mll_hp_grad_vs_fd(
             sig2_f_val,
             static_cast<int>(hp_vec.n_elem),
             worst);
-    return report(name, worst < tol_fd, detail);
+    return report(name, worst < gpflash_test::kTolFdGrad, detail);
 }
 
 // Asserts the posterior mean and variance against a dense reference built from the two-term kernel.
@@ -366,7 +381,7 @@ bool test_posterior_vs_dense_reference(
     const int n_dim = 3, n_train = 13, n_post = 5;
     const arma::mat X_ndim_ntrain_mat = make_points(n_dim, n_train);
     std::mt19937_64 rng(kDataSeed);
-    const arma::vec f_train_vec = draw_uniform_vec(rng, n_train, 1.5, 2.5);
+    const arma::vec f_val_train_vec = draw_uniform_vec(rng, n_train, 1.5, 2.5);
     const arma::vec hp_gamma_vec = make_hp_gamma_vec(n_dim);
     // Query 0 lies on the mirror plane, where an odd model is zero.
     arma::mat X_ndim_npost_mat = 0.35 + 0.3 * make_points(n_dim, n_post);
@@ -376,7 +391,7 @@ bool test_posterior_vs_dense_reference(
     const arma::vec hp_kern_extra_vec = make_hp_kern_extra_vec(kernel_id, n_dim);
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = X_ndim_ntrain_mat;
-    train_data.f_train_vec = f_train_vec;
+    train_data.f_val_train_vec = f_val_train_vec;
     train_data.sig2_f_val = sig2_f_val;
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = hp_gamma_vec;
@@ -387,7 +402,8 @@ bool test_posterior_vs_dense_reference(
     model_opts.cond_max = 1.0e6;
     model_opts.symmetry_spec.mirror_sign_vec = mirror_sign_vec;
     model_opts.symmetry_spec.is_even_symmetry = is_even_symmetry;
-    // One weight each: the constant for the even model, and x_1, the flipped dimension's odd power, for the odd one.
+    // One mean model weight each: the even model's constant, and the odd model's x_1, the flipped dimension's odd
+    // power.
     if (!is_even_symmetry) {
         model_opts.has_mean_model_constant = false;
         model_opts.mean_model_degree_vec = arma::uvec{0, 1, 0};
@@ -414,9 +430,10 @@ bool test_posterior_vs_dense_reference(
             K_sym_mat(i_row, i_col) = calc_kern_sym(X_ndim_ntrain_mat.col(i_row), X_ndim_ntrain_mat.col(i_col));
 
     // The library conditions K_sym through its preconditioned nugget, so the reference reproduces that nugget
-    // from the same Gershgorin bound rather than assuming none.
-    const arma::vec precon_scale_vec = arma::sqrt(K_sym_mat.diag());
+    // from the same Gershgorin bound rather than assuming none. A varying diagonal is preconditioned with its noise.
     arma::mat K_corr_mat = K_sym_mat;
+    K_corr_mat.diag() += sig2_f_val / hp_sig2_k;
+    const arma::vec precon_scale_vec = arma::sqrt(K_corr_mat.diag());
     K_corr_mat.each_col() /= precon_scale_vec;
     K_corr_mat.each_row() /= precon_scale_vec.t();
     double max_abs_row_sum = 0.0;
@@ -431,13 +448,14 @@ bool test_posterior_vs_dense_reference(
     arma::mat Sigma_mat = hp_sig2_k * K_sym_mat;
     Sigma_mat.diag() += hp_sig2_k * eta * arma::square(precon_scale_vec) + sig2_f_val;
     const arma::mat Sigma_inv_mat = arma::inv_sympd(Sigma_mat);
-    // The one weight by generalized least squares.
+    // The one mean model weight by generalized least squares.
     arma::vec basis_train_vec(n_train);
     for (int i_train = 0; i_train < n_train; ++i_train)
         basis_train_vec(i_train) = calc_basis_val(X_ndim_ntrain_mat.col(i_train));
     const arma::vec lin_sol_basis_vec = Sigma_inv_mat * basis_train_vec;
-    const double hp_beta = arma::dot(lin_sol_basis_vec, f_train_vec) / arma::dot(lin_sol_basis_vec, basis_train_vec);
-    const arma::vec lin_sol_vec = Sigma_inv_mat * (f_train_vec - hp_beta * basis_train_vec);
+    const double hp_beta =
+            arma::dot(lin_sol_basis_vec, f_val_train_vec) / arma::dot(lin_sol_basis_vec, basis_train_vec);
+    const arma::vec lin_sol_vec = Sigma_inv_mat * (f_val_train_vec - hp_beta * basis_train_vec);
 
     const double cond_sigma = arma::cond(Sigma_mat);
     const double tol_post = std::max(kTolAltPath, 1.0e2 * cond_sigma * arma::datum::eps);
@@ -500,6 +518,7 @@ bool test_posterior_vs_dense_reference(
             detail);
 }
 
+#if GPFLASH_HAVE_POSTERIOR_CACHE
 // A symmetry posterior survives a save and a load: every query field comes back bit for bit, the file records the
 // parity, and a verified load refuses the same inputs without the mirror. The mirror and the parity are both part of
 // the input hash, so neither can be dropped from a request and still match.
@@ -508,7 +527,7 @@ bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId ker
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = make_points(n_dim, n_train);
     std::mt19937_64 rng(kDataSeed);
-    train_data.f_train_vec = draw_uniform_vec(rng, n_train, 1.5, 2.5);
+    train_data.f_val_train_vec = draw_uniform_vec(rng, n_train, 1.5, 2.5);
     train_data.sig2_f_val = 0.02;
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = make_hp_gamma_vec(n_dim);
@@ -518,7 +537,7 @@ bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId ker
     model_opts.kernel_id = kernel_id;
     model_opts.symmetry_spec.mirror_sign_vec = {1.0, -1.0, 1.0};
     model_opts.symmetry_spec.is_even_symmetry = is_even_symmetry;
-    // The odd model's one weight is on x_1, the flipped dimension's odd power.
+    // The odd model's one mean model weight is on x_1, the flipped dimension's odd power.
     if (!is_even_symmetry) {
         model_opts.has_mean_model_constant = false;
         model_opts.mean_model_degree_vec = arma::uvec{0, 1, 0};
@@ -559,11 +578,22 @@ bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId ker
     gpflash::ModelOptions model_opts_other_parity = model_opts;
     model_opts_other_parity.symmetry_spec.is_even_symmetry = !is_even_symmetry;
     const gpflash::mean::MeanModel mean_model = posterior.mean_model();
-    const bool parity_hashed =
-            gpflash::cache::calc_posterior_input_hash(
-                    kernel_id, mean_model, train_data, hp_val_struct, model_opts, train_data.sig2_f_val)
+    const bool parity_hashed = gpflash::cache::calc_posterior_input_hash(
+                                       kernel_id,
+                                       mean_model,
+                                       train_data,
+                                       hp_val_struct,
+                                       model_opts,
+                                       /*n_post_cond_obs_max=*/0,
+                                       train_data.sig2_f_val)
             != gpflash::cache::calc_posterior_input_hash(
-                    kernel_id, mean_model, train_data, hp_val_struct, model_opts_other_parity, train_data.sig2_f_val);
+                                       kernel_id,
+                                       mean_model,
+                                       train_data,
+                                       hp_val_struct,
+                                       model_opts_other_parity,
+                                       /*n_post_cond_obs_max=*/0,
+                                       train_data.sig2_f_val);
 
     // Without a mirror the parity is never read, so it must not reach the hash either: a request that drops the mirror
     // but keeps the flag has to match a file fitted without symmetry. Flipped from model_opts_no_mirror's own flag,
@@ -571,16 +601,22 @@ bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId ker
     gpflash::ModelOptions model_opts_no_mirror_flag_flipped = model_opts_no_mirror;
     model_opts_no_mirror_flag_flipped.symmetry_spec.is_even_symmetry =
             !model_opts_no_mirror.symmetry_spec.is_even_symmetry;
-    const bool parity_unread_without_mirror =
-            gpflash::cache::calc_posterior_input_hash(
-                    kernel_id, mean_model, train_data, hp_val_struct, model_opts_no_mirror, train_data.sig2_f_val)
+    const bool parity_unread_without_mirror = gpflash::cache::calc_posterior_input_hash(
+                                                      kernel_id,
+                                                      mean_model,
+                                                      train_data,
+                                                      hp_val_struct,
+                                                      model_opts_no_mirror,
+                                                      /*n_post_cond_obs_max=*/0,
+                                                      train_data.sig2_f_val)
             == gpflash::cache::calc_posterior_input_hash(
-                    kernel_id,
-                    mean_model,
-                    train_data,
-                    hp_val_struct,
-                    model_opts_no_mirror_flag_flipped,
-                    train_data.sig2_f_val);
+                                                      kernel_id,
+                                                      mean_model,
+                                                      train_data,
+                                                      hp_val_struct,
+                                                      model_opts_no_mirror_flag_flipped,
+                                                      /*n_post_cond_obs_max=*/0,
+                                                      train_data.sig2_f_val);
     const gpflash::cache::SymmetryKind expected_symmetry_kind =
             is_even_symmetry ? gpflash::cache::SymmetryKind::Even : gpflash::cache::SymmetryKind::Odd;
     char detail[kDetailLen];
@@ -600,11 +636,19 @@ bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId ker
                     && no_mirror_refused && parity_hashed && parity_unread_without_mirror,
             detail);
 }
+#else
+bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId kernel_id, const bool is_even_symmetry) {
+    (void)kernel_id;
+    (void)is_even_symmetry;
+    std::printf("  %-42s SKIPPED  no posterior cache in this build\n", name);
+    return true;
+}
+#endif
 
 // Asserts the posterior mean and variance input-space gradients against central differences of the values.
 //
-// Differencing the value path, which the gradient shares nothing with beyond the precompute, is what makes this
-// independent. The mirrored term is the target on both counts: its h is taken at x'_l - s_l x_il, so a sign
+// Differencing the value path, which the posterior gradient shares nothing with beyond the precompute, is what makes
+// this independent. The mirrored term is the target on both counts: its h is taken at x'_l - s_l x_il, so a sign
 // dropped or applied to the wrong operand shows in the preserved and flipped dimensions differently, and the
 // variance carries the extra mirrored prior term 4 parity_sign c^(rdot) hp_gamma_l ydot'_l, which a base kernel's
 // constant diagonal does not have at all. A query point off the mirror plane keeps both non-zero.
@@ -613,11 +657,11 @@ bool test_posterior_grad_vs_fd(
     const int n_dim = 3, n_train = 13, n_post = 4;
     const arma::mat X_ndim_ntrain_mat = make_points(n_dim, n_train);
     std::mt19937_64 rng(kDataSeed);
-    const arma::vec f_train_vec = draw_uniform_vec(rng, n_train, 1.5, 2.5);
+    const arma::vec f_val_train_vec = draw_uniform_vec(rng, n_train, 1.5, 2.5);
     const arma::vec hp_gamma_vec = make_hp_gamma_vec(n_dim);
     const arma::mat X_ndim_npost_mat = 0.4 + 0.3 * make_points(n_dim, n_post);
 
-    const gpflash::TrainingData train_data{X_ndim_ntrain_mat, f_train_vec, /*sig2_f_val=*/0.02};
+    const gpflash::TrainingData train_data{X_ndim_ntrain_mat, f_val_train_vec, /*sig2_f_val=*/0.02};
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = hp_gamma_vec;
     hp_val_struct.hp_kern_extra_vec = make_hp_kern_extra_vec(kernel_id, n_dim);
@@ -636,13 +680,11 @@ bool test_posterior_grad_vs_fd(
         model_opts.mean_model_degree_vec = arma::uvec{0, 1, 1};
     }
     const double parity_sign = is_even_symmetry ? 1.0 : -1.0;
-    // Several periods across these points curve the periodic posterior enough that the objective step's truncation
-    // error exceeds the tolerance, and Matern52's does too. A central difference's error goes as the step squared, so
-    // a tenth of the step clears it.
-    const bool is_periodic = kernel_id == gpflash::kernel::KernelId::Periodic;
-    const bool uses_short_fd_step = is_periodic || kernel_id == gpflash::kernel::KernelId::Matern52;
-    const double fd_step = uses_short_fd_step ? 0.1 * kFdStepObj : kFdStepObj;
-    const double tol_fd = is_periodic ? gpflash_test::kTolFdObjOsc : kTolFdObj;
+    // These posteriors curve enough that the objective step's truncation error comes within a few times the
+    // tolerance; a central difference's error goes as the step squared, so a tenth of the step clears it. The errors
+    // are measured against the largest derivative, the scale of a difference's rounding, since entries near zero
+    // would otherwise turn that rounding into a large relative error.
+    const double fd_step = 0.1 * kFdStepObj;
     const auto posterior = gpflash::make_posterior(train_data, hp_val_struct, model_opts);
 
     gpflash::PosteriorOptions grad_opts;
@@ -655,7 +697,8 @@ bool test_posterior_grad_vs_fd(
     val_opts.return_var = true;
     const auto eval_val_at = [&](const arma::vec& x_at_vec) { return posterior.eval(x_at_vec, val_opts); };
 
-    double worst_mean_grad = 0.0, worst_var_grad = 0.0, worst_single_grad = 0.0;
+    double max_abs_mean_err = 0.0, max_abs_var_err = 0.0, max_abs_d_mean = 0.0, max_abs_d_var = 0.0;
+    double worst_single_grad = 0.0;
     for (int i_post = 0; i_post < n_post; ++i_post) {
         const arma::vec x_post_vec = X_ndim_npost_mat.col(i_post);
         const auto single_result = posterior.eval(x_post_vec, grad_opts);
@@ -671,10 +714,10 @@ bool test_posterior_grad_vs_fd(
 
             const double d_mean = batch_result.d_mean_post_d_x_post_ndim_npost_mat(i_dim, i_post);
             const double d_var = batch_result.d_var_post_d_x_post_ndim_npost_mat(i_dim, i_post);
-            worst_mean_grad = std::max(
-                    worst_mean_grad, std::fabs(d_mean - d_mean_fd) / std::max(std::fabs(d_mean_fd), kFdScaleFloor));
-            worst_var_grad = std::max(
-                    worst_var_grad, std::fabs(d_var - d_var_fd) / std::max(std::fabs(d_var_fd), kFdScaleFloor));
+            max_abs_mean_err = std::max(max_abs_mean_err, std::fabs(d_mean - d_mean_fd));
+            max_abs_var_err = std::max(max_abs_var_err, std::fabs(d_var - d_var_fd));
+            max_abs_d_mean = std::max(max_abs_d_mean, std::fabs(d_mean_fd));
+            max_abs_d_var = std::max(max_abs_d_var, std::fabs(d_var_fd));
 
             // The single-query path is a separate implementation, so it must agree with the batch one.
             worst_single_grad = std::max(
@@ -683,6 +726,9 @@ bool test_posterior_grad_vs_fd(
                     worst_single_grad, std::fabs(single_result.d_var_post_d_x_post_ndim_npost_mat(i_dim, 0) - d_var));
         }
     }
+
+    const double worst_mean_grad = max_abs_mean_err / std::max(max_abs_d_mean, kFdScaleFloor);
+    const double worst_var_grad = max_abs_var_err / std::max(max_abs_d_var, kFdScaleFloor);
 
     char detail[kDetailLen];
     std::snprintf(
@@ -694,7 +740,8 @@ bool test_posterior_grad_vs_fd(
             worst_var_grad,
             worst_single_grad);
 
-    return report(name, worst_mean_grad < tol_fd && worst_var_grad < tol_fd && worst_single_grad < kTolAltPath, detail);
+    return report(
+            name, worst_mean_grad < kTolFdObj && worst_var_grad < kTolFdObj && worst_single_grad < kTolAltPath, detail);
 }
 
 // A fit runs end to end with a mirror set, and the hyperparameters it returns reproduce the marginal log
@@ -707,12 +754,12 @@ bool test_fit_end_to_end(const char* name) {
     const int n_dim = 2, n_train = 40;
     arma::mat X_ndim_ntrain_mat = make_points(n_dim, n_train);
     // A function that is even about the second axis, which is the mirror the fit is given.
-    arma::vec f_train_vec(n_train);
+    arma::vec f_val_train_vec(n_train);
     for (int i_train = 0; i_train < n_train; ++i_train)
-        f_train_vec(i_train) = std::cos(1.3 * X_ndim_ntrain_mat(0, i_train))
+        f_val_train_vec(i_train) = std::cos(1.3 * X_ndim_ntrain_mat(0, i_train))
                 + X_ndim_ntrain_mat(1, i_train) * X_ndim_ntrain_mat(1, i_train);
 
-    const gpflash::TrainingData train_data{X_ndim_ntrain_mat, f_train_vec, /*sig2_f_val=*/0.0};
+    const gpflash::TrainingData train_data{X_ndim_ntrain_mat, f_val_train_vec, /*sig2_f_val=*/0.0};
     gpflash::OptzOptions optz_opts;
     optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::Matern52;
     optz_opts.model_options.symmetry_spec.mirror_sign_vec = arma::vec{1.0, -1.0};
@@ -929,7 +976,7 @@ bool test_kmat_diag_rounding_to_zero_fails_numerically(const char* name) {
     bool raised_numerical_failure = false;
     try {
         arma::vec ydot_train_sq_norm_vec;
-        gpflash::detail::build_symmetry_kmat_lower_tri(
+        calc_symmetry_kmat_lower(
                 gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::SqExp),
                 Ydot_nfeature_ntrain_mat,
                 symmetry_spec,

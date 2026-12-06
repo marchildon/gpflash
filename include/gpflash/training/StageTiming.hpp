@@ -25,7 +25,7 @@ namespace detail {
 //
 // Nothing resets these between evaluations, so a field the latest evaluation did not write still holds what
 // an earlier one left there. Read them straight after the evaluation you mean, and read the two gradient
-// fields only when that evaluation asked for a gradient -- otherwise they are a previous gradient's numbers,
+// fields only when that evaluation asked for the MLL gradient -- otherwise they are a previous one's numbers,
 // not zeros.
 struct TimeStages {
     double kern_assembly_s = 0;
@@ -44,12 +44,7 @@ inline TimeStages& time_stages() {
 }  // namespace detail
 }  // namespace gpflash
 // BEGIN starts the clock; each MARK closes one stage and starts the next. MARK's argument is the name of a
-// TimeStages field above, pasted straight into a member access -- which is why a call site reads
-// GPFLASH_STAGE_MARK(chol_s) with no such variable in scope, and why the names stay lower_snake_case like
-// the members they are rather than taking the macro's own uppercase.
-//
-// duration<double> is a duration in seconds -- its default ratio is 1 -- so .count() lands in the unit the
-// fields are named for.
+// TimeStages field, pasted into a member access, hence lower case. duration<double> counts seconds.
 #define GPFLASH_STAGE_BEGIN() (gpflash::detail::time_stages().stage_start = std::chrono::steady_clock::now())
 #define GPFLASH_STAGE_MARK(field)                                                                                  \
     do {                                                                                                           \

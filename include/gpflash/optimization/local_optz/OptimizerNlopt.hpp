@@ -1,6 +1,6 @@
 /**
  * OptimizerNlopt.hpp -- the only file in GpFlash that knows about NLopt. Everything else in optimization/ is
- * written against LocalObjective and LocalOptzResult, so another optimizer is a new file providing
+ * written against ObjectiveFun and LocalOptzResult, so another optimizer is a new file providing
  * run_local_optz() against those same types.
  */
 #pragma once
@@ -16,7 +16,7 @@
 
 #include "gpflash/core/Errors.hpp"                              // ErrorNumericalFailure, ErrorNotImplemented
 #include "gpflash/core/Platform.hpp"                            // GPFLASH_CHECK
-#include "gpflash/optimization/local_optz/LocalOptzResult.hpp"  // LocalObjective, LocalOptzResult, OptzStopReason
+#include "gpflash/optimization/local_optz/LocalOptzResult.hpp"  // ObjectiveFun, LocalOptzResult, OptzStopReason
 #include "gpflash/optimization/search_space/OptzOptions.hpp"    // NumericalOptzAlgorithm
 
 namespace gpflash {
@@ -72,20 +72,20 @@ inline const char* to_optz_algorithm_name(const NumericalOptzAlgorithm numerical
 // What travels through NLopt's void* into the callback. The exception slot exists because NLopt flattens every
 // exception into a bare std::runtime_error("nlopt failure"), so an error must travel out of band to keep its type.
 struct NloptCallbackPayload {
-    const LocalObjective* neg_mll_objective;  // non-owning; the solve below outlives the callback
-    std::exception_ptr pending_error;         // the objective's own failure, held until the solve unwinds
+    const ObjectiveFun* objective_fun;  // non-owning; the solve below outlives the callback
+    std::exception_ptr pending_error;   // the objective's own failure, held until the solve unwinds
 };
 
 // NLopt's C `func` callback, whose parameters carry NLopt's own names rather than the package's, so the signature
-// can be read against its documentation. `x` is a no-copy view over NLopt's buffer; the gradient cannot be, since
-// the objective fills a fresh vector that is then copied into NLopt's.
+// can be read against its documentation. `x` is a no-copy view over NLopt's buffer; the objective's gradient cannot be,
+// since the objective fills a fresh vector that is then copied into NLopt's.
 inline double calc_objective_for_nlopt(const unsigned n, const double* x, double* grad, void* data) {
     NloptCallbackPayload& payload = *static_cast<NloptCallbackPayload*>(data);
     const arma::vec x_vec(const_cast<double*>(x), n, /*copy_aux_mem=*/false, /*strict=*/true);
     try {
         if (grad) {
             arma::vec grad_vec;
-            const double objective_val = (*payload.neg_mll_objective)(x_vec, &grad_vec);
+            const double objective_val = (*payload.objective_fun)(x_vec, &grad_vec);
             // The objective fills this, so an under-filled vector would be read past its allocation: ARMA_NO_DEBUG
             // removes the bounds check that would otherwise catch it.
             check_vec_len(grad_vec, n, "grad_vec", "calc_objective_for_nlopt", "The objective must fill every entry.");
@@ -93,7 +93,7 @@ inline double calc_objective_for_nlopt(const unsigned n, const double* x, double
 
             return objective_val;
         }
-        return (*payload.neg_mll_objective)(x_vec, nullptr);
+        return (*payload.objective_fun)(x_vec, nullptr);
     } catch (...) {
         // Recorded before NLopt flattens it, then rethrown so the search stops rather than spending the rest of
         // its evaluation budget.
@@ -102,22 +102,22 @@ inline double calc_objective_for_nlopt(const unsigned n, const double* x, double
     }
 }
 
-// Minimize `neg_mll_objective` from `ln_hp_init_vec` inside [lb_vec, ub_vec], which NLopt enforces as native bound
+// Minimize `objective_fun` from `ln_hp_init_vec` inside [lb_vec, ub_vec], which NLopt enforces as native bound
 // constraints, reading +/-inf as "no bound". Convergence is by relative step and relative objective change.
 //
 // Fills every LocalOptzResult field, so its postcondition runs here.
 inline LocalOptzResult run_local_optz(
-        const LocalObjective& neg_mll_objective,
+        const ObjectiveFun& objective_fun,
         const arma::vec& ln_hp_init_vec,
         const arma::vec& lb_vec,
         const arma::vec& ub_vec,
         const OptzOptions& optz_opts) {
-    // At least one, since the layout sizes the vector from a validated n_dim.
+    // At least one: check_optz_options refuses a fit with nothing to search.
     const unsigned n_hp_optz = static_cast<unsigned>(ln_hp_init_vec.n_elem);
     LocalOptzResult local_optz_result;
 
     nlopt::opt opt(to_nlopt_algorithm(optz_opts.numerical_optz_algorithm), n_hp_optz);
-    NloptCallbackPayload payload{&neg_mll_objective, nullptr};
+    NloptCallbackPayload payload{&objective_fun, nullptr};
     opt.set_min_objective(&calc_objective_for_nlopt, &payload);
     opt.set_lower_bounds(std::vector<double>(lb_vec.begin(), lb_vec.end()));
     opt.set_upper_bounds(std::vector<double>(ub_vec.begin(), ub_vec.end()));

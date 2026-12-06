@@ -3,50 +3,44 @@
  *
  * KernelMatrix.hpp's three steps, rectangular:
  *
- *   1) fill_inner_prod_vec for a single query, fill_inner_prod_mat for a batch.
+ *   1) fill_mat_vec_prod for a single query, fill_inner_prod_mat for a batch.
  *   2) The kernel's calc_kern_input_inplace turns each into the single scalar it reads.
  *   3) Its calc_kern_val_inplace overwrites that with the kernel value.
  *
- * The single-query path runs all three on one buffer; the batch path fuses steps 1 and 2 into one
- * fill_sq_dist_mat or fill_inner_prod_mat.
+ * All three run on one buffer. The batch path runs steps 2 and 3 one query column at a time, each column one pass
+ * while it is in cache, and over the threads for a large batch.
  */
 #pragma once
 
 #include <armadillo>
 #include <cstddef>
 
-#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, GPFLASH_BLAS_SKINNY_GEMV_IS_SLOW
+#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, PERF_OMP_MIN_N_POST_ELEM
 #include "gpflash/kernels/KernelBase.hpp"            // kernel::KernelBase
-#include "gpflash/linear_algebra/InnerProducts.hpp"  // fill_inner_prod_vec, fill_inner_prod_vec_simd
+#include "gpflash/linear_algebra/InnerProducts.hpp"  // fill_mat_vec_prod, fill_inner_prod_mat
 
 namespace gpflash {
 namespace detail {
 
 /**
- * The n_train training points against one query: entry i_train = k(train column i_train, ydot_post_vec). Returned
- * by value like build_post_mat below; only the optional c^(rdot) is an out-param, in both.
+ * k_* for one query: entry i = k(training point i, ydot_post_vec). The training points are one per row
+ * (PosteriorPrecompute::Ydot_ntrain_nfeature_mat), so the inner products are one matrix-vector product. As in
+ * calc_cross_kern_mat below, only the optional c^(rdot) is an out-param.
  */
-inline arma::vec build_post_vec(
+inline arma::vec calc_cross_kern_vec(
         const kernel::KernelBase& kern_fun,
-        const arma::mat& Ydot_nfeature_ntrain_mat,
+        const arma::mat& Ydot_ntrain_nfeature_mat,
         const arma::vec& ydot_train_sq_norm_vec,
         const arma::vec& ydot_post_vec,
         const double ydot_post_sq_norm,
         const double* hp_kern_extra_ptr,
         arma::vec* kern_common_rdot_post_vec_out) {
-    const int n_train = static_cast<int>(Ydot_nfeature_ntrain_mat.n_cols);
+    const int n_train = static_cast<int>(Ydot_ntrain_nfeature_mat.n_rows);
 
-    // One query makes this a transposed tall-narrow DGEMV, which some BLAS scale super-linearly. The two calls
-    // below compute the same product; Platform.hpp selects between them, and the batch overload needs no such
-    // choice because DGEMM has no equivalent pathology. Both size the output themselves, so the products land
-    // in the returned vector and the two steps after this overwrite them in place.
-    arma::vec k_post_vec;
-#if GPFLASH_BLAS_SKINNY_GEMV_IS_SLOW
-    fill_inner_prod_vec_simd(Ydot_nfeature_ntrain_mat, ydot_post_vec, /*scale_factor=*/1.0, k_post_vec);
-#else
-    fill_inner_prod_vec(Ydot_nfeature_ntrain_mat, ydot_post_vec, /*scale_factor=*/1.0, k_post_vec);
-#endif
+    // The two steps below overwrite the inner products in place.
+    arma::vec k_post_vec(static_cast<arma::uword>(n_train), arma::fill::none);
     double* GPFLASH_RESTRICT k_post_ptr = k_post_vec.memptr();
+    fill_mat_vec_prod(Ydot_ntrain_nfeature_mat, ydot_post_vec.memptr(), k_post_ptr);
 
     double* kern_common_rdot_post_ptr = nullptr;
     if (kern_common_rdot_post_vec_out) {
@@ -69,7 +63,7 @@ inline arma::vec build_post_vec(
  * The n_train training points against n_post queries: entry (i_train, i_post) = k(train column i_train, post
  * column i_post). One DGEMM covers every inner product, so this needs no platform split.
  */
-inline arma::mat build_post_mat(
+inline arma::mat calc_cross_kern_mat(
         const kernel::KernelBase& kern_fun,
         const arma::mat& Ydot_nfeature_ntrain_mat,
         const arma::vec& ydot_train_sq_norm_vec,
@@ -80,31 +74,35 @@ inline arma::mat build_post_mat(
     const int n_train = static_cast<int>(Ydot_nfeature_ntrain_mat.n_cols);
     const int n_post = static_cast<int>(Ydot_nfeature_npost_mat.n_cols);
 
-    // The scalar this kernel reads, a matrix at a time. Its family decides which, so a non-stationary kernel
-    // skips the two axis adds a squared distance needs.
-    arma::mat kern_input_ntrain_npost_mat;
-    kern_fun.fill_kern_input_post_mat(
-            Ydot_nfeature_ntrain_mat,
-            ydot_train_sq_norm_vec,
-            Ydot_nfeature_npost_mat,
-            ydot_post_sq_norm_vec,
-            kern_input_ntrain_npost_mat);
+    arma::mat K_ntrain_npost_mat;
+    fill_inner_prod_mat(Ydot_nfeature_ntrain_mat, Ydot_nfeature_npost_mat, /*scale_factor=*/1.0, K_ntrain_npost_mat);
 
-    double* kern_common_rdot_post_ptr = nullptr;
+    double* kern_common_rdot_ptr = nullptr;
     if (kern_common_rdot_ntrain_npost_mat_out) {
         kern_common_rdot_ntrain_npost_mat_out->set_size(n_train, n_post);
-        kern_common_rdot_post_ptr = kern_common_rdot_ntrain_npost_mat_out->memptr();
+        kern_common_rdot_ptr = kern_common_rdot_ntrain_npost_mat_out->memptr();
     }
-    // Every entry of the (n_train, n_post) buffer in one call. ptrdiff_t before the multiply: the product
-    // overflows int for a large batch against many training points.
-    const std::ptrdiff_t n_elem = static_cast<std::ptrdiff_t>(n_train) * n_post;
-    if (kern_common_rdot_post_ptr)
-        kern_fun.calc_kern_val_and_common_rdot_inplace(
-                kern_input_ntrain_npost_mat.memptr(), n_elem, hp_kern_extra_ptr, kern_common_rdot_post_ptr);
-    else
-        kern_fun.calc_kern_val_inplace(kern_input_ntrain_npost_mat.memptr(), n_elem, hp_kern_extra_ptr);
 
-    return kern_input_ntrain_npost_mat;  // the inputs, overwritten with the kernel values
+    // Each query's column as the single-query path treats its vector: the kernel's input scalar, then its value, in
+    // place. ptrdiff_t before the multiplies: the products overflow int for a large batch against many training points.
+    const double* ydot_train_sq_norm_ptr = ydot_train_sq_norm_vec.memptr();
+    const double* ydot_post_sq_norm_ptr = ydot_post_sq_norm_vec.memptr();
+    const bool is_large_batch = static_cast<std::ptrdiff_t>(n_train) * n_post >= gpflash::PERF_OMP_MIN_N_POST_ELEM;
+#pragma omp parallel for schedule(static) if (is_large_batch)
+    for (int i_post = 0; i_post < n_post; ++i_post) {
+        double* k_post_ptr = K_ntrain_npost_mat.colptr(i_post);
+        kern_fun.calc_kern_input_inplace(k_post_ptr, n_train, ydot_train_sq_norm_ptr, ydot_post_sq_norm_ptr[i_post]);
+        if (kern_common_rdot_ptr)
+            kern_fun.calc_kern_val_and_common_rdot_inplace(
+                    k_post_ptr,
+                    n_train,
+                    hp_kern_extra_ptr,
+                    kern_common_rdot_ptr + static_cast<std::ptrdiff_t>(i_post) * n_train);
+        else
+            kern_fun.calc_kern_val_inplace(k_post_ptr, n_train, hp_kern_extra_ptr);
+    }
+
+    return K_ntrain_npost_mat;
 }
 
 }  // namespace detail

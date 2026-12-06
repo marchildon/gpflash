@@ -8,10 +8,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <string>
 
-#include "gpflash/core/Errors.hpp"            // gpflash::ErrorInvalidInput, for rejects below
-#include "gpflash/core/Platform.hpp"          // gpflash::PERF_OMP_MIN_N_POINT
-#include "gpflash/inputs/EigMaxUbMethod.hpp"  // EigMaxUbMethod, for the mean model nugget references
+#include "gpflash/core/Errors.hpp"                             // gpflash::ErrorInvalidInput, for rejects below
+#include "gpflash/core/Platform.hpp"                           // gpflash::PERF_OMP_MIN_N_POINT
+#include "gpflash/inputs/EigMaxUbMethod.hpp"                   // EigMaxUbMethod, for the mean model nugget references
+#include "gpflash/linear_algebra/ReservedCholFactor.hpp"       // ReservedCholFactor, for to_mat_lower below
+#include "gpflash/optimization/search_space/HpOptzLayout.hpp"  // build_hp_optz_layout
 
 namespace gpflash_test {
 
@@ -25,6 +28,7 @@ constexpr double kTolReferenceImpl = 1e-9;  // the library against an independen
 //   kernel       f is a closed-form kernel value, noisy only at machine precision
 //   objective    f is the MLL, carrying the noise of an O(n_train^3) factorization, so a larger step wins
 //   oscillatory  the periodic MLL, still roundoff-limited at the objective step, so larger again
+//   gradient     a whole MLL gradient by calc_fd4_grad_vec, at kCondMaxFd
 //
 // Each step is the largest of its regime that stays truncation-free, established by shrinking it until the
 // agreement stops improving. A step smaller than its regime's makes agreement worse, not better.
@@ -34,6 +38,12 @@ constexpr double kFdStepObj = 1e-4;     // objective: step
 constexpr double kTolFdObj = 1e-6;      // objective: tolerance
 constexpr double kFdStepObjOsc = 1e-3;  // oscillatory: step
 constexpr double kTolFdObjOsc = 1e-5;   // oscillatory: tolerance
+constexpr double kFdStepGrad = 1e-3;    // gradient: step
+constexpr double kTolFdGrad = 1e-8;     // gradient: tolerance
+// The MLL's rounding goes with Sigma's condition number and a difference divides it by the step, so a gradient check
+// gains nothing from the default cond_max. Here eta is at least 1e-4 of K's diagonal, which puts every eta term far
+// above kTolFdGrad.
+constexpr double kCondMaxFd = 1e4;
 
 // Denominator guards for a relative comparison, not agreement tolerances.
 constexpr double kFdScaleFloor = 1e-7;     // a difference smaller than this is itself noise
@@ -45,6 +55,26 @@ constexpr double kCondBoundSlack = 1e-8;
 // A cond_max low enough that the mean model nugget moves any result with more than one mean model weight past the
 // test tolerances.
 constexpr double kCondMaxStrongNugget = 1e3;
+
+// Fourth-order central difference of val_at at val.
+template <class ValAt>
+double calc_fd4_derivative(const double val, const double step, ValAt&& val_at) {
+    return (8.0 * (val_at(val + step) - val_at(val - step)) - (val_at(val + 2.0 * step) - val_at(val - 2.0 * step)))
+            / (12.0 * step);
+}
+
+// The gradient of vec_val_at at x_vec by calc_fd4_derivative in each entry.
+template <class VecValAt>
+arma::vec calc_fd4_grad_vec(const arma::vec& x_vec, const double step, VecValAt&& vec_val_at) {
+    arma::vec grad_fd_vec(x_vec.n_elem);
+    for (arma::uword i_elem = 0; i_elem < x_vec.n_elem; ++i_elem)
+        grad_fd_vec(i_elem) = calc_fd4_derivative(x_vec(i_elem), step, [&](const double entry_val) {
+            arma::vec x_at_vec = x_vec;
+            x_at_vec(i_elem) = entry_val;
+            return vec_val_at(x_at_vec);
+        });
+    return grad_fd_vec;
+}
 
 // ── Shared inputs ───────────────────────────────────────────────────────────
 constexpr int kDetailLen = 128;                 // report() detail buffer
@@ -108,6 +138,13 @@ inline arma::vec draw_normal_vec(std::mt19937_64& rng, const arma::uword n_elem)
 inline bool report(const char* name, bool pass, const char* detail = "") {
     std::printf("  %-42s %s%s%s\n", name, pass ? "PASS" : "*** FAIL ***", *detail ? "  " : "", detail);
     return pass;
+}
+
+// An error for the report line, in scientific notation: std::to_string's fixed point shows 1e-12 as 0.000000.
+inline std::string format_err(const double err) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%.1e", err);
+    return buffer;
 }
 
 // ── Checker assertions ──────────────────────────────────────────────────────
@@ -224,13 +261,13 @@ inline double calc_mean_model_eta_ref(
     return mean_model_eta_ref;
 }
 
-// The mean model weights (Z + mean_model_eta diag(Z))^-1 Basis^T Sigma^-1 f_train, Z = Basis^T Sigma^-1 Basis, from the
-// caller's Sigma^-1 Basis and Sigma^-1 f_train, and empty for a basis with no columns. A dense equilibrated solve, not
-// the library's preconditioned Cholesky.
+// The mean model weights (Z + mean_model_eta diag(Z))^-1 Basis^T Sigma^-1 f_val_train, Z = Basis^T Sigma^-1 Basis, from
+// the caller's Sigma^-1 Basis and Sigma^-1 f_val_train, and empty for a basis with no columns. A dense equilibrated
+// solve, not the library's preconditioned Cholesky.
 inline arma::vec calc_hp_beta_ref_vec(
         const arma::mat& Basis_ntrain_nbasis_mat,
         const arma::mat& lin_sol_sigma_Basis_ntrain_nbasis_mat,
-        const arma::vec& lin_sol_sigma_f_train_vec,
+        const arma::vec& lin_sol_sigma_f_val_train_vec,
         const double cond_max,
         const gpflash::EigMaxUbMethod eig_max_ub_method = gpflash::EigMaxUbMethod::Trace) {
     arma::vec hp_beta_ref_vec(Basis_ntrain_nbasis_mat.n_cols);
@@ -238,8 +275,9 @@ inline arma::vec calc_hp_beta_ref_vec(
     if (Basis_ntrain_nbasis_mat.n_cols > 0) {
         arma::mat mean_model_gram_mat = Basis_ntrain_nbasis_mat.t() * lin_sol_sigma_Basis_ntrain_nbasis_mat;
         mean_model_gram_mat.diag() *= 1.0 + calc_mean_model_eta_ref(mean_model_gram_mat, cond_max, eig_max_ub_method);
-        const arma::vec Basis_sigma_inv_f_train_vec = Basis_ntrain_nbasis_mat.t() * lin_sol_sigma_f_train_vec;
-        hp_beta_ref_vec = arma::solve(mean_model_gram_mat, Basis_sigma_inv_f_train_vec, arma::solve_opts::equilibrate);
+        const arma::vec Basis_sigma_inv_f_val_train_vec = Basis_ntrain_nbasis_mat.t() * lin_sol_sigma_f_val_train_vec;
+        hp_beta_ref_vec =
+                arma::solve(mean_model_gram_mat, Basis_sigma_inv_f_val_train_vec, arma::solve_opts::equilibrate);
     }
 
     return hp_beta_ref_vec;
@@ -252,7 +290,7 @@ inline arma::mat make_spd_matrix(const int n_train) {
     return A_mat.t() * A_mat + n_train * arma::eye(n_train, n_train);
 }
 
-// The c^(rdot) values build_kmat_lower_tri left in the strict upper triangle, for one row of K, gathered the
+// The c^(rdot) values calc_kmat_lower left in the strict upper triangle, for one row of K, gathered the
 // way the MLL gradient loop gathers them: column i_col's run lives in upper column n_train - 1 - i_col, offset one
 // past the diagonal. A hand transcription of that layout, independent of the library's own sweep, so a test
 // can use it either as the expected value or as an input.
@@ -272,6 +310,24 @@ inline arma::vec harvest_active_row_kern_common_rdot(
                 active_row_vec(i_col + 1 + i_below) = kern_common_rdot_col_ptr[i_below];
     }
     return active_row_vec;
+}
+
+// A factor's lower triangle as a matrix of its own; empty for an empty factor.
+inline arma::mat to_mat_lower(const gpflash::detail::ReservedCholFactor& chol_factor) {
+    const arma::uword n_row = chol_factor.n_row;
+    return n_row == 0 ? arma::mat()
+                      : arma::mat(arma::trimatl(chol_factor.buffer_mat.submat(0, 0, n_row - 1, n_row - 1)));
+}
+
+// A layout that fixes no component of the vector blocks.
+inline gpflash::HpOptzLayout build_hp_optz_layout(
+        const int n_dim,
+        const int n_hp_kern_extra,
+        const gpflash::NoiseRequest noise_request,
+        const bool is_hp_sig2_k_fixed,
+        const char* caller) {
+    return gpflash::detail::build_hp_optz_layout(
+            n_dim, n_hp_kern_extra, noise_request, is_hp_sig2_k_fixed, arma::vec(), arma::vec(), caller);
 }
 
 }  // namespace gpflash_test

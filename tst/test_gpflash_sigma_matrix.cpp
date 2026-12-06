@@ -2,13 +2,12 @@
 //
 //   1) sigma_with_noise         Sigma_corr = hp_sig2_k (K_corr + eta I) + sigma_f^2 I
 //   2) nugget_only              add_nugget_to_diag_inplace yields K_corr + eta I, applying no hp_sig2_k
-//   3) sigma_preconditioned     a non-unit diag(P) puts the noise in as sigma_f^2 / p_i^2
-//   4) chol_reproduces_sigma    L L^T equals what build_sigma_corr_inplace produced
-//   5) chol_rejects_indefinite  factorize_chol_inplace throws ErrorNumericalFailure, not runtime_error, naming the
+//   3) chol_reproduces_sigma    L L^T equals what build_sigma_corr_inplace produced
+//   4) chol_rejects_indefinite  factorize_chol_inplace throws ErrorNumericalFailure, not runtime_error, naming the
 //                               call site, the size and the refused pivot
-//   6) psi                      Psi = (v_res v_res^T - Sigma^-1) / 2, entrywise and along the diagonal
+//   5) psi                      Psi = (v_res v_res^T - Sigma^-1) / 2, entrywise and along the diagonal
 //
-// Checks 1 to 4 also assert strict_upper_intact, the invariant the hyperparameter gradient depends on:
+// Checks 1 to 4 also assert strict_upper_intact, the invariant the MLL gradient depends on:
 // assembly leaves c^(rdot) in the strict upper triangle of this same buffer, and dpotrf must not touch it.
 #include <armadillo>
 #include <cmath>
@@ -62,7 +61,12 @@ bool test_sigma_with_noise(const char* name, const int n_train) {
     Sigma_expected_mat.diag() += hp_sig2_k * eta + sig2_f_val;
 
     arma::mat Sigma_mat = K_mat;
-    build_sigma_corr_inplace(Sigma_mat, eta, sig2_f_val, hp_sig2_k, arma::vec());
+    build_sigma_corr_inplace(
+            Sigma_mat,
+            eta,
+            arma::vec(sig2_f_val * arma::ones<arma::vec>(n_train)),
+            hp_sig2_k,
+            /*has_noise_in_K_corr=*/false);
 
     const double err = lower_rel_err(Sigma_mat, Sigma_expected_mat);
     const bool upper_ok = is_strict_upper_intact(Sigma_mat);
@@ -97,40 +101,16 @@ bool test_nugget_only(const char* name, const int n_train) {
     return report(name, err < kTolExact && upper_ok, detail);
 }
 
-// Asserts a non-unit preconditioner puts the noise in as sigma_f^2 / p_i^2 per point.
-//
-// The nugget is measured in preconditioned coordinates so it is the same for every point, while sigma_f^2
-// belongs to Sigma and so picks up the row scaling.
-bool test_sigma_preconditioned(const char* name, const int n_train) {
-    const double eta = 0.037, sig2_f_val = 0.021, hp_sig2_k = 2.7;
-    const arma::mat K_mat = make_kmat_with_sentinel(n_train);
-
-    arma::vec precon_scale_vec(n_train);
-    for (int i_diag = 0; i_diag < n_train; ++i_diag) precon_scale_vec(i_diag) = 0.5 + 0.25 * i_diag;
-    const arma::vec inv_precon_scale_vec = 1.0 / precon_scale_vec;
-
-    arma::mat Sigma_expected_mat = hp_sig2_k * K_mat;
-    for (int i_diag = 0; i_diag < n_train; ++i_diag)
-        Sigma_expected_mat(i_diag, i_diag) +=
-                hp_sig2_k * eta + sig2_f_val / (precon_scale_vec(i_diag) * precon_scale_vec(i_diag));
-
-    arma::mat Sigma_mat = K_mat;
-    build_sigma_corr_inplace(Sigma_mat, eta, sig2_f_val, hp_sig2_k, inv_precon_scale_vec);
-
-    const double err = lower_rel_err(Sigma_mat, Sigma_expected_mat);
-    const bool upper_ok = is_strict_upper_intact(Sigma_mat);
-    char detail[kDetailLen];
-    std::snprintf(
-            detail, sizeof(detail), "n_train=%d err=%.1e upper_intact=%d", n_train, err, static_cast<int>(upper_ok));
-
-    return report(name, err < kTolExact && upper_ok, detail);
-}
-
 // Asserts factorize_chol_inplace produces a factor whose product is the matrix it replaced.
 bool test_chol_reproduces_sigma(const char* name, const int n_train) {
     const double eta = 0.037, sig2_f_val = 0.021, hp_sig2_k = 2.7;
     arma::mat Sigma_mat = make_kmat_with_sentinel(n_train);
-    build_sigma_corr_inplace(Sigma_mat, eta, sig2_f_val, hp_sig2_k, arma::vec());
+    build_sigma_corr_inplace(
+            Sigma_mat,
+            eta,
+            arma::vec(sig2_f_val * arma::ones<arma::vec>(n_train)),
+            hp_sig2_k,
+            /*has_noise_in_K_corr=*/false);
     const arma::mat Sigma_before_mat = Sigma_mat;
 
     factorize_chol_inplace(Sigma_mat, "test_gpflash_sigma_matrix");
@@ -227,7 +207,6 @@ int main() {
     for (const int n_train : {5, 40}) {
         ok &= test_sigma_with_noise("sigma_with_noise", n_train);
         ok &= test_nugget_only("nugget_only", n_train);
-        ok &= test_sigma_preconditioned("sigma_preconditioned", n_train);
         ok &= test_chol_reproduces_sigma("chol_reproduces_sigma", n_train);
         ok &= test_psi("psi", n_train);
     }

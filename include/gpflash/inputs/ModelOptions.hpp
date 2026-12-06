@@ -55,7 +55,7 @@ inline void check_model_options(const ModelOptions& model_opts, const char* call
             COND_MAX_LIMIT,
             "ModelOptions::cond_max",
             caller,
-            "Past the limit the nugget it sizes changes the model rather than regularizing it.");
+            "Past the limit the nuggets it sizes change the model rather than regularizing it.");
     check_enum_val(model_opts.kmat_eig_max_ub_method, "EigMaxUbMethod", "ModelOptions::kmat_eig_max_ub_method", caller);
     check_enum_val(
             model_opts.mean_model_eig_max_ub_method,

@@ -16,7 +16,7 @@ namespace detail {
 
 struct PreconScales {
     // All (n_row), the order of M, or all empty where P = I.
-    arma::vec M_diag_vec;            // W = diag(M) = P P
+    arma::vec M_diag_vec;            // W = diag(M) = P P, read before the nugget
     arma::vec precon_scale_vec;      // diag(P) = sqrt(W)
     arma::vec inv_precon_scale_vec;  // 1 / diag(P)
 
@@ -26,7 +26,7 @@ struct PreconScales {
 
 // Postcondition.
 inline void check_precon_scales(const PreconScales& precon_scales, const char* caller) {
-    // Diagonals of a positive-definite matrix and their square roots, so positive where present. Empty passes: P = I.
+    // A positive diagonal and its square roots, so positive where present. Empty passes: P = I.
     check_all_positive_vals(precon_scales.M_diag_vec, "PreconScales::M_diag_vec", caller);
     check_all_positive_vals(precon_scales.precon_scale_vec, "PreconScales::precon_scale_vec", caller);
     check_all_positive_vals(precon_scales.inv_precon_scale_vec, "PreconScales::inv_precon_scale_vec", caller);

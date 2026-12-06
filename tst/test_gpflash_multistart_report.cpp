@@ -48,8 +48,8 @@ MllOptzResult build_report_input(
             : ((n_variance == 1) ? gpflash::NoiseRequest::Fixed : gpflash::NoiseRequest::NoiseFree);
 
     gpflash::MultistartResult& multistart_result = mll_optz_result.multistart_result;
-    multistart_result.hp_optz_layout =
-            gpflash::detail::build_hp_optz_layout(n_dim, n_hp_kern_extra, noise_request, "build_report_input");
+    multistart_result.hp_optz_layout = gpflash_test::build_hp_optz_layout(
+            n_dim, n_hp_kern_extra, noise_request, /*is_hp_sig2_k_fixed=*/false, "build_report_input");
     const int n_ind_optz = static_cast<int>(ln_hp_vec_vec.size());
     multistart_result.ln_hp_mat.zeros(n_hp_optz, n_ind_optz);
     multistart_result.ln_hp_init_mat.zeros(n_hp_optz, n_ind_optz);
@@ -75,6 +75,7 @@ MllOptzResult build_report_input(
     optz_region.sample_lb_vec = optz_region.constraint_lb_vec;
     optz_region.sample_ub_vec = optz_region.constraint_ub_vec;
     optz_region.start_vec = arma::vec(static_cast<arma::uword>(n_hp_optz), arma::fill::zeros);
+    optz_region.default_start_vec = optz_region.start_vec;
     return mll_optz_result;
 }
 
@@ -358,7 +359,7 @@ bool test_summary_string(const char* name) {
                     != std::string::npos;
 
     // Every line the summary promises, each value pinned to its own label, so a rotation among the adjacent counts
-    // shows. The fixture's one optimization has n_eval 10, 7 MLL evaluations, 11 with the gradient, and optimality
+    // shows. The fixture's one optimization has n_eval 10, 7 MLL evaluations, 11 with the MLL gradient, and optimality
     // 1e-6.
     const std::string mll_line =
             gpflash::detail::to_formatted_string("  marginal log lik   %.6g\n", mll_optz_result.mll());

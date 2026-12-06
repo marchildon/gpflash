@@ -15,16 +15,16 @@
 #include <string>     // std::to_string
 #include <vector>     // the optimizations this process runs
 
-#include "gpflash/core/Errors.hpp"                              // ErrorNumericalFailure, ErrorPeerFailure
-#include "gpflash/core/ParallelContext.hpp"                     // ParallelContext, the processes a fit is spread over
-#include "gpflash/core/Platform.hpp"                            // GPFLASH_CHECK
-#include "gpflash/optimization/local_optz/LocalOptzResult.hpp"  // LocalObjective, LocalOptzResult, OptzStopReason
-#include "gpflash/optimization/local_optz/OptimizerNlopt.hpp"   // run_local_optz (the optimizer backend)
-#include "gpflash/optimization/multistart/LatinHypercube.hpp"   // build_latin_hypercube_unit_cube
-#include "gpflash/optimization/multistart/MultistartResult.hpp"  // MultistartResult, StartField, fill_all_ind_optz_inplace
-#include "gpflash/optimization/search_space/HpOptzLayout.hpp"  // HpOptzLayout
-#include "gpflash/optimization/search_space/OptzOptions.hpp"   // OptzOptions
-#include "gpflash/optimization/search_space/OptzRegion.hpp"    // OptzRegion
+#include "gpflash/core/Errors.hpp"                               // ErrorNumericalFailure, ErrorPeerFailure
+#include "gpflash/core/ParallelContext.hpp"                      // ParallelContext, the processes a fit is spread over
+#include "gpflash/core/Platform.hpp"                             // GPFLASH_CHECK
+#include "gpflash/optimization/local_optz/LocalOptzResult.hpp"   // ObjectiveFun, LocalOptzResult, OptzStopReason
+#include "gpflash/optimization/local_optz/OptimizerNlopt.hpp"    // run_local_optz (the optimizer backend)
+#include "gpflash/optimization/multistart/LatinHypercube.hpp"    // calc_latin_hypercube_unit_cube_mat
+#include "gpflash/optimization/multistart/MultistartResult.hpp"  // StartField, fill_all_ind_optz_inplace
+#include "gpflash/optimization/search_space/HpOptzLayout.hpp"    // HpOptzLayout
+#include "gpflash/optimization/search_space/OptzOptions.hpp"     // OptzOptions
+#include "gpflash/optimization/search_space/OptzRegion.hpp"      // OptzRegion
 
 namespace gpflash {
 namespace detail {
@@ -95,7 +95,7 @@ inline int agree_fit_error_inplace(
 
 // ── One independent optimization ─────────────────────────────────────────────
 
-// The heuristic start for optimization 0; otherwise its row of the unit-cube design mapped onto the sampling box.
+// The region's start for optimization 0; otherwise its row of the unit-cube design mapped onto the sampling box.
 inline arma::vec calc_ln_hp_init_vec(
         const int i_ind_optz, const arma::mat& unit_cube_mat, const OptzRegion& optz_region, const int n_hp_optz) {
     arma::vec ln_hp_init_vec = optz_region.start_vec;
@@ -111,12 +111,49 @@ inline arma::vec calc_ln_hp_init_vec(
     return ln_hp_init_vec;
 }
 
+// The best start candidate for the one optimization (OptzOptions::n_sampled_start_candidate): the lowest objective,
+// without its gradient, over the region's start, the default start where that differs, and the sampled candidates. A
+// candidate that fails numerically is passed over; if all fail, the region's start. n_start_candidate_eval_out counts
+// them.
+inline arma::vec select_best_start_candidate_vec(
+        const OptzRegion& optz_region,
+        const ObjectiveFun& objective_fun,
+        const OptzOptions& optz_opts,
+        const int n_hp_optz,
+        int& n_start_candidate_eval_out) {
+    std::vector<arma::vec> candidate_vecs = {optz_region.start_vec};
+    if (arma::any(optz_region.default_start_vec != optz_region.start_vec))
+        candidate_vecs.push_back(optz_region.default_start_vec);
+    std::mt19937_64 rng(optz_opts.hypercube_sampling_seed);
+    const arma::mat unit_cube_mat =
+            calc_latin_hypercube_unit_cube_mat(optz_opts.n_sampled_start_candidate, n_hp_optz, rng);
+    for (int i_sample = 0; i_sample < optz_opts.n_sampled_start_candidate; ++i_sample)
+        candidate_vecs.push_back(calc_ln_hp_init_vec(i_sample + 1, unit_cube_mat, optz_region, n_hp_optz));
+
+    arma::vec best_vec = optz_region.start_vec;
+    double best_objective_val = std::numeric_limits<double>::infinity();
+    n_start_candidate_eval_out = 0;
+    for (const arma::vec& candidate_vec : candidate_vecs) {
+        ++n_start_candidate_eval_out;
+        try {
+            const double objective_val = objective_fun(candidate_vec, nullptr);
+            if (objective_val < best_objective_val) {
+                best_objective_val = objective_val;
+                best_vec = candidate_vec;
+            }
+        } catch (const ErrorNumericalFailure&) {
+        }
+    }
+
+    return best_vec;
+}
+
 // One independent optimization: what the backend returned, plus what the driver knows around it.
 struct IndOptzOutcome {
     arma::vec ln_hp_init_vec;           // where it started
     LocalOptzResult local_optz_result;  // Failed at +inf if the start raised
-    int n_mll_eval = 0;                 // value-only MLL evaluations; the backend cannot tell these apart
-    int n_mll_grad_eval = 0;            // MLL evaluations that also formed the gradient
+    int n_mll_eval = 0;                 // value-only MLL evaluations; the backend reports only the total
+    int n_mll_grad_eval = 0;            // MLL evaluations that also formed the MLL gradient
 };
 
 // One local solve, its objective wrapped to count the MLL evaluations.
@@ -126,18 +163,18 @@ struct IndOptzOutcome {
 inline void run_ind_optz_inplace(
         const arma::vec& ln_hp_init_vec,
         const OptzRegion& optz_region,
-        const LocalObjective& neg_mll_objective,
+        const ObjectiveFun& objective_fun,
         const OptzOptions& optz_opts,
         IndOptzOutcome& ind_optz_outcome_out) {
     ind_optz_outcome_out.ln_hp_init_vec = ln_hp_init_vec;
-    const LocalObjective counted_objective = [&neg_mll_objective, &ind_optz_outcome_out](
-                                                     const arma::vec& ln_hp_vec, arma::vec* grad_vec_out) {
+    const ObjectiveFun counted_objective = [&objective_fun, &ind_optz_outcome_out](
+                                                   const arma::vec& ln_hp_vec, arma::vec* grad_vec_out) {
         if (grad_vec_out)
             ++ind_optz_outcome_out.n_mll_grad_eval;
         else
             ++ind_optz_outcome_out.n_mll_eval;
 
-        return neg_mll_objective(ln_hp_vec, grad_vec_out);
+        return objective_fun(ln_hp_vec, grad_vec_out);
     };
 
     // The backend enforces the bounds natively; the point comes back feasible.
@@ -184,7 +221,7 @@ inline void mark_ind_optz_outcome_failed_inplace(
 inline MultistartResult run_multistart(
         const OptzRegion& optz_region,
         const HpOptzLayout& hp_optz_layout,
-        const LocalObjective& neg_mll_objective,
+        const ObjectiveFun& objective_fun,
         const OptzOptions& optz_opts,
         const ParallelContext& parallel_context,
         const char* caller) {
@@ -201,7 +238,7 @@ inline MultistartResult run_multistart(
 
     std::mt19937_64 rng(optz_opts.hypercube_sampling_seed);
     const arma::mat unit_cube_mat =
-            (n_ind_optz > 1) ? build_latin_hypercube_unit_cube(n_ind_optz - 1, n_hp_optz, rng) : arma::mat();
+            (n_ind_optz > 1) ? calc_latin_hypercube_unit_cube_mat(n_ind_optz - 1, n_hp_optz, rng) : arma::mat();
 
     // Zeroed: each process writes only its own columns and the gather sums.
     MultistartResult multistart_result;
@@ -225,8 +262,17 @@ inline MultistartResult run_multistart(
         arma::vec ln_hp_init_vec(n_hp_optz, arma::fill::zeros);
         IndOptzOutcome ind_optz_outcome;
         try {
-            ln_hp_init_vec = calc_ln_hp_init_vec(i_ind_optz, unit_cube_mat, optz_region, n_hp_optz);
-            run_ind_optz_inplace(ln_hp_init_vec, optz_region, neg_mll_objective, optz_opts, ind_optz_outcome);
+            int n_start_candidate_eval = 0;
+            if (optz_opts.n_sampled_start_candidate > 0) {
+                ln_hp_init_vec = select_best_start_candidate_vec(
+                        optz_region, objective_fun, optz_opts, n_hp_optz, n_start_candidate_eval);
+            } else {
+                ln_hp_init_vec = calc_ln_hp_init_vec(i_ind_optz, unit_cube_mat, optz_region, n_hp_optz);
+            }
+            ind_optz_outcome.n_mll_eval = n_start_candidate_eval;
+            run_ind_optz_inplace(ln_hp_init_vec, optz_region, objective_fun, optz_opts, ind_optz_outcome);
+            // The backend counts only its own evaluations; add the start candidates', as n_mll_eval does.
+            ind_optz_outcome.local_optz_result.n_eval += n_start_candidate_eval;
             fill_ind_optz_column_inplace(multistart_result, i_ind_optz, ind_optz_outcome);
             continue;
         } catch (const ErrorNumericalFailure&) {

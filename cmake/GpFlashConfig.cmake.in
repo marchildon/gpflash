@@ -2,8 +2,9 @@
 # targets file, which names their imported targets.
 include(CMakeFindDependencyMacro)
 
-# The BLAS the package was built against, so a consumer finds the same one.
+# The BLAS the package was built against, so a consumer finds the same one, and whether it was built with HDF5.
 set(GPFLASH_BLA_VENDOR "@GPFLASH_BLA_VENDOR@")
+set(GPFLASH_USE_HDF5 @GPFLASH_USE_HDF5@)
 macro(gpflash_find_dependency)
     find_dependency(${ARGV})
 endmacro()
@@ -24,6 +25,7 @@ endforeach()
 unset(_gpflash_bla_var)
 unset(_gpflash_saved_name)
 unset(GPFLASH_BLA_VENDOR)
+unset(GPFLASH_USE_HDF5)
 # find_dependency returns from the included file only, so a missing dependency is caught here.
 if(DEFINED GpFlash_FOUND AND NOT GpFlash_FOUND)
     return()

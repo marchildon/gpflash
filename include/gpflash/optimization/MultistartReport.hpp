@@ -49,6 +49,8 @@ constexpr int REPORT_HP_CELL_WIDTH = 15;
 // The per-optimization table.
 constexpr char REPORT_MLL_HEADING[] = "MLL";
 constexpr int REPORT_MLL_WIDTH = 13;  // a signed %.6g value with a three-digit exponent
+// The same column's heading for a fit with priors, within REPORT_MLL_WIDTH.
+constexpr char REPORT_MLL_PLUS_LN_PRIOR_HEADING[] = "MLL+ln prior";
 constexpr char REPORT_OPTIMUM_HEADING[] = "Optimum";
 constexpr int REPORT_OPTIMUM_WIDTH = sizeof(REPORT_OPTIMUM_HEADING) - 1;
 constexpr char REPORT_STOP_REASON_HEADING[] = "Stopped on";
@@ -82,18 +84,19 @@ inline bool is_hp_gamma_collapsed(const HpOptzLayout& hp_optz_layout) {
     return hp_optz_layout.width(HpBlock::Gamma) > REPORT_MAX_N_GAMMA_COLUMN;
 }
 
-// One row in natural space: hp_gamma (or its min/median/max), then the other blocks.
+// One row in natural space: the searched hp_gamma components (or their min/median/max), then the other blocks. A
+// fixed component has no column, since it is the same in every row.
 inline std::vector<double> to_hp_cell_vec(const arma::vec& ln_hp_vec, const HpOptzLayout& hp_optz_layout) {
-    const int n_dim = hp_optz_layout.width(HpBlock::Gamma);
+    const int n_gamma = hp_optz_layout.width(HpBlock::Gamma);
     const arma::vec hp_vec = arma::exp(ln_hp_vec);
     std::vector<double> cell_vec;
     if (is_hp_gamma_collapsed(hp_optz_layout)) {
-        const arma::vec hp_gamma_vec = hp_vec.head(n_dim);
+        const arma::vec hp_gamma_vec = hp_vec.head(n_gamma);
         cell_vec = {hp_gamma_vec.min(), arma::median(hp_gamma_vec), hp_gamma_vec.max()};
     } else {
-        for (int i_dim = 0; i_dim < n_dim; ++i_dim) cell_vec.push_back(hp_vec(i_dim));
+        for (int i_gamma = 0; i_gamma < n_gamma; ++i_gamma) cell_vec.push_back(hp_vec(i_gamma));
     }
-    for (arma::uword i_hp_optz = static_cast<arma::uword>(n_dim); i_hp_optz < hp_vec.n_elem; ++i_hp_optz)
+    for (arma::uword i_hp_optz = static_cast<arma::uword>(n_gamma); i_hp_optz < hp_vec.n_elem; ++i_hp_optz)
         cell_vec.push_back(hp_vec(i_hp_optz));
 
     return cell_vec;
@@ -122,12 +125,20 @@ inline std::string to_hp_header_string(const HpOptzLayout& hp_optz_layout) {
 // The fit overall.
 inline std::string to_fit_head_string(
         const MllOptzResult& mll_optz_result, const int n_optimum, const std::string& label) {
+    std::string prior_str;
+    if (mll_optz_result.has_hp_prior())
+        prior_str = to_formatted_string(
+                "Best ln prior                %.8g\n"
+                "Best MLL + ln prior          %.8g\n",
+                mll_optz_result.ln_prior_val,
+                mll_optz_result.mll_plus_ln_prior());
     const std::string head_str = to_formatted_string(
             "Independent optimizations    %d\n"
             "Failed optimizations         %d\n"
             "Distinct optima found        %d\n"
             "\nBest optimization idx        %d\n"
             "Best marginal ln likelihood  %.8g\n"
+            "%s"
             "Best optimality              %.6g\n"
             "\nMLL evaluations, value only  %d\n"
             "MLL evaluations, with grad   %d\n"
@@ -137,6 +148,7 @@ inline std::string to_fit_head_string(
             n_optimum,
             mll_optz_result.idx_best(),
             mll_optz_result.mll(),
+            prior_str.c_str(),
             mll_optz_result.optimality,
             mll_optz_result.n_total_mll_eval(),
             mll_optz_result.n_total_mll_grad_eval(),
@@ -154,7 +166,7 @@ inline std::string to_per_optz_table_string(const MllOptzResult& mll_optz_result
             REPORT_IDX_WIDTH,
             REPORT_IDX_HEADING,
             REPORT_MLL_WIDTH,
-            REPORT_MLL_HEADING,
+            mll_optz_result.has_hp_prior() ? REPORT_MLL_PLUS_LN_PRIOR_HEADING : REPORT_MLL_HEADING,
             REPORT_OPTIMUM_WIDTH,
             REPORT_OPTIMUM_HEADING,
             REPORT_STOP_REASON_WIDTH,
@@ -177,7 +189,7 @@ inline std::string to_per_optz_table_string(const MllOptzResult& mll_optz_result
                 REPORT_IDX_WIDTH,
                 i_ind_optz,
                 REPORT_MLL_WIDTH,
-                -local_optz_result.objective_val,  // the objective is the negative MLL
+                -local_optz_result.objective_val,  // the objective is -(MLL + ln prior), ln prior 0 without priors
                 REPORT_OPTIMUM_WIDTH,
                 optimum_str.c_str(),
                 REPORT_STOP_REASON_WIDTH,
@@ -209,7 +221,9 @@ inline std::string to_final_hp_table_string(const MllOptzResult& mll_optz_result
 // other, plus how far it travelled.
 inline std::string to_init_hp_table_string(const MllOptzResult& mll_optz_result, const std::string& hp_header_str) {
     const HpOptzLayout& hp_optz_layout = mll_optz_result.hp_optz_layout();
-    std::string table_str = "\n  Initial hyperparameters, natural space  (optimization 0 is the heuristic start)\n";
+    std::string table_str =
+            "\n  Initial hyperparameters, natural space  (optimization 0 is the default or given start, or the best "
+            "start candidate)\n";
     table_str += hp_header_str + " " + REPORT_LN_DIST_HEADING + "\n";
 
     for (int i_ind_optz = 0; i_ind_optz < mll_optz_result.n_ind_optz_run(); ++i_ind_optz) {
@@ -227,18 +241,26 @@ inline std::string to_init_hp_table_string(const MllOptzResult& mll_optz_result,
 }
 
 // The report's terms, for a reader who has not seen one of these before.
-inline std::string to_report_terms_string() {
-    return "\n  Terms\n"
-           "    MLL                       Marginal log likelihood, maximized by the fit. Larger is better.\n"
-           "    Stopped on                Why the solve ended: tolerance, eval_budget, roundoff, or failed.\n"
-           "    Optimum                   Which distinct optimum this run reached, numbered by first appearance.\n"
-           "    Distinct optima found     Runs grouped by where they landed and the MLL they reached. A lower bound.\n"
-           "    Failed optimizations      Runs that raised a numerical failure. The fit stands on the rest.\n"
-           "    Optimality                L2 norm of the gradient, dropping components held by a bound.\n"
-           "    N at bound                Hyperparameters left pinned to a bound.\n"
-           "    Ln dist init to final     Start-to-solution distance in log space, so a relative change.\n"
-           "    hp_gamma_i                Inverse length scale for input i. Larger varies faster along it.\n"
-           "    hp_sig2_k, hp_sig2_f_val  Kernel signal variance, and noise variance when the fit estimates it.\n";
+inline std::string to_report_terms_string(const bool has_hp_prior) {
+    // The objective first, under the heading the per-optimization table gives its column.
+    const char* objective_term_str = has_hp_prior
+            ? "    MLL+ln prior              Marginal log likelihood plus the log prior, maximized by the fit.\n"
+            : "    MLL                       Marginal log likelihood, maximized by the fit. Larger is better.\n";
+    const char* other_terms_str =
+            "    Stopped on                Why the solve ended: tolerance, eval_budget, roundoff, or failed.\n"
+            "    Optimum                   Which distinct optimum this run reached, numbered by first appearance.\n"
+            "    Distinct optima found     Runs grouped by where they landed and the objective they reached. A lower "
+            "bound.\n"
+            "    Failed optimizations      Runs that raised a numerical failure. The fit stands on the rest.\n"
+            "    Optimality                L2 norm of the gradient, dropping components held by a bound.\n"
+            "    N at bound                Hyperparameters left pinned to a bound.\n"
+            "    Ln dist init to final     Start-to-solution distance in log space, so a relative change.\n"
+            "    hp_gamma_i                Inverse length scale for input i, the inverse period for Periodic. Larger "
+            "varies\n"
+            "                              faster along it.\n"
+            "    hp_sig2_k, hp_sig2_f_val  Kernel signal variance, and noise variance when the fit estimates it.\n";
+
+    return std::string("\n  Terms\n") + objective_term_str + other_terms_str;
 }
 
 }  // namespace detail
@@ -257,7 +279,8 @@ inline std::string to_multistart_report_string(const MllOptzResult& mll_optz_res
     return detail::to_fit_head_string(mll_optz_result, n_optimum, label)
             + detail::to_per_optz_table_string(mll_optz_result, optimum_label_vec)
             + detail::to_final_hp_table_string(mll_optz_result, hp_header_str)
-            + detail::to_init_hp_table_string(mll_optz_result, hp_header_str) + detail::to_report_terms_string();
+            + detail::to_init_hp_table_string(mll_optz_result, hp_header_str)
+            + detail::to_report_terms_string(mll_optz_result.has_hp_prior());
 }
 
 // The report on stdout. Wraps to_multistart_report_string, so a test asserts on the string instead.

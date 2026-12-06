@@ -45,7 +45,7 @@ class RatQuad final : public KernelRadial {
             const double kern_static_k = calc_kern_static_k(rdot_sq_norm_ptr[i_elem], hp_rho);
             const double kern_common_k = calc_kern_common_k(kern_static_k, hp_rho);
             rdot_sq_norm_ptr[i_elem] = kern_static_k * kern_common_k;
-            kern_common_rdot_ptr_out[i_elem] = kern_static_rdot * kern_common_k;
+            kern_common_rdot_ptr_out[i_elem] = KERN_STATIC_RDOT * kern_common_k;
         }
     }
 
@@ -147,7 +147,7 @@ class RatQuad final : public KernelRadial {
         return std::pow(kern_static_k, -hp_rho - 1.0);
     }
 
-    static constexpr double kern_static_rdot = -1.0;  // s^(rdot), the same for every pair
+    static constexpr double KERN_STATIC_RDOT = -1.0;  // s^(rdot), the same for every pair
 };
 
 }  // namespace kernel

@@ -1,11 +1,11 @@
 // The periodic kernel's feature map: the cosine and sine features reproduce the kernel exactly, and the
-// map reached through calc_scaled_feature_points matches the direct construction.
+// map reached through calc_scaled_feature_points_mat matches the direct construction.
 #include <armadillo>
 #include <cmath>
 #include <cstdio>
 
 #include "GpFlashTestSupport.hpp"
-#include "gpflash/assembly/KernelMatrix.hpp"   // build_kmat_lower_tri
+#include "gpflash/assembly/KernelMatrix.hpp"   // calc_kmat_lower
 #include "gpflash/kernels/KernelDispatch.hpp"  // kernel_by_id
 
 using gpflash_test::kDetailLen;
@@ -35,7 +35,7 @@ double periodic_closed_form(
     return std::exp(-2.0 * sum_sin_sq);
 }
 
-// SqExp on Periodic::calc_feature_points output must reproduce the periodic closed form
+// SqExp on Periodic::calc_feature_points_mat output must reproduce the periodic closed form
 // exp(-2 sum_d hp_amplitude_d^2 sin^2(pi hp_gamma_d r_d)) -- the equality that lets the periodic kernel reuse the
 // shared assembly. Includes a pair exactly one period apart, where the feature-space distance is zero.
 bool test_periodic_feature_map_is_exact(const char* name) {
@@ -58,7 +58,7 @@ bool test_periodic_feature_map_is_exact(const char* name) {
 
     const arma::mat Y_nfeature_ntrain_mat =
             gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::Periodic)
-                    .calc_feature_points(
+                    .calc_feature_points_mat(
                             X_ndim_ntrain_mat, arma::zeros<arma::vec>(n_dim), hp_gamma_vec, hp_amplitude_vec);
     // The feature-space length scales tie both axes of dimension d to hp_amplitude_d.
     const arma::vec hp_amplitude_tied_vec = arma::join_cols(hp_amplitude_vec, hp_amplitude_vec);
@@ -93,7 +93,7 @@ bool test_periodic_feature_map_is_exact(const char* name) {
     return report(name, worst < kTolExact && period_ok, detail);
 }
 
-// The periodic kernel reaches the assembly through calc_scaled_feature_points, then evaluates its own value formula
+// The periodic kernel reaches the assembly through calc_scaled_feature_points_mat, then evaluates its own value formula
 // in the feature coordinates. Building the features by hand would bypass that route, so this uses only the members a
 // generic caller does.
 bool test_periodic_through_calc_scaled_feature_points(const char* name) {
@@ -112,11 +112,11 @@ bool test_periodic_through_calc_scaled_feature_points(const char* name) {
     // Exactly what training and the posterior do, through the generic members only: the unscaled features from
     // one, the scaled points from the other, at the same hyperparameters.
     const arma::mat Y_nfeature_ntrain_mat =
-            periodic.calc_feature_points(X_ndim_ntrain_mat, x_center_vec, hp_gamma_vec, hp_kern_extra_vec);
+            periodic.calc_feature_points_mat(X_ndim_ntrain_mat, x_center_vec, hp_gamma_vec, hp_kern_extra_vec);
     const arma::mat Ydot_nfeature_ntrain_mat =
-            periodic.calc_scaled_feature_points(X_ndim_ntrain_mat, x_center_vec, hp_gamma_vec, hp_kern_extra_vec);
+            periodic.calc_scaled_feature_points_mat(X_ndim_ntrain_mat, x_center_vec, hp_gamma_vec, hp_kern_extra_vec);
     const double* hp_kern_extra_ptr = hp_kern_extra_vec.is_empty() ? nullptr : hp_kern_extra_vec.memptr();
-    const arma::mat K_built_mat = gpflash::detail::build_kmat_lower_tri(
+    const arma::mat K_built_mat = gpflash::detail::calc_kmat_lower(
             periodic, Ydot_nfeature_ntrain_mat, hp_kern_extra_ptr, /*store_hp_grad_factors=*/true);
 
     // The map must raise the dimension, and the round trip back must recover the input width.

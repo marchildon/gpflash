@@ -66,7 +66,7 @@ class Periodic final : public KernelStationary {
     // ── The points, once each coordinate is on a circle ───────────────────────
     // Y: rows d and n_dim + d hold dimension d's cosine and sine axes at the per-point phase
     // 2 pi hp_gamma_d (x_d - x_center_d).
-    arma::mat calc_feature_points(
+    arma::mat calc_feature_points_mat(
             const arma::mat& X_ndim_npoint_mat,
             const arma::vec& x_center_vec,
             const arma::vec& hp_gamma_vec,
@@ -90,13 +90,13 @@ class Periodic final : public KernelStationary {
 
     // Ydot: those features scaled by hp_amplitude in place, so the scaling costs no second matrix. Both axes of
     // dimension d take the amplitude hp_amplitude_d, so the scale vector repeats it across the cosine and sine axes.
-    arma::mat calc_scaled_feature_points(
+    arma::mat calc_scaled_feature_points_mat(
             const arma::mat& X_ndim_npoint_mat,
             const arma::vec& x_center_vec,
             const arma::vec& hp_gamma_vec,
             const arma::vec& hp_amplitude_vec) const override {
         arma::mat Ydot_nfeature_npoint_mat =
-                calc_feature_points(X_ndim_npoint_mat, x_center_vec, hp_gamma_vec, hp_amplitude_vec);
+                calc_feature_points_mat(X_ndim_npoint_mat, x_center_vec, hp_gamma_vec, hp_amplitude_vec);
         Ydot_nfeature_npoint_mat.each_col() %= arma::join_cols(hp_amplitude_vec, hp_amplitude_vec);
 
         return Ydot_nfeature_npoint_mat;
@@ -146,7 +146,7 @@ class Periodic final : public KernelStationary {
         }
     }
 
-    // ── The hyperparameter gradient ───────────────────────────────────────────
+    // ── The MLL gradient ──────────────────────────────────────────────────────
     // alpha = gamma and alpha = hp_amplitude, both accumulated in one pass over [idx_b_begin, idx_b_end), with
     // A_ptr already carrying c^(rdot):
     //
@@ -203,16 +203,14 @@ class Periodic final : public KernelStationary {
     }
 
     // ── The posterior input-space gradient, in raw input space ────────────────
-    // The query-point gradient of a weighted sum of kernel values, for one query point, with respect to the raw
-    // input rather than its features:
+    // q^T H^(r) for one query point, taken with respect to the raw input rather than its features:
     //
-    //     out[l] = d/d(x'_l) sum_i v_i k(x', x_i) = sum_i v_i c^(rdot)_i h^(r,l)_i
+    //     (q^T H^(r))_l = sum_i q_i h^(r,l)_i,   h^(r,l)_i = 2 pi hp_gamma_l hp_amplitude_l^2 sin(2 theta_il)
     //
-    // with h^(r,l) = 2 pi hp_gamma_l hp_amplitude_l^2 sin(2 theta_l). The caller folds c^(rdot) into q_i. Pairing
-    // the cosine axis of one point against the sine axis of the other yields sin(2 theta) with no trigonometric
-    // call, and hp_amplitude_l^2 arrives with the arguments, both axes of dimension l having been scaled by
-    // hp_amplitude_l.
-    arma::vec calc_d_kern_sum_d_x_post(
+    // with c^(rdot) already folded into q. Pairing the cosine axis of one point against the sine axis of the other
+    // yields sin(2 theta) with no trigonometric call, and hp_amplitude_l^2 arrives with the arguments, both axes of
+    // dimension l having been scaled by hp_amplitude_l.
+    arma::vec calc_kern_q_Hr_prod_vec(
             const arma::mat& Ydot_ntrain_nfeature_mat,  // (n_train, 2 n_dim) so each feature axis is unit-stride
             const arma::vec& ydot_post_vec,
             const arma::vec& hp_gamma_vec,
@@ -224,7 +222,7 @@ class Periodic final : public KernelStationary {
         GPFLASH_CHECK(check_feature_width(ydot_post_vec.n_elem, Ydot_ntrain_nfeature_mat.n_cols, n_dim));
 
         const double* GPFLASH_RESTRICT q_ptr = q_vec.memptr();
-        arma::vec d_kern_sum_d_x_post_vec(n_dim);
+        arma::vec q_Hr_prod_vec(n_dim);
 
         // Per input dimension, from its two feature axes.
         for (int i_dim = 0; i_dim < n_dim; ++i_dim) {
@@ -240,36 +238,35 @@ class Periodic final : public KernelStationary {
                 q_sin_2theta_sum += q_ptr[i_train]
                         * (ydot_sin_post * ydot_cos_train_ptr[i_train] - ydot_cos_post * ydot_sin_train_ptr[i_train]);
 
-            d_kern_sum_d_x_post_vec(i_dim) = (2.0 * arma::datum::pi) * hp_gamma_vec(i_dim) * q_sin_2theta_sum;
+            q_Hr_prod_vec(i_dim) = (2.0 * arma::datum::pi) * hp_gamma_vec(i_dim) * q_sin_2theta_sum;
         }
 
-        return d_kern_sum_d_x_post_vec;
+        return q_Hr_prod_vec;
     }
 
     // The same gradient for a batch of query points, returned as (n_dim_input, n_post), half the rows of the
     // feature-space arguments it is built from.
-    arma::mat calc_d_kern_sum_d_x_post_batch(
+    arma::mat calc_kern_q_Hr_prod_mat(
             const arma::mat& Ydot_nfeature_npost_mat,
             const arma::mat& q_ydot_sum_nfeature_npost_mat,
             const arma::rowvec& /*q_sum_row*/,
-            const arma::vec& hp_gamma_vec,
-            const double model_scale) const override {
+            const arma::vec& hp_gamma_vec) const override {
         const int n_dim = static_cast<int>(hp_gamma_vec.n_elem);
         const int n_post = static_cast<int>(Ydot_nfeature_npost_mat.n_cols);
-        const arma::vec dim_scale_vec = (model_scale * 2.0 * arma::datum::pi) * hp_gamma_vec;
-        arma::mat d_kern_sum_d_x_post_ndim_npost_mat(n_dim, n_post);
+        const arma::vec dim_scale_vec = (2.0 * arma::datum::pi) * hp_gamma_vec;
+        arma::mat q_Hr_prod_ndim_npost_mat(n_dim, n_post);
 
         // The same axis cross product, the caller's q_ydot_sum_nfeature_npost_mat already holding the q-weighted
         // training sums. Query outer, so all three matrices are walked down one column at a time.
         for (int i_post = 0; i_post < n_post; ++i_post) {
             for (int i_dim = 0; i_dim < n_dim; ++i_dim)
-                d_kern_sum_d_x_post_ndim_npost_mat(i_dim, i_post) = dim_scale_vec(i_dim)
+                q_Hr_prod_ndim_npost_mat(i_dim, i_post) = dim_scale_vec(i_dim)
                         * (Ydot_nfeature_npost_mat(n_dim + i_dim, i_post) * q_ydot_sum_nfeature_npost_mat(i_dim, i_post)
                            - Ydot_nfeature_npost_mat(i_dim, i_post)
                                    * q_ydot_sum_nfeature_npost_mat(n_dim + i_dim, i_post));
         }
 
-        return d_kern_sum_d_x_post_ndim_npost_mat;
+        return q_Hr_prod_ndim_npost_mat;
     }
 
    private:
@@ -352,7 +349,7 @@ class Periodic final : public KernelStationary {
         const arma::uword n_feature_expected = static_cast<arma::uword>(2 * n_dim);
         if (n_feature_post != n_feature_expected || n_feature_train != n_feature_expected)
             throw gpflash::ErrorInvalidInput(
-                    "gpflash::kernel::Periodic::calc_d_kern_sum_d_x_post: the feature-space arguments must hold "
+                    "gpflash::kernel::Periodic::calc_kern_q_Hr_prod_vec: the feature-space arguments must hold "
                     "twice as many features as hp_gamma_vec has elements, one cosine and one sine axis per input "
                     "dimension.");
     }

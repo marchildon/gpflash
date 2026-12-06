@@ -1,6 +1,6 @@
 // The independent-optimization split over MPI processes: the only test compiled with GPFLASH_HAVE_MPI=1 and
 // launched on several processes, so it is what keeps that path from rotting. Four properties, none checkable
-// from one process: every process reaches the same answer, that answer equals the one a single process reaches
+// from one process: every process reaches the same answer, that answer is the one a single process reaches
 // alone, a failure in one surfaces on all of them rather than stranding the others in a collective, and
 // processes handed different problems all refuse rather than combining them.
 //
@@ -34,14 +34,16 @@ constexpr int kNTrain = 60;
 constexpr int kNDim = 2;
 // Coprime with GPFLASH_MPI_TEST_N_PROC in CMakeLists.txt, so the round-robin split is uneven.
 constexpr int kNIndOptz = 7;
+// How far apart two fits at one optimum may stop: the MLL is flat to first order there.
+constexpr double kMllSlack = 1e-6;
 
 gpflash::TrainingData build_train_data() {
     std::mt19937_64 rng(7);
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = draw_uniform_mat(rng, kNDim, kNTrain);
-    train_data.f_train_vec = arma::vec(kNTrain);
+    train_data.f_val_train_vec = arma::vec(kNTrain);
     for (int i_train = 0; i_train < kNTrain; ++i_train)
-        train_data.f_train_vec(i_train) = std::sin(3.0 * train_data.X_ndim_ntrain_mat(0, i_train));
+        train_data.f_val_train_vec(i_train) = std::sin(3.0 * train_data.X_ndim_ntrain_mat(0, i_train));
     train_data.sig2_f_val = 1e-4;
     return train_data;
 }
@@ -85,8 +87,8 @@ bool test_all_process_agree(const char* name, const int n_rank, const bool is_re
     MPI_Allreduce(ln_hp_vec.memptr(), ln_hp_max_vec.memptr(), n_hp_optz, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     const double ln_hp_spread = arma::max(ln_hp_max_vec - ln_hp_min_vec);
 
-    // Bitwise, not to a tolerance: below PERF_OMP_MIN_N_POINT each optimization is deterministic and the gather
-    // adds only exact zeros, so any difference is a defect rather than rounding.
+    // Bitwise, not to a tolerance: one process computes each column and the gather adds only exact zeros, so any
+    // difference is a defect rather than rounding, whatever the BLAS does.
     const bool pass = mll_min == mll_max && n_eval_min == n_eval_max && ln_hp_spread == 0.0
             && mll_optz_result.n_ind_optz_run() == kNIndOptz;
     if (!is_reporting_process) return pass;
@@ -105,19 +107,44 @@ bool test_all_process_agree(const char* name, const int n_rank, const bool is_re
     return report(name, pass, detail);
 }
 
-// Consensus is not correctness: every process can agree on a record the gather dropped a column from. The same
-// deterministic fit runs twice, over MPI_COMM_WORLD and then over MPI_COMM_SELF, where each process runs every
-// optimization alone and no collective is entered, and each process compares the two records entry by entry
-// before the verdicts are reduced.
+// Consensus is not correctness: every process can agree on a record the gather dropped a column from. The same search
+// runs twice, over MPI_COMM_WORLD and then over MPI_COMM_SELF, where each process runs every optimization alone and no
+// collective is entered, and each process compares the two records before the verdicts are reduced.
+//
+// The record is compared bitwise on a synthetic objective, where no BLAS runs, so any difference is the gather's. A
+// real fit computes each column under another process's BLAS state, so it only has to reach the same MLL.
 bool test_distributed_matches_serial(const char* name, const int n_rank, const bool is_reporting_process) {
-    const gpflash::MllOptzResult distributed_result =
-            gpflash::select_hp_with_max_mll(build_train_data(), build_optz_options());
-    const gpflash::MllOptzResult serial_result = gpflash::select_hp_with_max_mll(
-            build_train_data(), build_optz_options(), gpflash::ParallelContext(MPI_COMM_SELF));
-    const gpflash::MultistartResult& distributed_multistart = distributed_result.multistart_result;
-    const gpflash::MultistartResult& serial_multistart = serial_result.multistart_result;
+    const gpflash::TrainingData train_data = build_train_data();
+    const gpflash::OptzOptions optz_opts = build_optz_options();
+    const gpflash::detail::MllOptzObjective optz_objective(train_data, optz_opts, "test");
+    const gpflash::HpOptzLayout& hp_optz_layout = optz_objective.hp_optz_layout();
+    const arma::vec x_center_vec = arma::zeros<arma::vec>(train_data.X_ndim_ntrain_mat.n_rows);
+    const gpflash::OptzRegion optz_region = gpflash::detail::build_optz_region(
+            train_data,
+            x_center_vec,
+            arma::var(train_data.f_val_train_vec),
+            optz_opts,
+            gpflash::OptzSeeding(),
+            hp_optz_layout,
+            "test");
+    // Off-centre and unequally curved, so the solves take different paths from their different starts.
+    const gpflash::detail::ObjectiveFun quadratic_objective = [](const arma::vec& ln_hp_vec,
+                                                                 arma::vec* grad_vec_out) -> double {
+        const arma::vec offset_vec = ln_hp_vec - 0.3;
+        const arma::vec curvature_vec = arma::regspace<arma::vec>(1.0, static_cast<double>(ln_hp_vec.n_elem));
+        if (grad_vec_out) *grad_vec_out = 2.0 * (curvature_vec % offset_vec);
+        return arma::dot(curvature_vec, arma::square(offset_vec));
+    };
+    const gpflash::MultistartResult distributed_multistart = gpflash::detail::run_multistart(
+            optz_region, hp_optz_layout, quadratic_objective, optz_opts, gpflash::ParallelContext(), "test");
+    const gpflash::MultistartResult serial_multistart = gpflash::detail::run_multistart(
+            optz_region,
+            hp_optz_layout,
+            quadratic_objective,
+            optz_opts,
+            gpflash::ParallelContext(MPI_COMM_SELF),
+            "test");
 
-    // Bitwise, for the reason test_all_process_agree gives.
     const bool shapes_match = distributed_multistart.n_ind_optz_run() == serial_multistart.n_ind_optz_run()
             && distributed_multistart.ln_hp_mat.n_rows == serial_multistart.ln_hp_mat.n_rows;
     double worst_diff = 0.0;
@@ -126,14 +153,14 @@ bool test_distributed_matches_serial(const char* name, const int n_rank, const b
                 {arma::abs(distributed_multistart.ln_hp_mat - serial_multistart.ln_hp_mat).max(),
                  arma::abs(distributed_multistart.ln_hp_init_mat - serial_multistart.ln_hp_init_mat).max(),
                  arma::abs(distributed_multistart.start_field_mat - serial_multistart.start_field_mat).max()});
-    // start_field_mat holds each start's objective, evaluation counts and stop reason; the winner and the fitted
-    // hyperparameters checked next are what a caller reads.
-    const bool winner_matches = distributed_multistart.idx_best() == serial_multistart.idx_best()
-            && distributed_result.mll() == serial_result.mll()
-            && arma::abs(distributed_result.hp_val_struct.hp_gamma_vec - serial_result.hp_val_struct.hp_gamma_vec).max()
-                    == 0.0;
 
-    const int pass_local = (shapes_match && worst_diff == 0.0 && winner_matches) ? 1 : 0;
+    // A real fit, which is what a caller reads.
+    const gpflash::MllOptzResult distributed_result = gpflash::select_hp_with_max_mll(train_data, optz_opts);
+    const gpflash::MllOptzResult serial_result =
+            gpflash::select_hp_with_max_mll(train_data, optz_opts, gpflash::ParallelContext(MPI_COMM_SELF));
+    const double fit_mll_diff = std::fabs(distributed_result.mll() - serial_result.mll());
+
+    const int pass_local = (shapes_match && worst_diff == 0.0 && fit_mll_diff < kMllSlack) ? 1 : 0;
     int pass_every_process = 0;
     MPI_Allreduce(&pass_local, &pass_every_process, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if (!is_reporting_process) return pass_every_process == 1;
@@ -142,18 +169,18 @@ bool test_distributed_matches_serial(const char* name, const int n_rank, const b
     std::snprintf(
             detail,
             sizeof(detail),
-            "n_rank=%d  shapes=%d  worst_entry_diff=%.1e  winner+mll+hp_gamma match=%d",
+            "n_rank=%d  shapes=%d  worst_entry_diff=%.1e  fit_mll_diff=%.1e",
             n_rank,
             static_cast<int>(shapes_match),
             worst_diff,
-            static_cast<int>(winner_matches));
+            fit_mll_diff);
     return report(name, pass_every_process == 1, detail);
 }
 
 // One process handed a different problem must make every process raise, rather than the gather summing columns
 // from two searches. The last process dissents in turn on a count that sizes the collectives, on a training value
-// that does not, and on each model field, which changes no count at all. With one process there is no peer to
-// disagree with, so nothing raises.
+// that does not, and on each model field, each fixed value and the priors, which change no count at all. With one
+// process there is no peer to disagree with, so nothing raises.
 bool test_input_disagreement_reaches_all_process(const char* name, const int n_rank, const bool is_reporting_process) {
     int i_rank = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &i_rank);
@@ -169,7 +196,11 @@ bool test_input_disagreement_reaches_all_process(const char* name, const int n_r
         Symmetry,
         MeanModelConstant,
         MeanModelDegree,
-        MeanModelEigMaxUbMethod
+        MeanModelEigMaxUbMethod,
+        HpSig2KFixed,
+        HpGammaFixed,
+        HpKernExtraFixed,
+        HpPrior
     };
 
     // field_name is what the comparison that catches the dissent names, on every process.
@@ -186,7 +217,11 @@ bool test_input_disagreement_reaches_all_process(const char* name, const int n_r
             {DissentOn::Symmetry, "ModelOptions::symmetry_spec"},
             {DissentOn::MeanModelConstant, "ModelOptions::has_mean_model_constant"},
             {DissentOn::MeanModelDegree, "ModelOptions::mean_model_degree_vec"},
-            {DissentOn::MeanModelEigMaxUbMethod, "ModelOptions::mean_model_eig_max_ub_method"}};
+            {DissentOn::MeanModelEigMaxUbMethod, "ModelOptions::mean_model_eig_max_ub_method"},
+            {DissentOn::HpSig2KFixed, "OptzOptions::hp_sig2_k_fixed"},
+            {DissentOn::HpGammaFixed, "OptzOptions::hp_gamma_fixed_vec"},
+            {DissentOn::HpKernExtraFixed, "OptzOptions::hp_kern_extra_fixed_vec"},
+            {DissentOn::HpPrior, "the priors"}};
 
     bool pass = true;
     std::string failed_case_list;  // DissentOn indices, in declaration order
@@ -194,13 +229,19 @@ bool test_input_disagreement_reaches_all_process(const char* name, const int n_r
         const DissentOn dissent_on = dissent_case.dissent_on;
         gpflash::OptzOptions optz_opts = build_optz_options();
         gpflash::TrainingData train_data = build_train_data();
+        // Every process fixes hp_sig2_k, so the search vectors keep one length and only the value can differ.
+        if (dissent_on == DissentOn::HpSig2KFixed) optz_opts.hp_sig2_k_fixed = 1.0;
+        // Likewise one hp_gamma component. The kernel has no extras, so its fixed-value vector is not read, but every
+        // process must still be given the same one.
+        if (dissent_on == DissentOn::HpGammaFixed) optz_opts.hp_gamma_fixed_vec = {1.0, -1.0};
+        if (dissent_on == DissentOn::HpKernExtraFixed) optz_opts.hp_kern_extra_fixed_vec = {1.0};
         if (is_dissenting_process) {
             switch (dissent_on) {
                 case DissentOn::CollectiveCount:
                     optz_opts.n_ind_optz = kNIndOptz + 1;
                     break;
                 case DissentOn::TrainingValue:
-                    train_data.f_train_vec(0) += 1.0;
+                    train_data.f_val_train_vec(0) += 1.0;
                     break;
                 // Matern52 declares as many hyperparameters as the SqExp the other processes hold, so every
                 // count the search compares still agrees and only the model comparison can catch this.
@@ -229,6 +270,19 @@ bool test_input_disagreement_reaches_all_process(const char* name, const int n_r
                     break;
                 case DissentOn::MeanModelEigMaxUbMethod:
                     optz_opts.model_options.mean_model_eig_max_ub_method = gpflash::EigMaxUbMethod::Gershgorin;
+                    break;
+                case DissentOn::HpSig2KFixed:
+                    optz_opts.hp_sig2_k_fixed = 2.0;
+                    break;
+                case DissentOn::HpGammaFixed:
+                    optz_opts.hp_gamma_fixed_vec = {2.0, -1.0};
+                    break;
+                case DissentOn::HpKernExtraFixed:
+                    optz_opts.hp_kern_extra_fixed_vec = {2.0};
+                    break;
+                // A valid prior, which changes the objective but not the search vector's length.
+                case DissentOn::HpPrior:
+                    optz_opts.hp_gamma_prior.kind = gpflash::HpPriorKind::LogNormal;
                     break;
             }
         }
@@ -357,19 +411,25 @@ bool test_start_failure_paths(const char* name, const int n_rank, const bool is_
     const gpflash::OptzOptions optz_opts = build_optz_options();
     const gpflash::ParallelContext parallel_context;
     const gpflash::detail::MllOptzObjective optz_objective(train_data, optz_opts, "test");
-    const gpflash::HpOptzLayout& hp_optz_layout = optz_objective.layout();
-    const double f_train_residual_var = arma::var(train_data.f_train_vec);  // the constant mean model's
+    const gpflash::HpOptzLayout& hp_optz_layout = optz_objective.hp_optz_layout();
+    const double f_val_train_residual_var = arma::var(train_data.f_val_train_vec);  // the constant mean model's
     const arma::vec x_center_vec = arma::zeros<arma::vec>(train_data.X_ndim_ntrain_mat.n_rows);
     const gpflash::OptzRegion optz_region = gpflash::detail::build_optz_region(
-            train_data, x_center_vec, f_train_residual_var, optz_opts, gpflash::OptzSeeding(), hp_optz_layout, "test");
+            train_data,
+            x_center_vec,
+            f_val_train_residual_var,
+            optz_opts,
+            gpflash::OptzSeeding(),
+            hp_optz_layout,
+            "test");
 
     // A convex quadratic that raises at exactly optz_region.start_vec, which only optimization 0 evaluates. A failing
     // half-space would also catch every solve that steps through it.
     const arma::vec ln_hp_start_vec = optz_region.start_vec;
-    const gpflash::detail::LocalObjective one_failing_objective =
+    const gpflash::detail::ObjectiveFun one_failing_objective =
             [ln_hp_start_vec](const arma::vec& ln_hp_vec, arma::vec* grad_vec_out) -> double {
         if (arma::approx_equal(ln_hp_vec, ln_hp_start_vec, "absdiff", 0.0))
-            throw gpflash::ErrorNumericalFailure("seeded failure at the heuristic start");
+            throw gpflash::ErrorNumericalFailure("seeded failure at the default start");
         if (grad_vec_out) *grad_vec_out = 2.0 * ln_hp_vec;
         return arma::dot(ln_hp_vec, ln_hp_vec);
     };
@@ -404,10 +464,10 @@ bool test_start_failure_paths(const char* name, const int n_rank, const bool is_
     // The winner ran.
     const bool winner_survived = survived
             && multistart_result.stop_reason(multistart_result.idx_best()) != gpflash::OptzStopReason::Failed
-            && gpflash::detail::is_finite_val(multistart_result.mll());
+            && gpflash::detail::is_finite_val(multistart_result.best_objective_val());
 
     // All failing ends the fit, on every process.
-    const gpflash::detail::LocalObjective always_failing_objective = [](const arma::vec&, arma::vec*) -> double {
+    const gpflash::detail::ObjectiveFun always_failing_objective = [](const arma::vec&, arma::vec*) -> double {
         throw gpflash::ErrorNumericalFailure("seeded failure at every start");
     };
     bool all_failed_raised = false;
@@ -424,11 +484,11 @@ bool test_start_failure_paths(const char* name, const int n_rank, const bool is_
     MPI_Allreduce(&all_failed_flag, &n_least_all_failed, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
 
     // A defect on one process ends the fit on every process: the one that raised rethrows its own type, and the rest
-    // throw ErrorPeerFailure naming it. Only optimization 0 evaluates the heuristic start, and process 0 runs it.
-    const gpflash::detail::LocalObjective one_defective_objective =
+    // throw ErrorPeerFailure naming it. Only optimization 0 evaluates the default start, and process 0 runs it.
+    const gpflash::detail::ObjectiveFun one_defective_objective =
             [ln_hp_start_vec](const arma::vec& ln_hp_vec, arma::vec* grad_vec_out) -> double {
         if (arma::approx_equal(ln_hp_vec, ln_hp_start_vec, "absdiff", 0.0))
-            throw gpflash::ErrorNotImplemented("seeded defect at the heuristic start");
+            throw gpflash::ErrorNotImplemented("seeded defect at the default start");
         if (grad_vec_out) *grad_vec_out = 2.0 * ln_hp_vec;
         return arma::dot(ln_hp_vec, ln_hp_vec);
     };

@@ -9,13 +9,12 @@
 #pragma once
 
 #include <armadillo>
-#include <ctime>  // std::time, for the save stamp
+#include <ctime>   // std::time, for the save stamp
+#include <limits>  // std::numeric_limits
 #include <string>
-#include <type_traits>  // std::enable_if, std::is_enum, for the integer slot overloads
+#include <type_traits>  // std::enable_if, std::is_enum, for the integer slot overloads; std::extent
 
 #include "gpflash/Version.hpp"                              // GPFLASH_VERSION_* (macros only; header-safe)
-#include "gpflash/inputs/EigMaxUbMethod.hpp"                // EigMaxUbMethod
-#include "gpflash/inputs/KernelId.hpp"                      // kernel::KernelId
 #include "gpflash/posterior_cache/CacheInfo.hpp"            // CacheInfo, check_cache_info
 #include "gpflash/posterior_cache/Hdf5Store.hpp"            // cache_error, the array and string helpers
 #include "gpflash/posterior_cache/PosteriorModelInfo.hpp"   // PosteriorModelInfo
@@ -24,13 +23,19 @@
 namespace gpflash {
 namespace cache {
 
-// Bump on any change to what the file stores or what a stored value means: a slot or array added, renamed or
-// reoriented, or numerics that change L_Sigma at the same inputs. Checked for equality, so a mismatch either way
-// is a refusal.
+// The format version is major.minor. A build loads a file of its own major version and a minor version no higher than
+// its own, reading the header slots the file lacks as 0, and refuses every other file, and any older file whose stored
+// factor this build would not make (load_precompute_after_header). Which to bump (README.md, "Format versions"):
+//   - minor: an addition a file can do without, a slot at the end of either header where 0 means what its absence
+//     means, or an array such a slot marks present. Add the new lengths to cache_header_lengths_by_minor_version.
+//   - major, resetting the minor to 0: any other change, numerics that change L_Sigma at the same inputs included,
+//     unless the loader can identify and refuse the affected older files, as 1.1 does for 1.0 files of noisy models
+//     whose k(x, x) is not 1.
 //
-// Two things never change: the header_u64 array name and slot 0 holding the version. They are how a reader of
+// Two things never change: the header_u64 array name and slot 0 holding the major version. They are how a reader of
 // any version recognizes a GpFlash cache and reports a foreign one.
 constexpr int cache_format_version = 1;
+constexpr int cache_format_minor_version = 1;
 
 // A "slot" is a scalar's fixed position in a header vector: slot_x indexes the element carrying x. The trailing
 // entry counts the slots, so no length is hand-written. Every value stores as u64 or double whatever its C++
@@ -54,7 +59,7 @@ enum CacheIntegerIndex : arma::uword {
     // What it was fitted to, and whether L_Sigma is in the file.
     slot_input_hash,
     slot_has_variance_data,
-    // How the nugget was sized, beside slot_cond_max in the real header.
+    // How the kernel nugget was sized, beside slot_cond_max in the real header.
     slot_kmat_eig_max_ub_method,
 
     // The mean model, and how its nugget was sized.
@@ -63,6 +68,12 @@ enum CacheIntegerIndex : arma::uword {
 
     // The symmetry's kind; its mirror is an array.
     slot_symmetry_kind,
+
+    // Slots a file of a lower minor version lacks, which then read as 0 (cache_header_lengths_by_minor_version).
+    slot_format_minor_version,
+    slot_has_sig2_f_val_vec,       // whether the noise variances were given per point, then stored as sig2_f_val_vec
+    slot_n_post_cond_obs_max,      // observations the kernel nugget leaves room for (PosteriorBuildOptions)
+    slot_has_mean_model_var_data,  // whether L_Sigma^-1 Basis is stored, as lin_sol_L_Basis_ntrain_nbasis_mat
 
     n_cache_integer_slots
 };
@@ -76,8 +87,29 @@ enum CacheRealIndex : arma::uword {
     slot_sig2_f_val,
     slot_cond_max,
 
+    // Slots a file of a lower minor version lacks, which then read as 0 (cache_header_lengths_by_minor_version).
+    slot_kmat_eta,
+    slot_mean_model_eta,
+
     n_cache_real_slots
 };
+
+// The header lengths of each minor version, indexed by it. A reader checks a file's headers against the lengths of the
+// minor version the file states, then pads them with 0 to this build's lengths.
+struct CacheHeaderLengths {
+    arma::uword n_integer_slots;
+    arma::uword n_real_slots;
+};
+constexpr CacheHeaderLengths cache_header_lengths_by_minor_version[] = {
+        {slot_format_minor_version, slot_kmat_eta},   // 1.0: no minor version slot, no nugget slots
+        {n_cache_integer_slots, n_cache_real_slots},  // 1.1
+};
+static_assert(
+        std::extent<decltype(cache_header_lengths_by_minor_version)>::value == cache_format_minor_version + 1
+                && cache_header_lengths_by_minor_version[cache_format_minor_version].n_integer_slots
+                        == n_cache_integer_slots
+                && cache_header_lengths_by_minor_version[cache_format_minor_version].n_real_slots == n_cache_real_slots,
+        "one entry per minor version, the last this build's headers");
 
 // ════════════════ implementation ═════════════════════════════════════════════
 namespace detail {
@@ -86,6 +118,8 @@ namespace detail {
 constexpr const char* header_u64_name = "header_u64";
 constexpr const char* header_real_name = "header_real";
 constexpr const char* note_name = "note";
+constexpr const char* sig2_f_val_vec_name = "sig2_f_val_vec";
+constexpr const char* lin_sol_L_Basis_name = "lin_sol_L_Basis_ntrain_nbasis_mat";
 
 // ── CacheInfo <-> the file ───────────────────────────────────────────────────
 // Gather it from a fit, write it, read it back.
@@ -99,6 +133,8 @@ inline CacheInfo make_cache_info(
     CacheInfo cache_info;
     cache_info.post_model_info = post_model_info;
     cache_info.format_version = cache_format_version;
+    cache_info.format_minor_version = cache_format_minor_version;
+    cache_info.has_sig2_f_val_vec = !post_model_info.sig2_f_val_vec.is_empty();
     cache_info.n_dim = post_precompute.n_dim;
     cache_info.n_train = post_precompute.n_train;
     cache_info.n_feature = post_precompute.n_feature;
@@ -108,6 +144,9 @@ inline CacheInfo make_cache_info(
     // Stamped here rather than by the caller, so every file carries one.
     cache_info.saved_unix_time_s = static_cast<arma::u64>(std::time(nullptr));
     cache_info.has_variance_data = file_has_variance_data;
+    // Absent from a precompute loaded from a file of format 1.0, which cannot regain it.
+    cache_info.has_mean_model_var_data = file_has_variance_data && post_precompute.mean_model.n_basis() > 0
+            && !post_precompute.L_mean_model_gram_mat_lower.is_empty();
     cache_info.hp_sig2_k = post_precompute.hp_sig2_k;
     cache_info.has_mean_model_constant = post_precompute.mean_model.has_constant;
     cache_info.symmetry_kind = to_symmetry_kind(post_precompute.symmetry_spec);
@@ -139,20 +178,30 @@ inline void apply_to_header_slots(
     integer_slot_operation(slot_has_mean_model_constant, cache_info.has_mean_model_constant);
     integer_slot_operation(slot_mean_model_eig_max_ub_method, cache_info.post_model_info.mean_model_eig_max_ub_method);
     integer_slot_operation(slot_symmetry_kind, cache_info.symmetry_kind);
+    integer_slot_operation(slot_format_minor_version, cache_info.format_minor_version);
+    integer_slot_operation(slot_has_sig2_f_val_vec, cache_info.has_sig2_f_val_vec);
+    integer_slot_operation(slot_n_post_cond_obs_max, cache_info.post_model_info.n_post_cond_obs_max);
+    integer_slot_operation(slot_has_mean_model_var_data, cache_info.has_mean_model_var_data);
 
     real_slot_operation(slot_hp_sig2_k, cache_info.hp_sig2_k);
     real_slot_operation(slot_mll, cache_info.post_model_info.mll);
     real_slot_operation(slot_sig2_f_val, cache_info.post_model_info.sig2_f_val);
     real_slot_operation(slot_cond_max, cache_info.post_model_info.cond_max);
+    real_slot_operation(slot_kmat_eta, cache_info.post_model_info.kmat_eta);
+    real_slot_operation(slot_mean_model_eta, cache_info.post_model_info.mean_model_eta);
 }
 
 // An integer slot's value back as its field's type, one overload per type a slot may carry, so a field of any other
 // type fails to compile until its conversion is written here. A count or an enum was stored from an int, so it
-// reads back through one; a hash or a time needs all 64 bits.
-inline void fill_from_integer_slot(const arma::u64 slot_val, int& field_out) { field_out = static_cast<int>(slot_val); }
+// reads back through one; a hash or a time needs all 64 bits. A corrupt slot too large for an int reads as -1, which
+// every count and enum check refuses.
+inline int to_int_slot_val(const arma::u64 slot_val) {
+    return slot_val > static_cast<arma::u64>(std::numeric_limits<int>::max()) ? -1 : static_cast<int>(slot_val);
+}
+inline void fill_from_integer_slot(const arma::u64 slot_val, int& field_out) { field_out = to_int_slot_val(slot_val); }
 template <class EnumT, typename std::enable_if<std::is_enum<EnumT>::value, int>::type = 0>
 inline void fill_from_integer_slot(const arma::u64 slot_val, EnumT& field_out) {
-    field_out = static_cast<EnumT>(static_cast<int>(slot_val));
+    field_out = static_cast<EnumT>(to_int_slot_val(slot_val));
 }
 inline void fill_from_integer_slot(const arma::u64 slot_val, arma::u64& field_out) { field_out = slot_val; }
 inline void fill_from_integer_slot(const arma::u64 slot_val, bool& field_out) { field_out = slot_val != 0; }
@@ -175,6 +224,8 @@ inline void save_cache_info(const std::string& path, const CacheInfo& cache_info
     save_array(path, header_u64_name, integer_header_vec, caller);
     save_array(path, header_real_name, real_header_vec, caller);
     save_string(path, note_name, cache_info.note, caller);
+    if (cache_info.has_sig2_f_val_vec)
+        save_array(path, sig2_f_val_vec_name, cache_info.post_model_info.sig2_f_val_vec, caller);
 }
 
 // Every scalar the file carries, read and validated. The only place they are read, so all readers agree.
@@ -183,27 +234,45 @@ inline CacheInfo load_cache_info(const std::string& path, const char* caller) {
 
     arma::u64_vec integer_header_vec;
     load_array(path, header_u64_name, integer_header_vec, caller);
-    // The version first, before either length: slot 0 has held it in every version, so a file another version
-    // wrote is refused by name whatever else that version changed.
+    // The major version first: every version keeps it in slot 0, so a file of another major version is refused with
+    // its version named, before a length check could refuse it for a reason that hides the real one.
     if (integer_header_vec.is_empty()) throw cache_error(caller, "the integer header of " + path + " is empty");
     if (integer_header_vec(slot_format_version) != static_cast<arma::u64>(cache_format_version))
         throw cache_error(
                 caller,
                 path + " was written by cache format version " + std::to_string(integer_header_vec(slot_format_version))
                         + "; this build reads version " + std::to_string(cache_format_version));
-    if (integer_header_vec.n_elem != n_cache_integer_slots)
+
+    // Then the minor version, for the same reason: a file of a higher minor version has longer headers. A header that
+    // ends before the minor version slot is minor version 0.
+    const arma::u64 format_minor_version =
+            integer_header_vec.n_elem > slot_format_minor_version ? integer_header_vec(slot_format_minor_version) : 0;
+    if (format_minor_version > static_cast<arma::u64>(cache_format_minor_version))
         throw cache_error(
                 caller,
-                "the integer header of " + path + " holds " + std::to_string(integer_header_vec.n_elem)
-                        + " slots, not the " + std::to_string(static_cast<int>(n_cache_integer_slots))
-                        + " this build reads");
+                path + " was written by cache format version " + std::to_string(cache_format_version) + "."
+                        + std::to_string(format_minor_version) + "; this build reads up to "
+                        + std::to_string(cache_format_version) + "." + std::to_string(cache_format_minor_version));
     arma::vec real_header_vec;
     load_array(path, header_real_name, real_header_vec, caller);
-    if (real_header_vec.n_elem != n_cache_real_slots)
-        throw cache_error(
-                caller,
-                "the real header of " + path + " holds " + std::to_string(real_header_vec.n_elem) + " slots, not the "
-                        + std::to_string(static_cast<int>(n_cache_real_slots)) + " this build reads");
+
+    // Each header must have its minor version's length; padding it to this build's length reads the slots it does not
+    // have as 0.
+    const CacheHeaderLengths& header_lengths = cache_header_lengths_by_minor_version[format_minor_version];
+    const auto check_header_length = [&](const char* header_name,
+                                         const arma::uword n_slots,
+                                         const arma::uword n_expected) {
+        if (n_slots != n_expected)
+            throw cache_error(
+                    caller,
+                    std::string("the ") + header_name + " header of " + path + " holds " + std::to_string(n_slots)
+                            + " slots, not the " + std::to_string(n_expected) + " of format "
+                            + std::to_string(cache_format_version) + "." + std::to_string(format_minor_version));
+    };
+    check_header_length("integer", integer_header_vec.n_elem, header_lengths.n_integer_slots);
+    check_header_length("real", real_header_vec.n_elem, header_lengths.n_real_slots);
+    integer_header_vec.resize(n_cache_integer_slots);
+    real_header_vec.resize(n_cache_real_slots);
 
     CacheInfo cache_info;
     apply_to_header_slots(
@@ -213,6 +282,8 @@ inline CacheInfo load_cache_info(const std::string& path, const char* caller) {
             },
             [&real_header_vec](const CacheRealIndex slot, double& field) { field = real_header_vec(slot); });
     cache_info.note = load_string(path, note_name);
+    if (cache_info.has_sig2_f_val_vec)
+        load_array(path, sig2_f_val_vec_name, cache_info.post_model_info.sig2_f_val_vec, caller);
 
     // Unwrapped: these came off disk, so this is input validation and must run in release too.
     check_cache_info(cache_info, caller);
@@ -222,7 +293,8 @@ inline CacheInfo load_cache_info(const std::string& path, const char* caller) {
 // ── The array list ───────────────────────────────────────────────────────────
 // The record of which arrays a file holds and what each is called. array_operation(array_name, data_array) is
 // applied to every array, save and load passing their own, so neither can carry a name the other does not, and
-// each stored name sits beside the member it carries. L_Sigma is stored packed, beside the list rather than in it.
+// each stored name sits beside the member it carries. Beside the list rather than in it, each written only where a
+// header flag marks it: L_Sigma, stored packed, lin_sol_L_Basis_ntrain_nbasis_mat and sig2_f_val_vec.
 template <class PrecomputeT, class ArrayOperation>
 inline void apply_to_named_arrays(PrecomputeT& post_precompute, ArrayOperation&& array_operation) {
     array_operation("x_center_vec", post_precompute.x_center_vec);

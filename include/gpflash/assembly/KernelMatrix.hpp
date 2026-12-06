@@ -1,15 +1,15 @@
 /**
  * KernelMatrix.hpp -- build the training kernel matrix K from the scaled feature points Ydot.
  *
- * Three steps on one buffer, in two functions:
+ * Three steps on one buffer:
  *
- *   1) build_gram_lower_tri fills the lower triangle, diagonal included, with the Gram cross terms.
+ *   1) fill_inner_prod_self_lower_tri fills the lower triangle, diagonal included, with the Gram cross terms.
  *   2) Each cross term becomes the single scalar the kernel reads.
  *   3) That is overwritten with the kernel value.
  *
- * Steps 2 and 3 are calc_gram_to_kmat_inplace, which hands one column at a time to the kernel's
- * calc_kmat_column_inplace and does both there. build_kmat_lower_tri runs all three; they are separate so a
- * caller can read the squared norms off the Gram diagonal before step 3 replaces it with K's own.
+ * Steps 2 and 3 are calc_gram_to_kmat_inplace, one column at a time through the kernel's calc_kmat_column_inplace.
+ * build_kern_assembly runs step 1 itself, so it can read the squared norms off the Gram diagonal before step 3
+ * replaces it. calc_kmat_lower runs all three, for the tests.
  *
  * K comes out raw, with no nugget and no noise. A caller that goes on to factorize conditions it first.
  */
@@ -29,7 +29,7 @@ namespace detail {
 // because the kernel's SIMD loop needs them contiguous.
 //
 // Where store_hp_grad_factors asks, the per-value derivative factor c^(rdot) is kept in the strict upper
-// triangle, column-major, so the hyperparameter gradient need not evaluate the kernel again.
+// triangle, column-major, so the MLL gradient need not evaluate the kernel again.
 //
 // ydot_inner_prod_mat strict lower memory: IN: ydot_inner_prod, OUT: kernel values
 // ydot_inner_prod_mat diag memory:         IN: ydot_sq_norm,    OUT: kern_diag_val
@@ -63,7 +63,7 @@ inline void calc_gram_to_kmat_inplace(
 }
 
 // The Gram cross terms in the lower triangle, DSYRK leaving ||ydot_i||^2 on the diagonal.
-inline arma::mat build_gram_lower_tri(const arma::mat& Ydot_nfeature_ntrain_mat) {
+inline arma::mat calc_gram_mat_lower(const arma::mat& Ydot_nfeature_ntrain_mat) {
     const int n_train = static_cast<int>(Ydot_nfeature_ntrain_mat.n_cols);
 
     arma::mat Gram_mat_lower(n_train, n_train, arma::fill::none);
@@ -79,12 +79,12 @@ inline arma::mat build_gram_lower_tri(const arma::mat& Ydot_nfeature_ntrain_mat)
  * Each step names its parameter for what it receives, so one buffer arrives as ydot_inner_prod_mat and leaves
  * as K_mat_lower.
  */
-inline arma::mat build_kmat_lower_tri(
+inline arma::mat calc_kmat_lower(
         const kernel::KernelBase& kern_fun,
         const arma::mat& Ydot_nfeature_ntrain_mat,
         const double* hp_kern_extra_ptr,
         const bool store_hp_grad_factors) {
-    arma::mat K_mat_lower = build_gram_lower_tri(Ydot_nfeature_ntrain_mat);
+    arma::mat K_mat_lower = calc_gram_mat_lower(Ydot_nfeature_ntrain_mat);
     const arma::vec ydot_sq_norm_vec = K_mat_lower.diag();
     calc_gram_to_kmat_inplace(kern_fun, K_mat_lower, ydot_sq_norm_vec, hp_kern_extra_ptr, store_hp_grad_factors);
 

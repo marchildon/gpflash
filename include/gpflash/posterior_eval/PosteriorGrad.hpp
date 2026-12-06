@@ -1,22 +1,22 @@
 /**
  * PosteriorGrad.hpp -- the input-space gradients of the GP posterior.
  *
- * Notation is the GpFlash paper's, with the mean model in source symbols. For a query point x', training points
- * x_i, signal variance sigma_k^2, prior mean basis(x')^T hp_beta_vec with hp_beta_vec the mean model weights and
- * Basis the mean model basis at the training points, and k_* the cross-covariance vector k(x', x_i):
+ * Notation is the GpFlash paper's (arXiv:2610.16861), with the mean model in source symbols. For a query point x',
+ * training points x_i, signal variance sigma_k^2, prior mean basis(x')^T hp_beta_vec with hp_beta_vec the mean model
+ * weights and Basis the mean model basis at the training points, and k_* the cross-covariance vector k(x', x_i):
  *
  *     d(mean)/d(x')     = d(basis(x')^T hp_beta_vec)/d(x') + sigma_k^2 q_mu^T H^(r)
  *     d(variance)/d(x') = sigma_k^2 d(k(x', x'))/d(x') - 2 sigma_k^4 q_sigma^T H^(r)
  *
- * Both weight vectors fold the kernel's shared derivative factor c^(rdot) = s^(rdot) c^(k), which the
+ * Both q vectors fold the kernel's shared derivative factor c^(rdot) = s^(rdot) c^(k), which the
  * cross-covariance already left behind, into one of the two solves:
  *
- *     q_mu    = v_res         (.) c^(rdot),  v_res = Sigma^-1 (f_train - Basis hp_beta_vec), solved once at fit time
+ *     q_mu    = v_res         (.) c^(rdot),  v_res = Sigma^-1 (f_val_train - Basis hp_beta_vec), solved at the build
  *     q_sigma = Sigma^-1 k_*  (.) c^(rdot)
  *
- * with (.) elementwise. One function sums q against H^(r) for either, so outside it the two gradients differ only
- * in their solve, their leading factor, and the term each adds: the prior mean's gradient to the mean,
- * d(k(x', x'))/d(x') to the variance.
+ * with (.) elementwise. One function, calc_q_Hr_prod_*, sums q against H^(r) for either, so outside it the two
+ * gradients differ only in their solve, their leading factor, and the term each adds: the prior mean's gradient to the
+ * mean, d(k(x', x'))/d(x') to the variance.
  *
  * H^(r) is the (n_train, n_dim) matrix of kernel-specific factors h^(r,l)_i. It is summed over the training
  * index, never formed:
@@ -60,7 +60,7 @@ inline arma::mat calc_d_kern_diag_post_val_d_x_post_mat(
                 post_precompute.symmetry_spec,
                 hp_kern_extra_ptr);
 
-    return kern_fun.calc_d_kern_diag_val_d_x_post_batch(
+    return kern_fun.calc_d_kern_diag_val_d_x_post_mat(
             Ydot_nfeature_npost_mat, post_precompute.hp_gamma_vec, hp_kern_extra_ptr);
 }
 
@@ -73,7 +73,7 @@ inline arma::vec calc_d_kern_diag_post_val_d_x_post_vec(
     if (post_precompute.symmetry_spec.is_on())
         return arma::vec(calc_d_kern_diag_post_val_d_x_post_mat(kern_fun, post_precompute, arma::mat(ydot_post_vec)));
 
-    return kern_fun.calc_d_kern_diag_val_d_x_post(
+    return kern_fun.calc_d_kern_diag_val_d_x_post_vec(
             ydot_post_vec, post_precompute.hp_gamma_vec, calc_hp_kern_extra_ptr(post_precompute.hp_kern_extra_vec));
 }
 
@@ -82,7 +82,7 @@ inline arma::vec calc_d_kern_diag_post_val_d_x_post_vec(
 // q^T H^(r), the product both gradients are built from, returned (n_dim). lin_sol_vec is v_res for the mean,
 // making q_mu, or Sigma^-1 k_* for the variance, making q_sigma; the caller applies the power of sigma_k^2.
 // kern_common_rdot_mirror_post_vec is read only where symmetry is on.
-inline arma::vec calc_q_h_r_prod_vec(
+inline arma::vec calc_q_Hr_prod_vec(
         const kernel::KernelBase& kern_fun,
         const PosteriorPrecompute& post_precompute,
         const arma::vec& ydot_post_vec,
@@ -91,20 +91,20 @@ inline arma::vec calc_q_h_r_prod_vec(
         const arma::vec& lin_sol_vec) {
     // q, formed once. The kernel sums it against its own h^(r,l), so H^(r) is never materialized.
     const arma::vec q_vec = lin_sol_vec % kern_common_rdot_post_vec;
-    arma::vec q_h_r_prod_vec = kern_fun.calc_d_kern_sum_d_x_post(
+    arma::vec q_Hr_prod_vec = kern_fun.calc_kern_q_Hr_prod_vec(
             post_precompute.Ydot_ntrain_nfeature_mat, ydot_post_vec, post_precompute.hp_gamma_vec, q_vec);
-    if (!post_precompute.symmetry_spec.is_on()) return q_h_r_prod_vec;
+    if (!post_precompute.symmetry_spec.is_on()) return q_Hr_prod_vec;
 
     const arma::vec& mirror_sign_vec = post_precompute.symmetry_spec.mirror_sign_vec;
     const arma::vec q_mirror_vec = lin_sol_vec % kern_common_rdot_mirror_post_vec;
-    const arma::vec q_h_r_prod_mirror_vec = kern_fun.calc_d_kern_sum_d_x_post(
+    const arma::vec q_Hr_prod_mirror_vec = kern_fun.calc_kern_q_Hr_prod_vec(
             post_precompute.Ydot_ntrain_nfeature_mat,
-            build_mirrored_point_vec(ydot_post_vec, kern_fun.calc_feature_mirror_sign_vec(mirror_sign_vec)),
+            calc_mirrored_point_vec(ydot_post_vec, kern_fun.calc_feature_mirror_sign_vec(mirror_sign_vec)),
             post_precompute.hp_gamma_vec,
             q_mirror_vec);
-    q_h_r_prod_vec += post_precompute.symmetry_spec.parity_sign() * (mirror_sign_vec % q_h_r_prod_mirror_vec);
+    q_Hr_prod_vec += post_precompute.symmetry_spec.parity_sign() * (mirror_sign_vec % q_Hr_prod_mirror_vec);
 
-    return q_h_r_prod_vec;
+    return q_Hr_prod_vec;
 }
 
 // d(mean)/d(x') at one query, (n_dim). q_mu's solve is v_res, taken straight off the precompute, so a mean
@@ -116,7 +116,7 @@ inline arma::vec calc_d_mean_post_d_x_post_vec(
         const arma::vec& ydot_post_vec,
         const arma::vec& kern_common_rdot_post_vec,
         const arma::vec& kern_common_rdot_mirror_post_vec) {
-    const arma::vec q_h_r_prod_vec = calc_q_h_r_prod_vec(
+    const arma::vec q_Hr_prod_vec = calc_q_Hr_prod_vec(
             kern_fun,
             post_precompute,
             ydot_post_vec,
@@ -124,7 +124,7 @@ inline arma::vec calc_d_mean_post_d_x_post_vec(
             kern_common_rdot_mirror_post_vec,
             post_precompute.lin_sol_sigma_residual_vec);
 
-    arma::vec d_mean_post_d_x_post_vec = post_precompute.hp_sig2_k * q_h_r_prod_vec;
+    arma::vec d_mean_post_d_x_post_vec = post_precompute.hp_sig2_k * q_Hr_prod_vec;
 
     // The prior mean's own gradient.
     post_precompute.mean_model.add_d_prior_mean_d_x_post_inplace(
@@ -143,14 +143,14 @@ inline arma::vec calc_d_var_post_d_x_post_vec(
         const arma::vec& kern_common_rdot_mirror_post_vec,
         const arma::vec& lin_sol_sigma_k_post_vec) {
     const double hp_sig4_k = post_precompute.hp_sig2_k * post_precompute.hp_sig2_k;
-    const arma::vec q_h_r_prod_vec = calc_q_h_r_prod_vec(
+    const arma::vec q_Hr_prod_vec = calc_q_Hr_prod_vec(
             kern_fun,
             post_precompute,
             ydot_post_vec,
             kern_common_rdot_post_vec,
             kern_common_rdot_mirror_post_vec,
             lin_sol_sigma_k_post_vec);
-    arma::vec d_var_post_d_x_post_vec = (-2.0 * hp_sig4_k) * q_h_r_prod_vec;
+    arma::vec d_var_post_d_x_post_vec = (-2.0 * hp_sig4_k) * q_Hr_prod_vec;
 
     // The prior-variance term. An empty return is the kernel stating d(k(x', x'))/d(x') == 0.
     const arma::vec d_kern_diag_val_vec =
@@ -162,42 +162,52 @@ inline arma::vec calc_d_var_post_d_x_post_vec(
 
 // ── Batch ────────────────────────────────────────────────────────────────────
 
-// Batch counterpart, one column of q per query. The contraction becomes one DGEMM, S = Ydot_train Q, handed to the
-// kernel with Q's column sums, since a radial h^(r,l) needs the weighted point sum and the plain weight sum both.
-// model_scale is applied inside, so the result needs no second pass. q_ntrain_npost_mat is Q, formed by each
-// caller from its own solve and dead afterwards.
-inline arma::mat calc_q_h_r_prod_batch_mat(
+// q^T H^(r) for every query point, (n_dim, n_post), one column of q per query. The sum runs over the n_sum points of
+// Ydot_nfeature_nsum_mat: the training points, or a group's points for the joint posterior. One DGEMM and Q's column
+// sums give the kernel what it needs to finish the product.
+inline arma::mat calc_q_Hr_prod_batch_mat(
+        const kernel::KernelBase& kern_fun,
+        const arma::mat& Ydot_nfeature_nsum_mat,
+        const arma::mat& Ydot_nfeature_npost_mat,
+        const arma::mat& q_nsum_npost_mat,
+        const arma::vec& hp_gamma_vec) {
+    return kern_fun.calc_kern_q_Hr_prod_mat(
+            Ydot_nfeature_npost_mat,
+            Ydot_nfeature_nsum_mat * q_nsum_npost_mat,  // DGEMM
+            arma::sum(q_nsum_npost_mat, 0),
+            hp_gamma_vec);
+}
+
+// Against the training points.
+inline arma::mat calc_q_Hr_prod_batch_mat(
         const kernel::KernelBase& kern_fun,
         const PosteriorPrecompute& post_precompute,
         const arma::mat& Ydot_nfeature_npost_mat,
-        const arma::mat& q_ntrain_npost_mat,
-        const double model_scale) {
-    return kern_fun.calc_d_kern_sum_d_x_post_batch(
+        const arma::mat& q_ntrain_npost_mat) {
+    return calc_q_Hr_prod_batch_mat(
+            kern_fun,
+            post_precompute.Ydot_nfeature_ntrain_mat,
             Ydot_nfeature_npost_mat,
-            post_precompute.Ydot_nfeature_ntrain_mat * q_ntrain_npost_mat,  // DGEMM, S = Ydot_train Q
-            arma::sum(q_ntrain_npost_mat, 0),
-            post_precompute.hp_gamma_vec,
-            model_scale);
+            q_ntrain_npost_mat,
+            post_precompute.hp_gamma_vec);
 }
 
 // The mirrored term's share of the same product, (n_dim, n_post). q_mirror_ntrain_npost_mat is the caller's own
 // solve against the mirrored c^(rdot), formed exactly as its base Q was.
-inline arma::mat calc_q_h_r_prod_mirror_batch_mat(
+inline arma::mat calc_q_Hr_prod_mirror_batch_mat(
         const kernel::KernelBase& kern_fun,
         const PosteriorPrecompute& post_precompute,
         const arma::mat& Ydot_nfeature_npost_mat,
-        const arma::mat& q_mirror_ntrain_npost_mat,
-        const double model_scale) {
+        const arma::mat& q_mirror_ntrain_npost_mat) {
     const arma::vec& mirror_sign_vec = post_precompute.symmetry_spec.mirror_sign_vec;
-    arma::mat q_h_r_prod_mirror_ndim_npost_mat = calc_q_h_r_prod_batch_mat(
+    arma::mat q_Hr_prod_mirror_ndim_npost_mat = calc_q_Hr_prod_batch_mat(
             kern_fun,
             post_precompute,
-            build_mirrored_points_mat(Ydot_nfeature_npost_mat, kern_fun.calc_feature_mirror_sign_vec(mirror_sign_vec)),
-            q_mirror_ntrain_npost_mat,
-            post_precompute.symmetry_spec.parity_sign() * model_scale);
-    q_h_r_prod_mirror_ndim_npost_mat.each_col() %= mirror_sign_vec;
+            calc_mirrored_points_mat(Ydot_nfeature_npost_mat, kern_fun.calc_feature_mirror_sign_vec(mirror_sign_vec)),
+            q_mirror_ntrain_npost_mat);
+    q_Hr_prod_mirror_ndim_npost_mat.each_col() %= post_precompute.symmetry_spec.parity_sign() * mirror_sign_vec;
 
-    return q_h_r_prod_mirror_ndim_npost_mat;
+    return q_Hr_prod_mirror_ndim_npost_mat;
 }
 
 // d(mean)/d(x') for every query, (n_dim, n_post). Q_mu is c^(rdot) with every column scaled by the one residual
@@ -213,20 +223,18 @@ inline arma::mat calc_d_mean_post_d_x_post_batch_mat(
     q_ntrain_npost_mat.each_col() %= post_precompute.lin_sol_sigma_residual_vec;
 
     // The kernel term.
-    arma::mat d_mean_post_d_x_post_ndim_npost_mat = calc_q_h_r_prod_batch_mat(
-            kern_fun, post_precompute, Ydot_nfeature_npost_mat, q_ntrain_npost_mat, post_precompute.hp_sig2_k);
+    arma::mat q_Hr_prod_ndim_npost_mat =
+            calc_q_Hr_prod_batch_mat(kern_fun, post_precompute, Ydot_nfeature_npost_mat, q_ntrain_npost_mat);
 
     // Its mirrored counterpart, where symmetry is on.
     if (post_precompute.symmetry_spec.is_on()) {
         arma::mat q_mirror_ntrain_npost_mat = kern_common_rdot_mirror_ntrain_npost_mat;
         q_mirror_ntrain_npost_mat.each_col() %= post_precompute.lin_sol_sigma_residual_vec;
-        d_mean_post_d_x_post_ndim_npost_mat += calc_q_h_r_prod_mirror_batch_mat(
-                kern_fun,
-                post_precompute,
-                Ydot_nfeature_npost_mat,
-                q_mirror_ntrain_npost_mat,
-                post_precompute.hp_sig2_k);
+        q_Hr_prod_ndim_npost_mat += calc_q_Hr_prod_mirror_batch_mat(
+                kern_fun, post_precompute, Ydot_nfeature_npost_mat, q_mirror_ntrain_npost_mat);
     }
+
+    arma::mat d_mean_post_d_x_post_ndim_npost_mat = post_precompute.hp_sig2_k * q_Hr_prod_ndim_npost_mat;
 
     // The prior mean's own gradient.
     post_precompute.mean_model.add_d_prior_mean_d_x_post_inplace(
@@ -245,7 +253,6 @@ inline arma::mat calc_d_var_post_d_x_post_batch_mat(
         const arma::mat& kern_common_rdot_mirror_ntrain_npost_mat,
         arma::mat lin_sol_sigma_K_ntrain_npost_mat) {
     const double hp_sig4_k = post_precompute.hp_sig2_k * post_precompute.hp_sig2_k;
-    const double var_model_scale = -2.0 * hp_sig4_k;
 
     // Both terms share the one solve, so the mirrored Q comes off it before the base Q overwrites it.
     arma::mat q_mirror_ntrain_npost_mat;
@@ -253,11 +260,13 @@ inline arma::mat calc_d_var_post_d_x_post_batch_mat(
         q_mirror_ntrain_npost_mat = lin_sol_sigma_K_ntrain_npost_mat % kern_common_rdot_mirror_ntrain_npost_mat;
 
     lin_sol_sigma_K_ntrain_npost_mat %= kern_common_rdot_ntrain_npost_mat;  // now Q_sigma
-    arma::mat d_var_post_d_x_post_ndim_npost_mat = calc_q_h_r_prod_batch_mat(
-            kern_fun, post_precompute, Ydot_nfeature_npost_mat, lin_sol_sigma_K_ntrain_npost_mat, var_model_scale);
+    arma::mat q_Hr_prod_ndim_npost_mat = calc_q_Hr_prod_batch_mat(
+            kern_fun, post_precompute, Ydot_nfeature_npost_mat, lin_sol_sigma_K_ntrain_npost_mat);
     if (post_precompute.symmetry_spec.is_on())
-        d_var_post_d_x_post_ndim_npost_mat += calc_q_h_r_prod_mirror_batch_mat(
-                kern_fun, post_precompute, Ydot_nfeature_npost_mat, q_mirror_ntrain_npost_mat, var_model_scale);
+        q_Hr_prod_ndim_npost_mat += calc_q_Hr_prod_mirror_batch_mat(
+                kern_fun, post_precompute, Ydot_nfeature_npost_mat, q_mirror_ntrain_npost_mat);
+
+    arma::mat d_var_post_d_x_post_ndim_npost_mat = (-2.0 * hp_sig4_k) * q_Hr_prod_ndim_npost_mat;
 
     // The prior-variance term, as in the single-query form above.
     const arma::mat d_kern_diag_val_ndim_npost_mat =

@@ -1,6 +1,6 @@
 // The periodic kernel through select_hp_with_max_mll: log-space gradient against a finite difference, the fitted
 // region carrying Periodic::calc_optz_seeding's start and sampling box, a fit at least as good as the true
-// hyperparameters in 1D, determinism, and a valid posterior.
+// hyperparameters, no state kept between fits, and a valid posterior.
 //
 // Separate from test_gpflash_optimizer, which fits only radial kernels.
 #include <armadillo>
@@ -18,9 +18,6 @@
 
 using gpflash_test::draw_normal;
 using gpflash_test::draw_uniform;
-using gpflash_test::kFdStepObjOsc;
-using gpflash_test::kRelScaleFloor;
-using gpflash_test::kTolFdObjOsc;
 
 using namespace gpflash;
 
@@ -28,17 +25,11 @@ using namespace gpflash;
 // may land a hair above the objective at the true hyperparameters without being wrong.
 constexpr double kMllSlack = 1e-6;
 
-// The periodic gradient is checked at the true hyperparameters, where hp_gamma is better conditioned
-// than the amplitudes and the variances, so the two groups do not reach the same floor.
-constexpr double kTolPeriodicFitGamma = 1e-5;
+// The objective's gradient at the true hyperparameters is hundreds, and it oscillates with hp_gamma, so its difference
+// takes a smaller step than kFdStepGrad to clear the truncation error.
+constexpr double kFdStepPeriodicFit = 1e-5;
 
-constexpr double kTolPeriodicFitOther = 1e-4;
-
-// Local, not the shared objective-level pair: these cases are truncation-limited and so reach a tighter
-// floor than the roundoff-limited noise-free objective those constants are sized for.
-constexpr double kFdStepFit = 1e-6;
-
-// Draw f_train ~ N(3, Sigma_mat) from a periodic GP:
+// Draw f_val_train ~ N(3, Sigma_mat) from a periodic GP:
 // K_ij = exp(-2 sum_d hp_amplitude_d^2 sin^2(pi hp_gamma_d r_d)).
 static arma::vec sample_gp_periodic(
         const arma::mat& X_ndim_ntrain_mat,
@@ -82,9 +73,10 @@ static arma::vec sample_gp_periodic(
 }
 
 // Periodic test: every analytic gradient (hp_gamma from the raw inputs, hp_amplitude and the variances from the
-// feature ones) against a finite difference, plus a deterministic fit and posterior. check_global is
-// asserted only in 1D; the ARD periodic objective is strongly multimodal in the joint inverse-period
-// space, which is a property of the kernel rather than of this machinery.
+// feature ones) against a finite difference, plus a fit and posterior. check_global is asserted only in 1D; the ARD
+// periodic objective is strongly multimodal in the joint inverse-period space, which is a property of the kernel rather
+// than of this machinery: which optimum the search finds moves with the rounding. So every case also fits from the true
+// hyperparameters, which must end at least as high as it started.
 static bool run_periodic_case(
         const std::string& name,
         const arma::vec& hp_gamma_true_vec,
@@ -100,11 +92,11 @@ static bool run_periodic_case(
         for (arma::uword i_elem = 0; i_elem < X_ndim_ntrain_mat.n_elem; ++i_elem)
             X_ndim_ntrain_mat(i_elem) = draw_uniform(rng, -3.0, 3.0);  // several periods span the data
     }
-    arma::vec f_train_vec = sample_gp_periodic(
+    arma::vec f_val_train_vec = sample_gp_periodic(
             X_ndim_ntrain_mat, hp_gamma_true_vec, hp_amplitude_true_vec, hp_sig2_k_true, sig2_f_true, rng);
     TrainingData train_data;
     train_data.X_ndim_ntrain_mat = X_ndim_ntrain_mat;
-    train_data.f_train_vec = f_train_vec;
+    train_data.f_val_train_vec = f_val_train_vec;
 
     OptzOptions optz_opts;
     optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::Periodic;
@@ -122,41 +114,34 @@ static bool run_periodic_case(
     // (1) Objective-gradient check on the shared MllOptzObjective at the periodic layout: every gradient
     // (hp_gamma, the extras block, sigma_k^2, sigma_f^2) analytic, vs a full finite difference.
     const detail::MllOptzObjective optz_objective(train_data, optz_opts, "test");
-    arma::vec ln_hp_init_vec(optz_objective.layout().n_hp_optz());
+    arma::vec ln_hp_init_vec(optz_objective.hp_optz_layout().n_hp_optz());
     for (int i_dim = 0; i_dim < n_dim; ++i_dim) {
         ln_hp_init_vec(i_dim) = std::log(hp_gamma_true_vec(i_dim));
         ln_hp_init_vec(n_dim + i_dim) = std::log(hp_amplitude_true_vec(i_dim));
     }
-    ln_hp_init_vec(optz_objective.layout().offset(HpBlock::Sig2K)) = std::log(hp_sig2_k_true);
-    ln_hp_init_vec(optz_objective.layout().offset(HpBlock::Sig2FVal)) = std::log(sig2_f_true);
+    ln_hp_init_vec(optz_objective.hp_optz_layout().offset(HpBlock::Sig2K)) = std::log(hp_sig2_k_true);
+    ln_hp_init_vec(optz_objective.hp_optz_layout().offset(HpBlock::Sig2FVal)) = std::log(sig2_f_true);
     arma::vec grad_analytic_vec;
     optz_objective.calc_objective(ln_hp_init_vec, &grad_analytic_vec);
-    double gamma_err = 0.0, other_err = 0.0;
-    // Step local, not kFdStepObjOsc: at the true hyperparameters the difference is truncation-limited, so the
-    // larger shared step would degrade the reference.
-    const double fd_step = kFdStepFit;
-    for (int i_hp_optz = 0; i_hp_optz < optz_objective.layout().n_hp_optz(); ++i_hp_optz) {
-        arma::vec ln_hp_plus_vec = ln_hp_init_vec, ln_hp_minus_vec = ln_hp_init_vec;
-        ln_hp_plus_vec(i_hp_optz) += fd_step;
-        ln_hp_minus_vec(i_hp_optz) -= fd_step;
-        const double fd_deriv = (optz_objective.calc_objective(ln_hp_plus_vec, nullptr)
-                                 - optz_objective.calc_objective(ln_hp_minus_vec, nullptr))
-                / (2.0 * fd_step);
-        if (i_hp_optz < n_dim)
-            gamma_err = std::max(gamma_err, std::abs(fd_deriv - grad_analytic_vec(i_hp_optz)));  // hp_gamma (analytic)
-        else
-            other_err = std::max(
-                    other_err,
-                    std::abs(fd_deriv - grad_analytic_vec(i_hp_optz)));  // hp_amplitude + variances (analytic)
-    }
+    const arma::vec grad_fd_vec =
+            gpflash_test::calc_fd4_grad_vec(ln_hp_init_vec, kFdStepPeriodicFit, [&](const arma::vec& ln_hp_at_vec) {
+                return optz_objective.calc_objective(ln_hp_at_vec, nullptr);
+            });
+    const double grad_err = gpflash_test::rel_err(grad_analytic_vec, grad_fd_vec);
 
-    // (2) fit, (3) the fit's MLL against the truth's, (4) determinism.
+    // (2) fit, (3) the fit's MLL against the truth's, (4) no state kept between fits.
+    const double objective_before_fit = optz_objective.calc_objective(ln_hp_init_vec, nullptr);
     MllOptzResult mll_optz_result = select_hp_with_max_mll(train_data, optz_opts);
-    MllOptzResult mll_optz_result_repeat = select_hp_with_max_mll(train_data, optz_opts);
     const double mll_true = -optz_objective.calc_objective(ln_hp_init_vec, nullptr);
-    const double determinism_diff = std::abs(mll_optz_result.mll() - mll_optz_result_repeat.mll())
-            + arma::norm(mll_optz_result.hp_val_struct.hp_gamma_vec
-                         - mll_optz_result_repeat.hp_val_struct.hp_gamma_vec);
+    const double objective_state_err =
+            std::abs(mll_true + objective_before_fit) / std::max(1.0, std::abs(objective_before_fit));
+
+    OptzOptions optz_opts_from_truth = optz_opts;
+    optz_opts_from_truth.use_multistart = false;
+    optz_opts_from_truth.hp_val_init_struct =
+            gpflash::detail::build_hp_val(hp_gamma_true_vec, hp_amplitude_true_vec, hp_sig2_k_true);
+    optz_opts_from_truth.hp_val_init_struct.hp_sig2_f_val = sig2_f_true;
+    const MllOptzResult from_truth_result = select_hp_with_max_mll(train_data, optz_opts_from_truth);
 
     // (5) posterior with the fitted hyperparameters. The periodic posterior takes raw points and raw
     // query points, applying the feature map itself, so this is the same call any other kernel makes.
@@ -168,6 +153,7 @@ static bool run_periodic_case(
     const double var_post = posterior.eval(x_post_vec).var_post_vec(0);
 
     const bool global_ok = !check_global || (mll_optz_result.mll() >= mll_true - kMllSlack);
+    const bool from_truth_ok = from_truth_result.mll() >= mll_true - kMllSlack;
 
     // (6) The fit's region carries the kernel's seeding, against a reference from the data range. hp_gamma starts
     // at one period across each dimension's range and samples upward from there by one factor shared by every
@@ -199,25 +185,25 @@ static bool run_periodic_case(
             && arma::all((extra_sample_ub_vec - extra_sample_lb_vec) < extra_constraint_width_vec);
     const bool seeding_ok = gamma_seeded && amplitude_seeded;
 
-    const bool pass = gamma_err < kTolPeriodicFitGamma && other_err < kTolPeriodicFitOther && global_ok && seeding_ok
-            && determinism_diff == 0.0 && var_post > 0.0
+    const bool pass = grad_err < gpflash_test::kTolFdGrad && global_ok && from_truth_ok && seeding_ok
+            && objective_state_err < gpflash_test::kTolExact && var_post > 0.0
             && gpflash::detail::is_all_finite(
                               mll_optz_result.hp_val_struct.hp_gamma_vec.memptr(),
                               mll_optz_result.hp_val_struct.hp_gamma_vec.n_elem)
             && gpflash::detail::is_finite_val(mll_optz_result.hp_val_struct.hp_sig2_k);
     std::printf(
-            "%-14s g_err=%.1e a_err=%.1e  seeding=%d  mll(fit=%.2f, true=%.2f)  hp_sig2_k=%.2f noise=%.4f  "
-            "var_post=%.3f  determ=%.0e  %s\n",
+            "%-14s grad_rel=%.1e  seeding=%d  mll(fit=%.2f, from_truth=%.2f, true=%.2f)  hp_sig2_k=%.2f noise=%.4f  "
+            "var_post=%.1e  state=%.0e  %s\n",
             name.c_str(),
-            gamma_err,
-            other_err,
+            grad_err,
             static_cast<int>(seeding_ok),
             mll_optz_result.mll(),
+            from_truth_result.mll(),
             mll_true,
             mll_optz_result.hp_val_struct.hp_sig2_k,
             mll_optz_result.hp_val_struct.hp_sig2_f_val,
             var_post,
-            determinism_diff,
+            objective_state_err,
             pass ? "PASS" : "*** FAIL ***");
 
     return pass;
@@ -225,7 +211,7 @@ static bool run_periodic_case(
 
 // The periodic counterpart of run_exact_gradient_case in test_gpflash_optimizer. Two choices matter for
 // this to measure anything: low frequencies, so the oscillatory periodic objective admits an accurate
-// finite difference, and a point away from the optimum, so the gradient magnitude is not near zero (at
+// finite difference, and a point away from the optimum, so the objective's gradient magnitude is not near zero (at
 // the optimum the relative comparison is meaningless).
 static bool run_exact_gradient_periodic_case() {
     std::mt19937_64 rng(11);
@@ -234,11 +220,11 @@ static bool run_exact_gradient_periodic_case() {
     for (arma::uword i_elem = 0; i_elem < X_ndim_ntrain_mat.n_elem; ++i_elem)
         X_ndim_ntrain_mat(i_elem) = draw_uniform(rng, -1.0, 1.0);
     const arma::vec hp_gamma_true_vec = {0.22, 0.31}, hp_amplitude_true_vec = {0.5, 0.65};
-    arma::vec f_train_vec = sample_gp_periodic(
+    arma::vec f_val_train_vec = sample_gp_periodic(
             X_ndim_ntrain_mat, hp_gamma_true_vec, hp_amplitude_true_vec, /*hp_sig2_k=*/2.1, /*sig2_f_val=*/0.0, rng);
     TrainingData train_data;
     train_data.X_ndim_ntrain_mat = X_ndim_ntrain_mat;
-    train_data.f_train_vec = f_train_vec;
+    train_data.f_val_train_vec = f_val_train_vec;
 
     // Off-truth evaluation point.
     const arma::vec hp_gamma_at_vec = {0.35, 0.19}, hp_amplitude_at_vec = {0.8, 0.42};
@@ -246,6 +232,7 @@ static bool run_exact_gradient_periodic_case() {
     const auto calc_rel_err = [&]() {
         OptzOptions optz_opts;  // train_data.sig2_f_val is 0: noise-free
         optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::Periodic;
+        optz_opts.model_options.cond_max = gpflash_test::kCondMaxFd;
 
         const detail::MllOptzObjective optz_objective(train_data, optz_opts, "test");
 
@@ -255,29 +242,23 @@ static bool run_exact_gradient_periodic_case() {
             ln_hp_init_vec(n_dim + i_dim) = std::log(hp_amplitude_at_vec(i_dim));
         }
         optz_objective.calc_objective(ln_hp_init_vec, &grad_analytic_vec);
-        const double fd_step = kFdStepObjOsc;  // roundoff-limited, so a larger fd_step is the better reference
-        double grad_err = 0.0, grad_mag = 0.0;
-        for (int i_hp_optz = 0; i_hp_optz < 2 * n_dim; ++i_hp_optz) {
-            arma::vec ln_hp_plus_vec = ln_hp_init_vec, ln_hp_minus_vec = ln_hp_init_vec;
-            ln_hp_plus_vec(i_hp_optz) += fd_step;
-            ln_hp_minus_vec(i_hp_optz) -= fd_step;
-            const double fd_deriv = (optz_objective.calc_objective(ln_hp_plus_vec, nullptr)
-                                     - optz_objective.calc_objective(ln_hp_minus_vec, nullptr))
-                    / (2.0 * fd_step);
-            grad_err = std::max(grad_err, std::abs(fd_deriv - grad_analytic_vec(i_hp_optz)));
-            grad_mag = std::max(grad_mag, std::abs(fd_deriv));
-        }
-        return grad_err / std::max(grad_mag, kRelScaleFloor);
+        return gpflash_test::rel_err(
+                grad_analytic_vec,
+                gpflash_test::calc_fd4_grad_vec(
+                        ln_hp_init_vec, gpflash_test::kFdStepGrad, [&](const arma::vec& ln_hp_at_vec) {
+                            return optz_objective.calc_objective(ln_hp_at_vec, nullptr);
+                        }));
     };
 
     // The nugget's eta terms are load-bearing in this analytic gradient: dropping them leaves an
     // fd_step-independent error far above the tolerance, so this case pins that contribution.
     const double rel_err = calc_rel_err();
-    const bool pass = rel_err < kTolFdObjOsc;
+    const bool pass = rel_err < gpflash_test::kTolFdGrad;
     std::printf(
-            "%-16s rel_err(analytic vs FD)=%.2e (tol 1e-05)  %s\n",
+            "%-16s rel_err(analytic vs FD)=%.2e (tol %.0e)  %s\n",
             "NuggetGradPeriodic",
             rel_err,
+            gpflash_test::kTolFdGrad,
             pass ? "PASS" : "*** FAIL ***");
 
     return pass;
@@ -311,7 +292,7 @@ int main() {
     });
     // Distinct and non-unit, but kept near the 1D case's scale: the periodic kernel is
     // oscillatory, so raising the inverse periods increases the finite-difference
-    // truncation error of the gradient check without testing anything new.
+    // truncation error of the objective's gradient check without testing anything new.
     ok &= timed("Periodic2D", [] {
         return run_periodic_case(
                 "Periodic2D",

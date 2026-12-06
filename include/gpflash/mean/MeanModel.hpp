@@ -1,7 +1,7 @@
 /**
  * MeanModel.hpp -- the mean model: the mean model basis, basis(x), in the prior mean basis(x)^T hp_beta_vec, the
  * checks on it, what a query reads off it, its basis at the training points, and the variance its least-squares fit
- * leaves in f_train.
+ * leaves in f_val_train.
  *
  * The mean model basis is additive in the input dimensions, with at most one column per dimension and no cross terms:
  *
@@ -114,6 +114,27 @@ struct MeanModel {
             ++i_basis;
         }
     }
+
+    // The basis term of the mean model variance's gradient: adds d(basis(x_p)^T c_p)/d(x_p) at each query point x_p,
+    // c_p being column p of basis_coef_nbasis_npost_mat (PosteriorEval.hpp).
+    void add_d_mean_model_var_basis_term_d_x_post_inplace(
+            const arma::mat& X_ndim_npost_mat,
+            const arma::mat& basis_coef_nbasis_npost_mat,
+            arma::mat& d_val_d_x_post_ndim_npost_mat) const {
+        arma::uword i_basis = has_constant ? 1 : 0;  // past the constant column, if any
+        for (arma::uword i_dim = 0; i_dim < degree_vec.n_elem; ++i_dim) {
+            const arma::uword degree = degree_vec(i_dim);
+            if (degree == 0) continue;
+
+            const arma::rowvec x_dim_row = X_ndim_npost_mat.row(i_dim);
+            arma::rowvec x_power_row(x_dim_row.n_elem, arma::fill::ones);  // x_d^(degree - 1)
+            for (arma::uword i_power = 2; i_power <= degree; ++i_power) x_power_row %= x_dim_row;
+
+            d_val_d_x_post_ndim_npost_mat.row(i_dim) +=
+                    static_cast<double>(degree) * (x_power_row % basis_coef_nbasis_npost_mat.row(i_basis));
+            ++i_basis;
+        }
+    }
 };
 
 // Rejects a degree above MEAN_MODEL_DEGREE_MAX.
@@ -168,7 +189,7 @@ inline void check_mean_model_fits_symmetry(
 }
 
 // The mean model model_opts asks for, with one degree per input dimension. The checks on the fields alone run here;
-// build_train_basis_mat checks them against the training points.
+// calc_train_basis_mat checks them against the training points.
 inline MeanModel make_mean_model(const ModelOptions& model_opts, const int n_dim, const char* caller) {
     const arma::uvec& mean_model_degree_vec = model_opts.mean_model_degree_vec;
 
@@ -208,7 +229,7 @@ inline MeanModel make_mean_model(const ModelOptions& model_opts, const int n_dim
 // The mean model basis at the training points, (n_train, n_basis), rejected where the mean model weights cannot be
 // solved for: more weights than training points, a power that overflows, or a column that is zero at every training
 // point. Nearly dependent columns are left to the mean model nugget.
-inline arma::mat build_train_basis_mat(
+inline arma::mat calc_train_basis_mat(
         const MeanModel& mean_model, const arma::mat& X_ndim_ntrain_mat, const char* caller) {
     arma::mat Basis_ntrain_nbasis_mat = mean_model.calc_basis_mat(X_ndim_ntrain_mat);
     const arma::uword n_train = X_ndim_ntrain_mat.n_cols;
@@ -239,25 +260,27 @@ inline arma::mat build_train_basis_mat(
 
 namespace detail {
 
-// f_train's variance about the mean model basis's least-squares fit, over n_train - rank(Basis) degrees of freedom:
-// the part of f_train left for the kernel and the noise. Zero where the basis spans every training point.
+// f_val_train's variance about the mean model basis's least-squares fit, over n_train - rank(Basis) degrees of freedom:
+// the part of f_val_train left for the kernel and the noise. Zero where the basis spans every training point.
 //
-// Basis_ntrain_nbasis_mat is build_train_basis_mat's: finite, no zero column, and no more columns than points.
+// Basis_ntrain_nbasis_mat is calc_train_basis_mat's: finite, no zero column, and no more columns than points.
 inline double calc_least_squares_residual_var(
-        const arma::mat& Basis_ntrain_nbasis_mat, const arma::vec& f_train_vec, const bool has_mean_model_constant) {
-    const arma::uword n_train = f_train_vec.n_elem;
+        const arma::mat& Basis_ntrain_nbasis_mat,
+        const arma::vec& f_val_train_vec,
+        const bool has_mean_model_constant) {
+    const arma::uword n_train = f_val_train_vec.n_elem;
     const arma::uword n_basis = Basis_ntrain_nbasis_mat.n_cols;
     const bool is_constant_only = has_mean_model_constant && n_basis == 1;
     double residual_var = 0.0;
 
     if (n_basis == 0) {
-        // The zero mean model fits nothing, so the residual is f_train, over n_train degrees of freedom.
-        residual_var = arma::dot(f_train_vec, f_train_vec) / static_cast<double>(n_train);
+        // The zero mean model fits nothing, so the residual is f_val_train, over n_train degrees of freedom.
+        residual_var = arma::dot(f_val_train_vec, f_val_train_vec) / static_cast<double>(n_train);
     } else if (is_constant_only) {
         // The least-squares constant is the sample mean, over n_train - 1 degrees of freedom; zero for one point.
-        residual_var = arma::var(f_train_vec);
+        residual_var = arma::var(f_val_train_vec);
     } else {
-        // Through the SVD, so dependent columns, which build_train_basis_mat accepts, count once toward the rank.
+        // Through the SVD, so dependent columns, which calc_train_basis_mat accepts, count once toward the rank.
         arma::mat U_ntrain_nbasis_mat;
         arma::vec singular_val_vec;
         arma::mat V_nbasis_nbasis_mat;
@@ -271,12 +294,12 @@ inline double calc_least_squares_residual_var(
         const arma::uword basis_rank = arma::accu(singular_val_vec > rank_tol);
         const arma::uword n_dof = n_train - basis_rank;
 
-        // The fit projects f_train onto the basis's column space, spanned by the leading columns of U.
+        // The fit projects f_val_train onto the basis's column space, spanned by the leading columns of U.
         if (n_dof > 0) {
             const arma::mat U_range_mat = U_ntrain_nbasis_mat.head_cols(basis_rank);
-            const arma::vec U_range_f_train_inner_prod_vec = U_range_mat.t() * f_train_vec;
-            const arma::vec least_squares_fit_vec = U_range_mat * U_range_f_train_inner_prod_vec;
-            const arma::vec residual_vec = f_train_vec - least_squares_fit_vec;
+            const arma::vec U_range_f_val_train_inner_prod_vec = U_range_mat.t() * f_val_train_vec;
+            const arma::vec least_squares_fit_vec = U_range_mat * U_range_f_val_train_inner_prod_vec;
+            const arma::vec residual_vec = f_val_train_vec - least_squares_fit_vec;
             residual_var = arma::dot(residual_vec, residual_vec) / static_cast<double>(n_dof);
         }
     }

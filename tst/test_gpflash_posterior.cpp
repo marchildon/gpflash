@@ -120,7 +120,7 @@ struct RefPosterior {
 static RefPosterior calc_ref_posterior(
         const gpflash::kernel::KernelBase& kern_fun,
         const arma::mat& X_ndim_ntrain_mat,
-        const arma::vec& f_train_vec,
+        const arma::vec& f_val_train_vec,
         const arma::mat& Basis_ntrain_nbasis_mat,
         const arma::vec& basis_post_vec,
         const arma::vec& hp_gamma_vec,
@@ -147,13 +147,17 @@ static RefPosterior calc_ref_posterior(
     // S = K + (eta + noise/hp_sig2_k) I, so hp_sig2_k * S is the GpFlash paper's hp_sig2_k (K + eta I) + noise I.
     S_mat.diag() += nugget + noise / hp_sig2_k;
 
-    arma::mat Sinv_mat = arma::inv_sympd(S_mat);
+    // From a factor and two solves, not arma::inv_sympd: Accelerate's threaded dpotri, which inv_sympd reaches, can
+    // return a wrong inverse at this size.
+    const arma::mat L_S_mat = arma::chol(S_mat, "lower");
+    const arma::mat Sinv_mat = arma::solve(
+            arma::trimatu(L_S_mat.t()), arma::solve(arma::trimatl(L_S_mat), arma::eye<arma::mat>(n_train, n_train)));
     // The reference mean model weights, then the residual solve. None for the zero mean model.
     const arma::mat lin_sol_sigma_Basis_ntrain_nbasis_mat = Sinv_mat * Basis_ntrain_nbasis_mat;
-    const arma::vec lin_sol_sigma_f_train_vec = Sinv_mat * f_train_vec;
+    const arma::vec lin_sol_sigma_f_val_train_vec = Sinv_mat * f_val_train_vec;
     const arma::vec hp_beta_ref_vec = gpflash_test::calc_hp_beta_ref_vec(
-            Basis_ntrain_nbasis_mat, lin_sol_sigma_Basis_ntrain_nbasis_mat, lin_sol_sigma_f_train_vec, cond_max);
-    const arma::vec residual_vec = f_train_vec - Basis_ntrain_nbasis_mat * hp_beta_ref_vec;
+            Basis_ntrain_nbasis_mat, lin_sol_sigma_Basis_ntrain_nbasis_mat, lin_sol_sigma_f_val_train_vec, cond_max);
+    const arma::vec residual_vec = f_val_train_vec - Basis_ntrain_nbasis_mat * hp_beta_ref_vec;
     arma::vec lin_sol_sigma_residual_vec = Sinv_mat * residual_vec;
     arma::vec k_vec(n_train);
     for (int i_train = 0; i_train < n_train; ++i_train)
@@ -173,7 +177,7 @@ enum class MeanModelKind { Constant, Zero, Monomial };
 // The inputs for one (n_train, n_dim) case and the reference answer at the query. hp_sig2_k, the noise and
 // hp_gamma are non-unit and mutually unequal, so a dropped, duplicated or swapped factor cannot cancel
 // between library and reference. hp_gamma stays near unit scale: larger values underflow the kernel at
-// n_dim = 10, zeroing the gradient.
+// n_dim = 10, zeroing the posterior gradient.
 static PostCase make_post_case(
         const gpflash::kernel::KernelBase& kern_fun,
         const int n_train,
@@ -187,8 +191,8 @@ static PostCase make_post_case(
 
     test_case.train_data.X_ndim_ntrain_mat.set_size(n_dim, n_train);
     for (auto& v : test_case.train_data.X_ndim_ntrain_mat) v = draw_normal(rng);
-    test_case.train_data.f_train_vec.set_size(n_train);
-    for (auto& v : test_case.train_data.f_train_vec) v = draw_normal(rng);
+    test_case.train_data.f_val_train_vec.set_size(n_train);
+    for (auto& v : test_case.train_data.f_val_train_vec) v = draw_normal(rng);
     test_case.train_data.sig2_f_val = noise;
 
     test_case.hp_val_struct.hp_gamma_vec.set_size(n_dim);
@@ -238,7 +242,7 @@ static PostCase make_post_case(
     const RefPosterior ref = calc_ref_posterior(
             kern_fun,
             test_case.train_data.X_ndim_ntrain_mat,
-            test_case.train_data.f_train_vec,
+            test_case.train_data.f_val_train_vec,
             Basis_ntrain_nbasis_mat,
             basis_post_vec,
             test_case.hp_val_struct.hp_gamma_vec,
@@ -516,7 +520,7 @@ static bool test_far_query_is_prior(const char* name) {
     std::mt19937_64 rng(11);
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = gpflash_test::draw_uniform_mat(rng, n_dim, n_train);
-    train_data.f_train_vec = gpflash_test::draw_uniform_vec(rng, n_train);
+    train_data.f_val_train_vec = gpflash_test::draw_uniform_vec(rng, n_train);
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = {2.0, 1.5};
     hp_val_struct.hp_sig2_k = 1.3;

@@ -4,8 +4,11 @@
 set(GPFLASH_TESTS
     test_gpflash_cache
     test_gpflash_chol_solves
+    test_gpflash_fit_controls
+    test_gpflash_hp_prior
     test_gpflash_inner_product_gradient
     test_gpflash_input_validation
+    test_gpflash_joint_posterior
     test_gpflash_kernel_assembly
     test_gpflash_kernel_contract
     test_gpflash_kernel_finite_difference
@@ -16,13 +19,17 @@ set(GPFLASH_TESTS
     test_gpflash_kmat_nugget_grad
     test_gpflash_linear
     test_gpflash_local_optz
+    test_gpflash_mean_model_var
     test_gpflash_multistart
     test_gpflash_multistart_report
+    test_gpflash_noise_var_vec
     test_gpflash_optimizer
     test_gpflash_optimizer_periodic
     test_gpflash_periodic
+    test_gpflash_post_cond_obs
     test_gpflash_posterior
     test_gpflash_posterior_nonradial
+    test_gpflash_posterior_sample
     test_gpflash_recursive_inv
     test_gpflash_search_space
     test_gpflash_sigma_matrix
@@ -164,6 +171,8 @@ if(GPFLASH_MPI_FOUND)
     set(_mpi_test_env
         OMP_NUM_THREADS=${GPFLASH_MPI_TEST_THREADS_PER_PROC}
         OPENBLAS_NUM_THREADS=${GPFLASH_MPI_TEST_THREADS_PER_PROC}
+        MKL_NUM_THREADS=${GPFLASH_MPI_TEST_THREADS_PER_PROC}
+        VECLIB_MAXIMUM_THREADS=${GPFLASH_MPI_TEST_THREADS_PER_PROC}
         UCX_TLS=self,sm)
     set_tests_properties(${GPFLASH_MPI_TEST} PROPERTIES
         TIMEOUT ${GPFLASH_MPI_TEST_TIMEOUT_S}

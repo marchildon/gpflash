@@ -1,5 +1,5 @@
 /**
- * KernTermHpGrad.hpp -- what the kernel matrix contributes to the hyperparameter gradient.
+ * KernTermHpGrad.hpp -- what the kernel matrix contributes to the MLL gradient.
  *
  * Returned by calc_kern_term_hp_grad. The active row travels with the derivatives because the eta term needs
  * it and would otherwise gather it a second time.

@@ -1,10 +1,11 @@
 /**
- * Exception types, LAPACK status checking, and input validation.
+ * Errors.hpp -- exception types, LAPACK status checking, and input validation.
  */
 #pragma once
 
 #include <armadillo>
 #include <cmath>
+#include <cstddef>  // std::size_t
 #include <stdexcept>
 #include <string>
 
@@ -22,7 +23,7 @@ inline bool is_all_finite(const double* ptr, const std::size_t n_elem) {
     return true;
 }
 
-// Smallest positive value for every quantity it later inverts or takes the log of.
+// The smallest value accepted for a quantity the library inverts or takes the log of.
 constexpr double POSITIVE_MIN = 1.0e-20;
 
 // Inclusive, because clamping to POSITIVE_MIN must produce a value this same test accepts.
@@ -148,6 +149,10 @@ inline void check_all_finite_vals(const arma::mat& mat, const char* field_name, 
     check_all_finite_vals(mat.memptr(), mat.n_elem, field_name, caller);
 }
 
+inline void check_all_finite_vals(const arma::cube& cube, const char* field_name, const char* caller) {
+    check_all_finite_vals(cube.memptr(), cube.n_elem, field_name, caller);
+}
+
 // Finite and >= POSITIVE_MIN, entry by entry. An empty vector passes, which is what a kernel with no extras
 // hands in; min() on an empty one is undefined under ARMA_NO_DEBUG.
 inline void check_all_positive_vals(
@@ -193,6 +198,24 @@ inline void check_mat_n_rows(
         throw ErrorInvalidInput(with_hint(
                 error_prefix(caller, field_name) + " has " + std::to_string(mat.n_rows) + " rows, expected "
                         + std::to_string(n_rows_expected) + ".",
+                hint));
+}
+
+// A 3-D array's shape, where other quantities fix it.
+inline void check_cube_size(
+        const arma::cube& cube,
+        const arma::uword n_rows_expected,
+        const arma::uword n_cols_expected,
+        const arma::uword n_slices_expected,
+        const char* field_name,
+        const char* caller,
+        const char* hint = nullptr) {
+    if (cube.n_rows != n_rows_expected || cube.n_cols != n_cols_expected || cube.n_slices != n_slices_expected)
+        throw ErrorInvalidInput(with_hint(
+                error_prefix(caller, field_name) + " is (" + std::to_string(cube.n_rows) + ", "
+                        + std::to_string(cube.n_cols) + ", " + std::to_string(cube.n_slices) + "), expected ("
+                        + std::to_string(n_rows_expected) + ", " + std::to_string(n_cols_expected) + ", "
+                        + std::to_string(n_slices_expected) + ").",
                 hint));
 }
 

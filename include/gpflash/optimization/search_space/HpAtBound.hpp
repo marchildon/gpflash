@@ -15,8 +15,8 @@
 namespace gpflash {
 
 struct HpAtBound {
-    arma::uvec hp_gamma_at_bound_vec;       // (n_dim), every kernel
-    arma::uvec hp_kern_extra_at_bound_vec;  // (n_hp_kern_extra), empty for a kernel with no extras
+    arma::uvec hp_gamma_at_bound_vec;       // (n_dim), every kernel; 0 at a fixed component
+    arma::uvec hp_kern_extra_at_bound_vec;  // (n_hp_kern_extra), empty for a kernel with no extras; 0 where fixed
 
     bool hp_sig2_k_at_bound = false;      // false where the block was not searched
     bool hp_sig2_f_val_at_bound = false;  // likewise
@@ -41,13 +41,27 @@ inline void check_hp_at_bound(
             caller);
 }
 
+// One vector block's flags at its full length: the searched components' from the flat vector, 0 at a fixed one,
+// which no bound holds.
+inline arma::uvec to_hp_full_block_flags_vec(
+        const HpOptzLayout& hp_optz_layout, const arma::uvec& flags_vec, const HpBlock hp_block) {
+    arma::uvec full_block_flags_vec(
+            static_cast<arma::uword>(hp_optz_layout.n_hp_in_block(hp_block)), arma::fill::zeros);
+    if (hp_optz_layout.is_searched(hp_block))
+        full_block_flags_vec.elem(hp_optz_layout.idx_searched_vec(hp_block)) =
+                to_hp_block_vec(hp_optz_layout, flags_vec, hp_block);
+
+    return full_block_flags_vec;
+}
+
 // Slice a flat flag vector into the named blocks.
 inline HpAtBound to_hp_at_bound(const HpOptzLayout& hp_optz_layout, const arma::uvec& flags_vec) {
     check_vec_len(flags_vec, hp_optz_layout.n_hp_optz(), "flags_vec", "to_hp_at_bound", "One flag per searched entry.");
 
     HpAtBound hp_at_bound_struct;
-    hp_at_bound_struct.hp_gamma_at_bound_vec = to_hp_block_vec(hp_optz_layout, flags_vec, HpBlock::Gamma);
-    hp_at_bound_struct.hp_kern_extra_at_bound_vec = to_hp_block_vec(hp_optz_layout, flags_vec, HpBlock::KernExtra);
+    hp_at_bound_struct.hp_gamma_at_bound_vec = to_hp_full_block_flags_vec(hp_optz_layout, flags_vec, HpBlock::Gamma);
+    hp_at_bound_struct.hp_kern_extra_at_bound_vec =
+            to_hp_full_block_flags_vec(hp_optz_layout, flags_vec, HpBlock::KernExtra);
     if (hp_optz_layout.is_searched(HpBlock::Sig2K))
         hp_at_bound_struct.hp_sig2_k_at_bound = flags_vec(hp_optz_layout.offset(HpBlock::Sig2K)) != 0;
     if (hp_optz_layout.is_searched(HpBlock::Sig2FVal))

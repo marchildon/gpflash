@@ -2,8 +2,8 @@
  * ActiveBounds.hpp -- which constraint bounds are holding a finished solve, and what follows from that.
  *
  * A bound is active when the solve ended against it, so the optimizer could not move further that way. Both things
- * here rest on that one question: the flags report it, and the optimality norm drops the gradient components an
- * active bound holds, since the gradient need not vanish where a constraint stops the iterate.
+ * here rest on that one question: the flags report it, and the optimality norm drops the components of the
+ * objective's gradient an active bound holds, since that gradient need not vanish where a constraint stops the iterate.
  *
  * An infinite bound means "no bound".
  */
@@ -37,7 +37,7 @@ inline int calc_active_bound_side(const double ln_hp, const double lb, const dou
     return 0;
 }
 
-// Per-component: 1 where the point sits against a bound, 0 where unconstrained. Diagnostic, not an error.
+// Per component: 1 where the point sits against a bound, 0 elsewhere. Diagnostic, not an error.
 inline arma::uvec calc_at_bound_flags_vec(
         const arma::vec& ln_hp_vec, const arma::vec& lb_vec, const arma::vec& ub_vec) {
     const char* caller = "calc_at_bound_flags_vec";
@@ -53,8 +53,8 @@ inline arma::uvec calc_at_bound_flags_vec(
 }
 
 // Distance from the box-constrained (KKT) first-order conditions: ||g|| with the components pushing outward
-// through an active bound removed, since the gradient need not vanish where a constraint holds the iterate. With
-// no bound active this is ||g||.
+// through an active bound removed, since g, the objective's gradient, need not vanish where a constraint holds the
+// iterate. With no bound active this is ||g||.
 inline double calc_projected_gradient_norm(
         const arma::vec& ln_hp_vec, const arma::vec& grad_vec, const arma::vec& lb_vec, const arma::vec& ub_vec) {
     const char* caller = "calc_projected_gradient_norm";

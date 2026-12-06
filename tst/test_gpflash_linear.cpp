@@ -2,7 +2,7 @@
 // gradient, recovery of a linear function, a training point at the origin, and runtime dispatch.
 //
 // Every check here is one a stationary kernel cannot reach: k(x, x) is constant for those and varies per point
-// for the inner-product family. Quadratic shares that property; the family's analytic hyperparameter gradient
+// for the inner-product family. Quadratic shares that property; the family's analytic MLL gradient
 // is checked against finite differences in test_gpflash_inner_product_gradient.cpp.
 #include <cmath>
 #include <cstdint>
@@ -61,7 +61,7 @@ bool test_kern_mat_vs_definition(const char* name) {
     const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
 
     // K comes back raw, so this compares against the definition.
-    const arma::mat K_mat = gpflash::detail::build_kmat_lower_tri(
+    const arma::mat K_mat = gpflash::detail::calc_kmat_lower(
             gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::Linear),
             Ydot_nfeature_ntrain_mat,
             nullptr,
@@ -112,7 +112,7 @@ bool test_singular_kmat_is_conditioned(const char* name) {
     bool all_ok = true;
     for (const double cond_max : {1.0e4, 1.0e8}) {
         gpflash::detail::EtaTerms kmat_eta_terms;
-        arma::mat K_corr_mat_lower = gpflash::detail::build_kmat_lower_tri(
+        arma::mat K_corr_mat_lower = gpflash::detail::calc_kmat_lower(
                 gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::Linear),
                 Ydot_nfeature_ntrain_mat,
                 nullptr,
@@ -122,6 +122,7 @@ bool test_singular_kmat_is_conditioned(const char* name) {
                 K_corr_mat_lower,
                 cond_max,
                 gpflash::EigMaxUbMethod::Gershgorin,
+                /*eig_max_ub_margin=*/0.0,
                 /*want_active_row=*/false);
         // The whole point of the mapping: whatever diag(K) was, K_corr's is exactly 1.
         for (int i_diag = 0; i_diag < n_train; ++i_diag)
@@ -139,9 +140,8 @@ bool test_singular_kmat_is_conditioned(const char* name) {
         gpflash::detail::add_nugget_and_noise_to_diag_inplace(
                 Sigma_corr_mat_lower,
                 kmat_eta_terms.eta,
-                /*sig2_f_val=*/0.0,
-                /*hp_sig2_k=*/1.0,
-                kmat_eta_terms.precon_scales.inv_precon_scale_vec);
+                /*noise_var_vec=*/arma::vec(Sigma_corr_mat_lower.n_rows, arma::fill::zeros),
+                /*hp_sig2_k=*/1.0);
         const arma::vec eig_vec = arma::eig_sym(arma::symmatl(Sigma_corr_mat_lower));
         const double kappa = eig_vec.max() / eig_vec.min();
         worst_ratio = std::max(worst_ratio, kappa / cond_max);
@@ -165,13 +165,13 @@ bool test_posterior_vs_dense_reference(const char* name, const double sig2_f_val
     const int n_dim = 3, n_train = 15, n_post = 4;
     const arma::mat X_ndim_ntrain_mat = make_points(n_dim, n_train);
     std::mt19937_64 rng(kDataSeed);
-    const arma::vec f_train_vec = draw_uniform_vec(rng, n_train, 1.5, 2.5);
+    const arma::vec f_val_train_vec = draw_uniform_vec(rng, n_train, 1.5, 2.5);
     const arma::vec hp_gamma_vec = make_hp_gamma_vec(n_dim);
     const arma::mat X_ndim_npost_mat = 0.4 + 0.3 * make_points(n_dim, n_post);
 
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = X_ndim_ntrain_mat;
-    train_data.f_train_vec = f_train_vec;
+    train_data.f_val_train_vec = f_val_train_vec;
     train_data.sig2_f_val = sig2_f_val;
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = hp_gamma_vec;
@@ -182,10 +182,12 @@ bool test_posterior_vs_dense_reference(const char* name, const double sig2_f_val
 
     const auto posterior = gpflash::make_posterior(train_data, hp_val_struct, model_opts);
 
-    // Reference: Sigma = hp_sig2_k (K + eta P P) + sigma_f^2 I, formed densely from the definition.
+    // Reference: Sigma = hp_sig2_k (K + V / hp_sig2_k + eta P P), with P P = diag(K) + V / hp_sig2_k, formed densely
+    // from the definition: a varying diagonal is preconditioned with its noise.
     const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
     const arma::mat K_full_mat = Ydot_nfeature_ntrain_mat.t() * Ydot_nfeature_ntrain_mat + kXdotInnerProdOffset;
     arma::mat K_corr_mat_lower = arma::trimatl(K_full_mat);
+    K_corr_mat_lower.diag() += sig2_f_val / hp_val_struct.hp_sig2_k;
     const arma::vec precon_scale_vec = gpflash::detail::calc_precon_scale_vec(K_corr_mat_lower, "test");
     const arma::vec inv_precon_scale_vec = 1.0 / precon_scale_vec;
     gpflash::detail::scale_to_unit_diag_inplace(K_corr_mat_lower, inv_precon_scale_vec);
@@ -204,8 +206,8 @@ bool test_posterior_vs_dense_reference(const char* name, const double sig2_f_val
     const double tol_post = std::max(1.0e-11, 1.0e2 * cond_sigma * arma::datum::eps);
     const arma::vec one_vec(n_train, arma::fill::ones);
     const double hp_beta =
-            arma::dot(one_vec, Sigma_inv_mat * f_train_vec) / arma::dot(one_vec, Sigma_inv_mat * one_vec);
-    const arma::vec lin_sol_vec = Sigma_inv_mat * (f_train_vec - hp_beta * one_vec);
+            arma::dot(one_vec, Sigma_inv_mat * f_val_train_vec) / arma::dot(one_vec, Sigma_inv_mat * one_vec);
+    const arma::vec lin_sol_vec = Sigma_inv_mat * (f_val_train_vec - hp_beta * one_vec);
 
     double worst_mean = 0.0, worst_var = 0.0;
     for (int i_post = 0; i_post < n_post; ++i_post) {
@@ -278,11 +280,11 @@ bool test_posterior_grad_vs_fd(const char* name) {
     const int n_dim = 3, n_train = 15;
     const arma::mat X_ndim_ntrain_mat = make_points(n_dim, n_train);
     std::mt19937_64 rng(kDataSeed + 1);
-    const arma::vec f_train_vec = draw_uniform_vec(rng, n_train, 1.5, 2.5);
+    const arma::vec f_val_train_vec = draw_uniform_vec(rng, n_train, 1.5, 2.5);
 
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = X_ndim_ntrain_mat;
-    train_data.f_train_vec = f_train_vec;
+    train_data.f_val_train_vec = f_val_train_vec;
     train_data.sig2_f_val = 0.02;
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = make_hp_gamma_vec(n_dim);
@@ -353,11 +355,11 @@ bool test_recovers_linear_function(const char* name) {
     const arma::mat X_ndim_ntrain_mat = make_points(n_dim, n_train);
     const arma::vec coeff_vec = arma::vec("0.8 -1.3 0.45");
     const double offset = 2.25;
-    const arma::vec f_train_vec = X_ndim_ntrain_mat.t() * coeff_vec + offset;
+    const arma::vec f_val_train_vec = X_ndim_ntrain_mat.t() * coeff_vec + offset;
 
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = X_ndim_ntrain_mat;
-    train_data.f_train_vec = f_train_vec;
+    train_data.f_val_train_vec = f_val_train_vec;
     train_data.sig2_f_val = 0.0;
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = arma::vec(n_dim, arma::fill::ones);
@@ -389,7 +391,7 @@ bool test_origin_training_point_accepted(const char* name) {
     train_data.X_ndim_ntrain_mat = make_points(n_dim, n_train);
     train_data.X_ndim_ntrain_mat.col(0).zeros();
     std::mt19937_64 rng(kDataSeed + 2);
-    train_data.f_train_vec = draw_uniform_vec(rng, n_train);
+    train_data.f_val_train_vec = draw_uniform_vec(rng, n_train);
     train_data.sig2_f_val = 0.02;
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = make_hp_gamma_vec(n_dim);

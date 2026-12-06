@@ -19,9 +19,9 @@ namespace gpflash {
 // Rows of start_field_mat. Append, never insert.
 enum class StartField {
     ObjectiveVal,  // at the minimizer; +inf where the solve failed
-    NEval,         // objective evaluations: the backend's count, or the driver's tally for a failed start
+    NEval,         // objective evaluations, the start candidates' included: NMllEval + NMllGradEval
     NMllEval,      // value-only MLL evaluations
-    NMllGradEval,  // MLL evaluations that also formed the gradient
+    NMllGradEval,  // MLL evaluations that also formed the MLL gradient
     StopReason,    // an OptzStopReason, as its integer
     End,           // one past the last: the row count
 };
@@ -84,8 +84,8 @@ struct MultistartResult {
     arma::vec best_ln_hp_vec() const { return ln_hp_vec(idx_best()); }
     LocalOptzResult build_best_local_optz_result() const { return build_local_optz_result(idx_best()); }
 
-    // The objective is the negative MLL.
-    double mll() const { return -start_field_val(StartField::ObjectiveVal, idx_best()); }
+    // The lowest objective: the negative MLL, or with priors set, the negative of the MLL plus the log prior.
+    double best_objective_val() const { return start_field_val(StartField::ObjectiveVal, idx_best()); }
 
     int total_start_field_count(const StartField start_field) const {
         return static_cast<int>(arma::accu(start_field_mat.row(static_cast<arma::uword>(start_field))));

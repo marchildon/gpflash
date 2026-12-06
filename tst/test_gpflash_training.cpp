@@ -2,10 +2,10 @@
 //
 //   1) mll_and_grad_vs_reference   eval_mll and its gradient match a brute-force reference that forms
 //                                  Sigma^-1 explicitly, for the four radial kernels across a range of n_train
-//   2) mll_only_matches_full       the value-only fast path returns the same MLL as the gradient path
+//   2) mll_only_matches_full       the value-only fast path returns the same MLL as the MLL gradient path
 //   3) kernel_id_resolves_same     the public entry point resolves model_opts.kernel_id to the same kernel
-//   4) noise_free_reference       the profiled noise-free MLL, solved hp_sig2_k and gamma gradient match a
-//                                  dense implementation, for the zero, constant and {2, 1, 0} mean models
+//   4) noise_free_reference       the profiled noise-free MLL, ln|Sigma|, solved hp_sig2_k and gamma gradient match
+//                                  a dense implementation, for the zero, constant and {2, 1, 0} mean models
 //   5) mean_model_mll_and_grad    the zero, constant and {2, 1, 0} mean models: MLL and gamma gradient against the
 //                                  dense reference, and every gradient against a central difference at the default
 //                                  cond_max, with the kernel matrix nugget from either bound. {2, 1, 0} again at three
@@ -85,7 +85,7 @@ static const MeanModelCase kMeanModelCases[] = {kZeroMeanModelCase, kConstantMea
 static void reference_mll_grad(
         const gpflash::kernel::KernelBase& kern_fun,
         const arma::mat& X_ndim_ntrain_mat,
-        const arma::vec& f_train_vec,
+        const arma::vec& f_val_train_vec,
         const arma::mat& Basis_ntrain_nbasis_mat,
         const arma::vec& hp_gamma_vec,
         const double hp_rho,
@@ -138,18 +138,18 @@ static void reference_mll_grad(
     auto sigma_solve = [&](const arma::mat& rhs_mat) {
         return arma::mat(arma::solve(arma::trimatu(L_Sigma_mat.t()), arma::solve(arma::trimatl(L_Sigma_mat), rhs_mat)));
     };
-    const arma::vec lin_sol_sigma_f_train_vec = sigma_solve(f_train_vec);
+    const arma::vec lin_sol_sigma_f_val_train_vec = sigma_solve(f_val_train_vec);
     const arma::mat lin_sol_sigma_Basis_ntrain_nbasis_mat = sigma_solve(Basis_ntrain_nbasis_mat);
     const arma::vec hp_beta_ref_vec = gpflash_test::calc_hp_beta_ref_vec(
             Basis_ntrain_nbasis_mat,
             lin_sol_sigma_Basis_ntrain_nbasis_mat,
-            lin_sol_sigma_f_train_vec,
+            lin_sol_sigma_f_val_train_vec,
             cond_max,
             mean_model_eig_max_ub_method);
-    const arma::vec residual_vec = f_train_vec - Basis_ntrain_nbasis_mat * hp_beta_ref_vec;
-    // Sigma^-1 (f_train - Basis hp_beta_vec)
+    const arma::vec residual_vec = f_val_train_vec - Basis_ntrain_nbasis_mat * hp_beta_ref_vec;
+    // Sigma^-1 (f_val_train - Basis hp_beta_vec)
     arma::vec lin_sol_sigma_residual_vec =
-            lin_sol_sigma_f_train_vec - lin_sol_sigma_Basis_ntrain_nbasis_mat * hp_beta_ref_vec;
+            lin_sol_sigma_f_val_train_vec - lin_sol_sigma_Basis_ntrain_nbasis_mat * hp_beta_ref_vec;
     double log_det = 0.0;
     for (int i_diag = 0; i_diag < n_train; ++i_diag) log_det += 2.0 * std::log(L_Sigma_mat(i_diag, i_diag));
     // The full Gaussian log density, normalizer included, matching eval_mll.
@@ -159,7 +159,9 @@ static void reference_mll_grad(
             * (arma::dot(residual_vec, lin_sol_sigma_residual_vec) + log_det
                + n_train * std::log(2.0 * arma::datum::pi));
 
-    const arma::mat Sigma_inv_mat = arma::inv_sympd(Sigma_mat);
+    // From the factor the solves above use, not arma::inv_sympd: Accelerate's threaded dpotri, which inv_sympd reaches,
+    // can return a wrong inverse under load at this size.
+    const arma::mat Sigma_inv_mat = sigma_solve(arma::eye<arma::mat>(n_train, n_train));
     arma::mat Psi_mat = 0.5 * (lin_sol_sigma_residual_vec * lin_sol_sigma_residual_vec.t() - Sigma_inv_mat);
 
     // Both terms of dSigma/d(hp_gamma_d) = hp_sig2_k ( dK/d(hp_gamma_d) + d(eta)/d(hp_gamma_d) I ). The
@@ -207,14 +209,14 @@ static bool run_kernel(
         for (auto& v : X_ndim_ntrain_mat) v = draw_uniform_unit(rng);
         arma::vec hp_gamma_vec(n_dim);
         for (auto& v : hp_gamma_vec) v = 0.5 + draw_uniform_unit(rng);  // positive length-scale inv
-        arma::vec f_train_vec(n_train);
-        for (auto& v : f_train_vec) v = draw_uniform_unit(rng) - 0.5;
+        arma::vec f_val_train_vec(n_train);
+        for (auto& v : f_val_train_vec) v = draw_uniform_unit(rng) - 0.5;
 
         arma::vec hp_kern_extra_vec(kern_fun.n_hp_kern_extra(n_dim));
         if (!hp_kern_extra_vec.is_empty()) hp_kern_extra_vec(0) = hp_rho;
 
         const gpflash::TrainingData train_data =
-                gpflash::TrainingData{X_ndim_ntrain_mat, f_train_vec, eval_variances.sig2_f_val};
+                gpflash::TrainingData{X_ndim_ntrain_mat, f_val_train_vec, eval_variances.sig2_f_val};
         const gpflash::HpVal hp_val_struct =
                 gpflash::detail::build_hp_val(hp_gamma_vec, hp_kern_extra_vec, eval_variances.hp_sig2_k);
         gpflash::ModelOptions model_opts;
@@ -226,7 +228,7 @@ static bool run_kernel(
         reference_mll_grad(
                 kern_fun,
                 X_ndim_ntrain_mat,
-                f_train_vec,
+                f_val_train_vec,
                 Basis_ntrain_nbasis_mat,
                 hp_gamma_vec,
                 hp_rho,
@@ -301,9 +303,9 @@ static bool test_indefinite_sigma_throws() {
         gpflash::detail::build_sigma_corr_inplace(
                 Sigma_mat,
                 /*eta=*/0.0,
-                eval_variances.sig2_f_val,
+                arma::vec(eval_variances.sig2_f_val * arma::ones<arma::vec>(Sigma_mat.n_rows)),
                 eval_variances.hp_sig2_k,
-                /*inv_precon_scale_vec=*/arma::vec());
+                /*has_noise_in_K_corr=*/false);
         gpflash::detail::factorize_chol_inplace(Sigma_mat, "test_gpflash_training");
     } catch (const gpflash::ErrorNumericalFailure&) {
         threw = true;
@@ -315,7 +317,7 @@ static bool test_indefinite_sigma_throws() {
 
 // Degenerate noise-free data collapses the closed-form hp_sig2_k. That is a real perfect fit, so it is
 // reported rather than rejected, but POSITIVE_MIN must keep it finite -- unfloored, log(0) makes the MLL
-// +inf and the gradient divides by zero. Three triggers: constant f_train (eps-sized residual), all-zero
+// +inf and the MLL gradient divides by zero. Three triggers: constant f_val_train (eps-sized residual), all-zero
 // (exact), n_train == 1. The gradient is requested too, since its 1 / hp_sig2_k is what sets the floor.
 static bool test_degenerate_noise_free_stays_finite() {
     std::mt19937_64 rng(24601);
@@ -324,7 +326,7 @@ static bool test_degenerate_noise_free_stays_finite() {
         try {
             gpflash::TrainingData train_data;
             train_data.X_ndim_ntrain_mat = draw_uniform_mat(rng, 2, n_train);
-            train_data.f_train_vec = f_const * arma::ones<arma::vec>(n_train);
+            train_data.f_val_train_vec = f_const * arma::ones<arma::vec>(n_train);
             gpflash::HpVal hp_val_struct;
             hp_val_struct.hp_gamma_vec = arma::ones<arma::vec>(2);
             const gpflash::MllResult mll_result =
@@ -343,12 +345,12 @@ static bool test_degenerate_noise_free_stays_finite() {
     const bool single_point_finite = stays_finite(/*n_train=*/1, /*f_const=*/3.7);
 
     // The three above leave a residual of zero or of rounding size. A nonzero one far below rounding size is where
-    // the gradient's 1 / hp_sig2_k would overflow: the floor, not cancellation, keeps this one finite.
+    // the MLL gradient's 1 / hp_sig2_k would overflow: the floor, not cancellation, keeps this one finite.
     bool tiny_nonzero_finite = false;
     try {
         gpflash::TrainingData train_data;
         train_data.X_ndim_ntrain_mat = draw_uniform_mat(rng, 2, 12);
-        train_data.f_train_vec = 1.0e-160 * draw_uniform_vec(rng, 12);
+        train_data.f_val_train_vec = 1.0e-160 * draw_uniform_vec(rng, 12);
         gpflash::HpVal hp_val_struct;
         hp_val_struct.hp_gamma_vec = arma::ones<arma::vec>(2);
         const gpflash::MllResult mll_result =
@@ -444,7 +446,7 @@ static bool test_public_eval_mll_reports_what_it_solved() {
     std::mt19937_64 rng(8675309);
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = draw_uniform_mat(rng, n_dim, n_train);
-    train_data.f_train_vec = draw_uniform_vec(rng, n_train);
+    train_data.f_val_train_vec = draw_uniform_vec(rng, n_train);
 
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = arma::vec(n_dim, arma::fill::ones);
@@ -530,7 +532,7 @@ static bool test_kern_term_hp_grad_vs_dense(const gpflash::kernel::KernelBase& k
     const int n_dim = 3, n_train = 17;
     std::mt19937_64 rng(4242);
     const arma::mat X_ndim_ntrain_mat = draw_uniform_mat(rng, n_dim, n_train);
-    const arma::vec f_train_vec = draw_normal_vec(rng, n_train);
+    const arma::vec f_val_train_vec = draw_normal_vec(rng, n_train);
     // Offset so every length scale is positive; see kHpGammaFloor.
     const arma::vec hp_gamma_vec = draw_uniform_vec(rng, n_dim) + kHpGammaFloor;
 
@@ -543,29 +545,30 @@ static bool test_kern_term_hp_grad_vs_dense(const gpflash::kernel::KernelBase& k
     // Drive the pipeline's own stages up to the point calc_kern_term_hp_grad is called.
     const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
     gpflash::detail::EtaTerms kmat_eta_terms;
-    arma::mat Sigma_mat = gpflash::detail::build_kmat_lower_tri(
+    arma::mat Sigma_mat = gpflash::detail::calc_kmat_lower(
             kern_fun, Ydot_nfeature_ntrain_mat, nullptr, /*store_hp_grad_factors=*/true);
     kmat_eta_terms = gpflash::detail::build_eta_terms(
             kern_fun.is_kern_diag_unity(),
             Sigma_mat,
             cond_max,
             gpflash::EigMaxUbMethod::Gershgorin,
+            /*eig_max_ub_margin=*/0.0,
             /*want_active_row=*/true);
     const arma::mat K_corr_upper_mat = Sigma_mat;  // keep c^(rdot) before the factorization overwrites it
     const double eta = kmat_eta_terms.eta;
     gpflash::detail::build_sigma_corr_inplace(
             Sigma_mat,
             eta,
-            eval_variances.sig2_f_val,
+            arma::vec(eval_variances.sig2_f_val * arma::ones<arma::vec>(Sigma_mat.n_rows)),
             eval_variances.hp_sig2_k,
-            kmat_eta_terms.precon_scales.inv_precon_scale_vec);
+            /*has_noise_in_K_corr=*/false);
     gpflash::detail::factorize_chol_inplace(Sigma_mat, "test_gpflash_training");
     gpflash::detail::calc_L_M_precon_to_L_M_inplace(Sigma_mat, kmat_eta_terms.precon_scales.precon_scale_vec);
     // hp_sig2_k is supplied here, so this drives the noisy case: the factor is L_Sigma and no rescale to
     // absolute coordinates applies.
     const arma::mat Basis_ntrain_nbasis_mat(n_train, 1, arma::fill::ones);  // the constant mean model
     const gpflash::detail::CholTerms chol_terms = gpflash::detail::calc_chol_terms(
-            Sigma_mat, f_train_vec, Basis_ntrain_nbasis_mat, cond_max, gpflash::EigMaxUbMethod::Trace);
+            Sigma_mat, f_val_train_vec, Basis_ntrain_nbasis_mat, cond_max, gpflash::EigMaxUbMethod::Trace);
     arma::vec lin_sol_sigma_residual_vec = chol_terms.lin_sol_L_residual_vec;
     gpflash::detail::solve_chol_transpose_vec_inplace(Sigma_mat, lin_sol_sigma_residual_vec);
     // Reads of L are done, so the inverse may now overwrite it.
@@ -583,7 +586,7 @@ static bool test_kern_term_hp_grad_vs_dense(const gpflash::kernel::KernelBase& k
     const arma::vec& active_row_c_vec = kern_term_hp_grad.active_row_kern_common_rdot_vec;
 
     // c^(rdot) for pair (i, j) with i > j is not at (i, j): assembly packs column j's values into the strict
-    // upper triangle of column n_train - 1 - j so the gradient reads them at unit stride. Stated here from that
+    // upper triangle of column n_train - 1 - j so the MLL gradient reads them at unit stride. Stated here from that
     // rule so the test pins the packing rather than inheriting it.
     const auto kern_common_rdot_at = [&](const int i, const int j) {
         const int i_below = std::max(i, j) - std::min(i, j) - 1;
@@ -626,7 +629,7 @@ static bool test_extras_and_variance_grad_vs_fd(const char* name) {
     const int n_dim = 3, n_train = 14;
     std::mt19937_64 rng(97531);
     const arma::mat X_ndim_ntrain_mat = draw_uniform_mat(rng, n_dim, n_train);
-    const arma::vec f_train_vec = draw_normal_vec(rng, n_train);
+    const arma::vec f_val_train_vec = draw_normal_vec(rng, n_train);
 
     gpflash::detail::EvalVariances eval_variances;
     eval_variances.hp_sig2_k = kHpSig2KNonUnit;
@@ -643,7 +646,7 @@ static bool test_extras_and_variance_grad_vs_fd(const char* name) {
     model_opts.kernel_id = kern_fun.kernel_id();
     const gpflash::MllResult mll_result = gpflash::detail::eval_mll(
             kern_fun,
-            gpflash::TrainingData{X_ndim_ntrain_mat, f_train_vec, eval_variances.sig2_f_val},
+            gpflash::TrainingData{X_ndim_ntrain_mat, f_val_train_vec, eval_variances.sig2_f_val},
             gpflash::detail::build_hp_val(hp_gamma_vec, hp_kern_extra_vec, eval_variances.hp_sig2_k),
             model_opts,
             /*eval_grad=*/true);
@@ -654,7 +657,7 @@ static bool test_extras_and_variance_grad_vs_fd(const char* name) {
                                  const gpflash::detail::EvalVariances& opts) {
         return gpflash::detail::eval_mll(
                        kern_fun,
-                       gpflash::TrainingData{X_ndim_ntrain_mat, f_train_vec, opts.sig2_f_val},
+                       gpflash::TrainingData{X_ndim_ntrain_mat, f_val_train_vec, opts.sig2_f_val},
                        gpflash::detail::build_hp_val(hp_gamma_at, hp_kern_extra_at, opts.hp_sig2_k),
                        model_opts,
                        /*eval_grad=*/false)
@@ -725,8 +728,9 @@ static bool test_noise_free_mll_and_grad_vs_reference(const char* name) {
         for (int i_dim = 0; i_dim < n_dim; ++i_dim)
             X_ndim_ntrain_mat(i_dim, i_train) =
                     0.3 * std::sin(0.7 * i_train + 0.4 * i_dim) + 0.2 * std::cos(0.2 * i_train - 0.9 * i_dim);
-    arma::vec f_train_vec(n_train);
-    for (int i_train = 0; i_train < n_train; ++i_train) f_train_vec(i_train) = std::sin(0.5 * i_train) + 0.15 * i_train;
+    arma::vec f_val_train_vec(n_train);
+    for (int i_train = 0; i_train < n_train; ++i_train)
+        f_val_train_vec(i_train) = std::sin(0.5 * i_train) + 0.15 * i_train;
     const arma::vec hp_gamma_vec{0.7, 1.1, 1.5};
     const arma::vec hp_kern_extra_vec;
 
@@ -757,14 +761,18 @@ static bool test_noise_free_mll_and_grad_vs_reference(const char* name) {
         const arma::mat Basis_ntrain_nbasis_mat = gpflash_test::build_mean_model_basis_ref_mat(
                 X_ndim_ntrain_mat, mean_model_case.has_mean_model_constant, mean_model_case.mean_model_degree_vec);
         const arma::mat lin_sol_K_nugget_Basis_ntrain_nbasis_mat = K_nugget_inv_mat * Basis_ntrain_nbasis_mat;
-        const arma::vec lin_sol_K_nugget_f_train_vec = K_nugget_inv_mat * f_train_vec;
+        const arma::vec lin_sol_K_nugget_f_val_train_vec = K_nugget_inv_mat * f_val_train_vec;
         const arma::vec hp_beta_ref_vec = gpflash_test::calc_hp_beta_ref_vec(
                 Basis_ntrain_nbasis_mat,
                 lin_sol_K_nugget_Basis_ntrain_nbasis_mat,
-                lin_sol_K_nugget_f_train_vec,
+                lin_sol_K_nugget_f_val_train_vec,
                 cond_max);
-        const arma::vec residual_vec = f_train_vec - Basis_ntrain_nbasis_mat * hp_beta_ref_vec;
+        const arma::vec residual_vec = f_val_train_vec - Basis_ntrain_nbasis_mat * hp_beta_ref_vec;
         const double hp_sig2_k_ref = arma::dot(residual_vec, K_nugget_inv_mat * residual_vec) / n_train;
+        // Sigma = hp_sig2_k (K + eta I), so ln|Sigma| = ln|K + eta I| + n_train ln(hp_sig2_k), the first term twice the
+        // sum of the log diagonal of its Cholesky factor (arma::log_det_sympd needs Armadillo 10).
+        const double ln_det_sigma_ref = 2.0 * arma::accu(arma::log(arma::diagvec(arma::chol(K_nugget_mat))))
+                + n_train * std::log(hp_sig2_k_ref);
         gpflash::detail::EvalVariances ref_variances;
         ref_variances.hp_sig2_k = hp_sig2_k_ref;
         double mll_ref = 0.0;
@@ -772,7 +780,7 @@ static bool test_noise_free_mll_and_grad_vs_reference(const char* name) {
         reference_mll_grad(
                 kern_fun,
                 X_ndim_ntrain_mat,
-                f_train_vec,
+                f_val_train_vec,
                 Basis_ntrain_nbasis_mat,
                 hp_gamma_vec,
                 /*hp_rho=*/0.0,
@@ -789,26 +797,29 @@ static bool test_noise_free_mll_and_grad_vs_reference(const char* name) {
         model_opts.mean_model_degree_vec = mean_model_case.mean_model_degree_vec;
         const gpflash::MllResult mll_result = gpflash::detail::eval_mll(
                 kern_fun,
-                gpflash::TrainingData{X_ndim_ntrain_mat, f_train_vec, noise_free_variances.sig2_f_val},
+                gpflash::TrainingData{X_ndim_ntrain_mat, f_val_train_vec, noise_free_variances.sig2_f_val},
                 gpflash::detail::build_hp_val(hp_gamma_vec, hp_kern_extra_vec, noise_free_variances.hp_sig2_k),
                 model_opts,
                 /*eval_grad=*/true);
 
         const double mll_err = std::fabs(mll_result.mll - mll_ref) / std::max(std::fabs(mll_ref), kRelScaleFloor);
+        const double ln_det_err = std::fabs(mll_result.ln_det_sigma - ln_det_sigma_ref)
+                / std::max(std::fabs(ln_det_sigma_ref), kRelScaleFloor);
         const double sig2_k_err = std::fabs(mll_result.hp_sig2_k - hp_sig2_k_ref) / hp_sig2_k_ref;
         const double grad_err = arma::norm(mll_result.mll_hp_grad_struct.d_mll_d_hp_gamma_vec - grad_ref_vec, "inf")
                 / std::max(arma::norm(grad_ref_vec, "inf"), kRelScaleFloor);
         const bool case_pass = mll_result.hp_sig2_k_from_closed_form && mll_err < kTolReferenceImpl
-                && sig2_k_err < kTolReferenceImpl && grad_err < kTolReferenceImpl;
+                && ln_det_err < kTolReferenceImpl && sig2_k_err < kTolReferenceImpl && grad_err < kTolReferenceImpl;
         pass = pass && case_pass;
 
         char detail[gpflash_test::kDetailLen];
         std::snprintf(
                 detail,
                 sizeof(detail),
-                "%s mll=%.1e sig2_k=%.1e grad=%.1e",
+                "%s mll=%.1e ln_det=%.1e sig2_k=%.1e grad=%.1e",
                 mean_model_case.label,
                 mll_err,
+                ln_det_err,
                 sig2_k_err,
                 grad_err);
         report(name, case_pass, detail);
@@ -877,11 +888,11 @@ static bool test_mean_model_mll_and_grad(
     for (double& x_val : X_ndim_ntrain_mat) x_val = draw_uniform_unit(rng);
 
     // A prior mean that the {2, 1, 0} mean model basis, [1, x_1^2, x_2], spans, plus what the kernel must fit.
-    arma::vec f_train_vec(n_train);
+    arma::vec f_val_train_vec(n_train);
     for (int i_train = 0; i_train < n_train; ++i_train) {
         const double x_1 = X_ndim_ntrain_mat(0, i_train), x_2 = X_ndim_ntrain_mat(1, i_train);
         const double x_3 = X_ndim_ntrain_mat(2, i_train);
-        f_train_vec(i_train) = 1.5 - 3.0 * x_1 * x_1 + x_2 + 0.2 * std::sin(9.0 * x_3);
+        f_val_train_vec(i_train) = 1.5 - 3.0 * x_1 * x_1 + x_2 + 0.2 * std::sin(9.0 * x_3);
     }
 
     gpflash::detail::EvalVariances eval_variances;
@@ -889,7 +900,7 @@ static bool test_mean_model_mll_and_grad(
     eval_variances.sig2_f_val = kSig2FNonUnit;
     const arma::vec hp_gamma_vec{1.1, 0.8, 1.4};
     const gpflash::kernel::KernelBase& kern_fun = gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::SqExp);
-    const gpflash::TrainingData train_data{X_ndim_ntrain_mat, f_train_vec, eval_variances.sig2_f_val};
+    const gpflash::TrainingData train_data{X_ndim_ntrain_mat, f_val_train_vec, eval_variances.sig2_f_val};
 
     gpflash::ModelOptions model_opts;
     model_opts.kernel_id = kern_fun.kernel_id();
@@ -915,7 +926,7 @@ static bool test_mean_model_mll_and_grad(
     reference_mll_grad(
             kern_fun,
             X_ndim_ntrain_mat,
-            f_train_vec,
+            f_val_train_vec,
             Basis_ntrain_nbasis_mat,
             hp_gamma_vec,
             gpflash_test::kHpRhoUnused,
@@ -940,7 +951,7 @@ static bool test_mean_model_mll_and_grad(
     // The two variance gradients against central differences, stepped as extras_and_variance_grad_vs_fd steps
     // them: hp_sig2_k through the hyperparameters, sig2_f_val through the data.
     const auto calc_mll_at_variances = [&](const double hp_sig2_k, const double sig2_f_val) {
-        const gpflash::TrainingData train_data_at{X_ndim_ntrain_mat, f_train_vec, sig2_f_val};
+        const gpflash::TrainingData train_data_at{X_ndim_ntrain_mat, f_val_train_vec, sig2_f_val};
         const gpflash::HpVal hp_val_at_struct = gpflash::detail::build_hp_val(hp_gamma_vec, arma::vec(), hp_sig2_k);
         return gpflash::eval_mll(train_data_at, hp_val_at_struct, model_opts, /*return_mll_gradient=*/false).mll;
     };
@@ -1007,25 +1018,24 @@ static bool test_ill_conditioned_mean_model_basis(const char* name) {
     // x_2 = x_1 + x_2_perturbation u, u on [0, 1], which leaves the two columns dependent to beyond cond_max.
     const double x_2_perturbation = 1.0e-6;
     X_ndim_ntrain_mat.row(1) = X_ndim_ntrain_mat.row(0) + x_2_perturbation * X_ndim_ntrain_mat.row(1);
-    arma::vec f_train_vec(n_train);
+    arma::vec f_val_train_vec(n_train);
     for (int i_train = 0; i_train < n_train; ++i_train)
-        f_train_vec(i_train) = 1.0 + std::sin(3.0 * X_ndim_ntrain_mat(1, i_train));
+        f_val_train_vec(i_train) = 1.0 + std::sin(3.0 * X_ndim_ntrain_mat(1, i_train));
 
     gpflash::detail::EvalVariances eval_variances;
     eval_variances.hp_sig2_k = 1.0;
     eval_variances.sig2_f_val = 1e-4;
-    const gpflash::TrainingData train_data{X_ndim_ntrain_mat, f_train_vec, eval_variances.sig2_f_val};
+    const gpflash::TrainingData train_data{X_ndim_ntrain_mat, f_val_train_vec, eval_variances.sig2_f_val};
     const gpflash::kernel::KernelBase& kern_fun = gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::SqExp);
     gpflash::ModelOptions model_opts;
     model_opts.kernel_id = kern_fun.kernel_id();
+    // The preconditioned mean model Gram matrix's condition number is bounded only by cond_max here, and the dense
+    // reference's rounding goes with it. Still below the columns' own 1 / 1e-12, so the nugget sets it, and tight
+    // enough to fail a mean model nugget off by a factor of two at every hp_gamma scale.
+    model_opts.cond_max = 1e7;
     model_opts.mean_model_degree_vec = {1, 1};
     const arma::mat Basis_ntrain_nbasis_mat =
             gpflash_test::build_mean_model_basis_ref_mat(X_ndim_ntrain_mat, true, model_opts.mean_model_degree_vec);
-
-    // The preconditioned mean model Gram matrix's condition number is bounded only by cond_max here, which costs the
-    // dense reference a decade of accuracy. Still tight enough to fail a mean model nugget off by a factor of two at
-    // every hp_gamma scale.
-    const double tol_ill_conditioned = 10.0 * kTolReferenceImpl;
 
     bool pass = true;
     for (const double hp_gamma_scale : {1e-2, 1.0, 1e2}) {
@@ -1042,7 +1052,7 @@ static bool test_ill_conditioned_mean_model_basis(const char* name) {
             reference_mll_grad(
                     kern_fun,
                     X_ndim_ntrain_mat,
-                    f_train_vec,
+                    f_val_train_vec,
                     Basis_ntrain_nbasis_mat,
                     hp_gamma_vec,
                     gpflash_test::kHpRhoUnused,
@@ -1057,7 +1067,7 @@ static bool test_ill_conditioned_mean_model_basis(const char* name) {
             error_message = error.what();
         }
 
-        const bool case_pass = mll_err < tol_ill_conditioned && grad_err < tol_ill_conditioned;
+        const bool case_pass = mll_err < kTolReferenceImpl && grad_err < kTolReferenceImpl;
         pass = pass && case_pass;
         char detail[gpflash_test::kDetailLen];
         std::snprintf(

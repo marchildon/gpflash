@@ -1,4 +1,4 @@
-// The inner-product family's marginal-log-likelihood hyperparameter gradient against central finite differences
+// The inner-product family's MLL gradient against central finite differences
 // of the MLL.
 //
 // This is the only end-to-end MLL check of the varying-diagonal and preconditioned gradient branches: for a
@@ -30,7 +30,7 @@ using gpflash_test::report;
 namespace {
 
 // Asserts eval_mll's analytic d(MLL)/d(hp_gamma_l) equals a central finite difference of the MLL value. The
-// value and the gradient are separate code paths, so differencing the value validates the gradient.
+// value and the MLL gradient are separate code paths, so differencing the value validates the MLL gradient.
 bool test_mll_hp_gamma_grad_vs_fd(
         const gpflash::kernel::KernelBase& kern_fun,
         const char* name,
@@ -39,7 +39,7 @@ bool test_mll_hp_gamma_grad_vs_fd(
     const int n_dim = 3, n_train = 14;
     const arma::mat X_ndim_ntrain_mat = make_points(n_dim, n_train);
     std::mt19937_64 rng(43);
-    const arma::vec f_train_vec = draw_uniform_vec(rng, n_train, 2.0, 3.0);
+    const arma::vec f_val_train_vec = draw_uniform_vec(rng, n_train, 2.0, 3.0);
     arma::vec hp_gamma_vec(n_dim);
     for (int i_dim = 0; i_dim < n_dim; ++i_dim) hp_gamma_vec(i_dim) = 0.7 + 0.4 * i_dim;
     arma::vec hp_kern_extra_vec(kern_fun.n_hp_kern_extra(n_dim));
@@ -49,7 +49,7 @@ bool test_mll_hp_gamma_grad_vs_fd(
     const double hp_sig2_k = is_noise_free ? 1.0 : 2.3;
 
     // The checked entry point takes structs, and only hp_gamma varies below, so gather the rest once.
-    const gpflash::TrainingData train_data = gpflash::TrainingData{X_ndim_ntrain_mat, f_train_vec, sig2_f_val};
+    const gpflash::TrainingData train_data = gpflash::TrainingData{X_ndim_ntrain_mat, f_val_train_vec, sig2_f_val};
     gpflash::ModelOptions model_opts;
     model_opts.cond_max = 1.0e4;
     model_opts.kmat_eig_max_ub_method = kmat_eig_max_ub_method;

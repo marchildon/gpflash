@@ -40,26 +40,40 @@ inline double calc_ln_det_from_chol(const arma::mat& L_mat_lower) {
     return ln_det;
 }
 
-// The one BLAS call the solves below wrap. trans is 'N' for L x = b and 'T' for L^T x = b; a single right-hand
-// side takes the Level-2 DTRSV and several take the Level-3 DTRSM.
+// The one BLAS call every solve wraps, on an (n_row, n_row) factor L in the top-left block of a column-major buffer of
+// n_buffer_row rows: n_row for a factor that fills its matrix, more for one with room to grow (ReservedCholFactor.hpp).
+// trans is 'N' for L x = b and 'T' for L^T x = b; one right-hand side takes the Level-2 DTRSV, several the Level-3
+// DTRSM.
 //
-// rhs_ptr memory: IN: right-hand side, column major with leading dimension L.n_rows, OUT: solution
-inline void solve_chol_blas_inplace(
-        const arma::mat& L_mat_lower, double* rhs_ptr, const int n_rhs_col, const char trans) {
+// rhs_ptr memory: IN: right-hand side, (n_row, n_rhs_col) column major, OUT: solution
+inline void solve_chol_blas_in_buffer_inplace(
+        const double* L_ptr,
+        const arma::uword n_row,
+        const arma::uword n_buffer_row,
+        double* rhs_ptr,
+        const int n_rhs_col,
+        const char trans) {
     const char uplo = 'L', diag_n = 'N';
-    const arma::blas_int M = static_cast<arma::blas_int>(L_mat_lower.n_rows), lda = M;
+    const arma::blas_int M = static_cast<arma::blas_int>(n_row), lda = static_cast<arma::blas_int>(n_buffer_row);
 
     if (n_rhs_col == 1) {
         const arma::blas_int incx = 1;
 
-        gpflash::blas::trsv(uplo, trans, diag_n, M, L_mat_lower.memptr(), lda, rhs_ptr, incx);
+        gpflash::blas::trsv(uplo, trans, diag_n, M, L_ptr, lda, rhs_ptr, incx);
         return;
     }
     const char side = 'L';
     const arma::blas_int N = static_cast<arma::blas_int>(n_rhs_col), ldb = M;
     const double blas_alpha = 1.0;
 
-    gpflash::blas::trsm(side, uplo, trans, diag_n, M, N, blas_alpha, L_mat_lower.memptr(), lda, rhs_ptr, ldb);
+    gpflash::blas::trsm(side, uplo, trans, diag_n, M, N, blas_alpha, L_ptr, lda, rhs_ptr, ldb);
+}
+
+// The same on a factor that fills its matrix.
+inline void solve_chol_blas_inplace(
+        const arma::mat& L_mat_lower, double* rhs_ptr, const int n_rhs_col, const char trans) {
+    solve_chol_blas_in_buffer_inplace(
+            L_mat_lower.memptr(), L_mat_lower.n_rows, L_mat_lower.n_rows, rhs_ptr, n_rhs_col, trans);
 }
 
 // rhs_vec memory: IN: b, OUT: L^-1 b
@@ -72,7 +86,7 @@ inline void solve_chol_forward_mat_inplace(const arma::mat& L_mat_lower, arma::m
     solve_chol_blas_inplace(L_mat_lower, rhs_mat.memptr(), static_cast<int>(rhs_mat.n_cols), 'N');
 }
 
-// Called on the result of a forward solve this completes (L L^T)^-1 b, which is how a full solve is taken.
+// Applied to a forward solve's result, this completes the full solve (L L^T)^-1 b.
 //
 // rhs_vec memory: IN: b, OUT: L^-T b
 inline void solve_chol_transpose_vec_inplace(const arma::mat& L_mat_lower, arma::vec& rhs_vec) {

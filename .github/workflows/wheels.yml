@@ -86,10 +86,13 @@ jobs:
         with:
           path: C:\gpflash_deps
           key: windows-deps-${{ hashFiles('python/ci/install_deps_windows.ps1') }}
+      # Kept only for the publish job below, which runs within the hour; a private repository is billed for the
+      # storage of every artifact it keeps.
       - uses: actions/upload-artifact@v7.0.1
         with:
           name: wheels-${{ matrix.os }}
           path: ./wheelhouse/*.whl
+          retention-days: 3
 
   build_sdist:
     name: Source distribution
@@ -105,6 +108,7 @@ jobs:
         with:
           name: sdist
           path: dist/*.tar.gz
+          retention-days: 3
 
   publish_pypi:
     name: Publish to PyPI

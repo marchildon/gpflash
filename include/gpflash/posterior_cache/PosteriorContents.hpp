@@ -13,7 +13,7 @@ namespace cache {
 
 struct PosteriorContents {
     gpflash::detail::PosteriorPrecompute post_precompute;  // what a query evaluates
-    PosteriorModelInfo post_model_info;                    // what produced it; no query reads this
+    PosteriorModelInfo post_model_info;  // what produced it; the joint posterior and conditioning read it
 };
 
 // Composes both members' checkers, so one call validates the whole struct. The kernel is what the struct cannot

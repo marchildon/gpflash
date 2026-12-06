@@ -101,7 +101,7 @@ bool test_coincident_points(
     const double* hp_kern_extra_ptr = (kern_fun.n_hp_kern_extra(n_dim) > 0) ? &hp_kern_extra_val : nullptr;
 
     const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
-    const arma::mat K_mat = gpflash::detail::build_kmat_lower_tri(
+    const arma::mat K_mat = gpflash::detail::calc_kmat_lower(
             kern_fun, Ydot_nfeature_ntrain_mat, hp_kern_extra_ptr, /*store_hp_grad_factors=*/true);
 
     int n_nan = 0;
@@ -141,10 +141,10 @@ bool test_coincident_points(
 
 // Asserts kern_common_rdot == 2 d(kern_val)/d(rdot_sq_norm) for a stationary kernel.
 //
-// The 2 is a chain rule the gradient path splits in half. rdot_sq_norm = sum_l (hp_gamma_l r_l)^2, so
+// The 2 is a chain rule the MLL gradient path splits in half. rdot_sq_norm = sum_l (hp_gamma_l r_l)^2, so
 // d(rdot_sq_norm)/d(hp_gamma_l) = 2 hp_gamma_l r_l^2. add_hp_gradient_contribution multiplies by
-// hp_gamma_l r_l^2 with no 2, which leaves kern_common_rdot to carry it. Lose the 2 and every
-// hyperparameter gradient comes out halved.
+// hp_gamma_l r_l^2 with no 2, which leaves kern_common_rdot to carry it. Lose the 2 and the
+// MLL's hp_gamma gradient comes out halved.
 //
 // expected_common_rdot_at_zero is hard-coded per kernel by the caller, so this function never asks the kernel
 // under test what its own answer should be.
@@ -204,7 +204,7 @@ bool test_hp_gamma_grad_vs_fd(
     arma::vec hp_gamma_vec(n_dim);
     for (int i_dim = 0; i_dim < n_dim; ++i_dim) hp_gamma_vec(i_dim) = 0.8 + 0.3 * i_dim;
 
-    // sum_{i>j} k(i, j), the scalar the gradient below must differentiate.
+    // sum_{i>j} k(i, j), the scalar whose hp_gamma gradient is checked below.
     const auto kern_sum = [&](const arma::vec& hp_gamma_vec) {
         const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
         double total = 0.0;
@@ -270,7 +270,7 @@ bool test_hp_gamma_grad_vs_fd(
 //
 // Run twice from main, once at a normal hp_rho and once near zero. Near zero is the hard case: the kernel's
 // leading coefficient grows without bound, so the finite difference is worst conditioned there.
-bool test_rat_quad_shape_grad_vs_fd(const char* name, const double hp_rho) {
+bool test_rat_quad_shape_grad_vs_fd(const char* name, const double hp_rho, const double fd_step) {
     const int n_dim = 3, n_train = 7;
     const arma::mat X_ndim_ntrain_mat = make_points(n_dim, n_train);
     arma::vec hp_gamma_vec(n_dim);
@@ -309,7 +309,6 @@ bool test_rat_quad_shape_grad_vs_fd(const char* name, const double hp_rho) {
                 hp_grad_inputs, i_col, i_col + 1, i_col + 1 + n_below, A_vec.data(), &grad_analytic);
     }
 
-    const double fd_step = kFdStepKern;
     const double grad_fd = (kern_sum(hp_rho + fd_step) - kern_sum(hp_rho - fd_step)) / (2.0 * fd_step);
     const double rel_err = std::fabs(grad_analytic - grad_fd) / std::max(std::fabs(grad_fd), kFdScaleFloor);
     char detail[72];
@@ -401,8 +400,11 @@ int main() {
             gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::RatQuad),
             "hp_gamma_grad_vs_fd/RatQuad",
             kRatQuadHpRho);
-    ok &= test_rat_quad_shape_grad_vs_fd("rat_quad_shape_grad_vs_fd", kRatQuadHpRho);
-    ok &= test_rat_quad_shape_grad_vs_fd("rat_quad_shape_grad_vs_fd/near_zero", kRatQuadHpRhoNearZero);
+    ok &= test_rat_quad_shape_grad_vs_fd("rat_quad_shape_grad_vs_fd", kRatQuadHpRho, kFdStepKern);
+    // The kernel changes on the scale of hp_rho itself, so the truncation error grows as (step / hp_rho)^2: near zero
+    // the kernel step leaves it within 4x of kTolFd, and a quarter of it brings it near 1e-9.
+    ok &= test_rat_quad_shape_grad_vs_fd(
+            "rat_quad_shape_grad_vs_fd/near_zero", kRatQuadHpRhoNearZero, 0.25 * kFdStepKern);
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
 
     return ok ? 0 : 1;

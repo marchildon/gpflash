@@ -7,19 +7,25 @@
  *
  * Array fields are converted on every get and set, so they are values, not views: assign a whole array to change
  * one. A query's points are read in place when they are already float64 and column-major, which the transpose of a
- * C-ordered (n_points, n_dim) array is. Every computation releases the GIL so other Python threads run meanwhile;
- * cache saves and loads still run one at a time, on the C++ cache's lock, since HDF5 is not built thread-safe.
+ * C-ordered (n_points, n_dim) array is. Every computation releases the GIL so other Python threads run meanwhile.
+ * One reader-writer lock guards every posterior: queries, copies and saves share it, and conditioning in place holds it
+ * alone, so no query sees a posterior mid-change. Cache saves and loads also run one at a time, on the C++ cache's
+ * lock, since HDF5 is not built thread-safe.
  *
- * Serial only: the module is built without GPFLASH_HAVE_MPI, so a fit runs on the calling process. MPI stays with
+ * One process only: the module is built without GPFLASH_HAVE_MPI, so a fit runs on the calling process. MPI stays with
  * the C++ library.
  */
 #include <pybind11/native_enum.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
-#include <algorithm>  // std::copy
-#include <cstdint>    // std::int64_t
+#include <algorithm>     // std::copy
+#include <cmath>         // std::floor
+#include <cstdint>       // std::int64_t
+#include <mutex>         // std::unique_lock
+#include <shared_mutex>  // std::shared_timed_mutex, std::shared_lock
 #include <string>
+#include <type_traits>  // std::decay_t
 
 #include "gpflash/Version.hpp"
 #include "gpflash/core/Errors.hpp"
@@ -53,6 +59,35 @@ Array ensure_array(const py::handle& obj, const int n_dim, const char* field_nam
     return arr;
 }
 
+// Non-owning views of an array ensure_array returned, read in place: no copy when obj was already float64 and
+// column-major, which the transpose of a C-ordered array is. The array must outlive the view.
+arma::vec vec_view(const F64ArrayF& arr) {
+    return arma::vec(
+            const_cast<double*>(arr.data()),
+            static_cast<arma::uword>(arr.size()),
+            /*copy_aux_mem=*/false,
+            /*strict=*/true);
+}
+
+arma::mat mat_view(const F64ArrayF& arr) {
+    return arma::mat(
+            const_cast<double*>(arr.data()),
+            static_cast<arma::uword>(arr.shape(0)),
+            static_cast<arma::uword>(arr.shape(1)),
+            /*copy_aux_mem=*/false,
+            /*strict=*/true);
+}
+
+arma::cube cube_view(const F64ArrayF& arr) {
+    return arma::cube(
+            const_cast<double*>(arr.data()),
+            static_cast<arma::uword>(arr.shape(0)),
+            static_cast<arma::uword>(arr.shape(1)),
+            static_cast<arma::uword>(arr.shape(2)),
+            /*copy_aux_mem=*/false,
+            /*strict=*/true);
+}
+
 // from_numpy<T>: obj copied into an Armadillo T, one specialization per field type the structs hold.
 template <class T>
 T from_numpy(const py::handle& obj, const char* field_name);
@@ -70,13 +105,25 @@ arma::mat from_numpy(const py::handle& obj, const char* field_name) {
 }
 
 template <>
+arma::cube from_numpy(const py::handle& obj, const char* field_name) {
+    const F64ArrayF arr = ensure_array<F64ArrayF>(obj, 3, field_name);
+    return arma::cube(
+            arr.data(),
+            static_cast<arma::uword>(arr.shape(0)),
+            static_cast<arma::uword>(arr.shape(1)),
+            static_cast<arma::uword>(arr.shape(2)));
+}
+
+template <>
 arma::uvec from_numpy(const py::handle& obj, const char* field_name) {
-    using I64ArrayC = py::array_t<std::int64_t, py::array::c_style | py::array::forcecast>;
-    const I64ArrayC arr = ensure_array<I64ArrayC>(obj, 1, field_name);
+    // Read as doubles, so a fractional entry is refused rather than truncated.
+    const F64ArrayC arr = ensure_array<F64ArrayC>(obj, 1, field_name);
     arma::uvec uvec(static_cast<arma::uword>(arr.size()));
     for (py::ssize_t i_elem = 0; i_elem < arr.size(); ++i_elem) {
-        if (arr.data()[i_elem] < 0) throw py::value_error(std::string(field_name) + " entries must be >= 0.");
-        uvec(static_cast<arma::uword>(i_elem)) = static_cast<arma::uword>(arr.data()[i_elem]);
+        const double val = arr.data()[i_elem];
+        if (!(val >= 0.0) || val != std::floor(val) || val > 9.0e15)
+            throw py::value_error(std::string(field_name) + " entries must be integers >= 0.");
+        uvec(static_cast<arma::uword>(i_elem)) = static_cast<arma::uword>(val);
     }
     return uvec;
 }
@@ -95,6 +142,18 @@ py::array_t<double> to_numpy(const arma::mat& mat) {
     const auto elem_size = static_cast<py::ssize_t>(sizeof(double));
     py::array_t<double> arr({n_row, static_cast<py::ssize_t>(mat.n_cols)}, {elem_size, elem_size * n_row});
     std::copy(mat.begin(), mat.end(), arr.mutable_data());
+    return arr;
+}
+
+// Column-major too, (n_rows, n_cols, n_slices) with the slice index last.
+py::array_t<double> to_numpy(const arma::cube& cube) {
+    const auto n_row = static_cast<py::ssize_t>(cube.n_rows);
+    const auto n_col = static_cast<py::ssize_t>(cube.n_cols);
+    const auto elem_size = static_cast<py::ssize_t>(sizeof(double));
+    py::array_t<double> arr(
+            {n_row, n_col, static_cast<py::ssize_t>(cube.n_slices)},
+            {elem_size, elem_size * n_row, elem_size * n_row * n_col});
+    std::copy(cube.begin(), cube.end(), arr.mutable_data());
     return arr;
 }
 
@@ -121,6 +180,52 @@ void def_array_ro(py::class_<Struct>& cls, const char* name, Field Struct::*memb
             name, [member](const Struct& obj) { return to_numpy(obj.*member); }, doc);
 }
 
+// copy.copy and copy.deepcopy through the C++ copy constructor, so an object holding one can be copied whole. Every
+// field is a value, so both copies are the same.
+template <class Struct>
+void def_copy_protocol(py::class_<Struct>& cls) {
+    cls.def("__copy__", [](const Struct& obj) { return Struct(obj); });
+    cls.def(
+            "__deepcopy__", [](const Struct& obj, const py::dict&) { return Struct(obj); }, py::arg("memo"));
+}
+
+// ── The posterior lock ───────────────────────────────────────────────────────
+
+// One lock for every GpPosterior and the JointPosteriorEval objects that read one: shared by readers, exclusive for
+// conditioning in place. C++14, so the timed variant. Deadlock rule: release the GIL, then lock, so the lock drops
+// before the GIL is retaken; no holder ever waits for the GIL. A writer holds posterior_writer_priority_mutex while it
+// waits, and a reader takes and releases it first, so new readers queue behind a waiting writer rather than starve
+// it, whichever side the platform's lock favours.
+std::shared_timed_mutex posterior_mutex;
+std::mutex posterior_writer_priority_mutex;
+using PosteriorReadLock = std::shared_lock<std::shared_timed_mutex>;
+
+// f() without the GIL, under the shared lock.
+template <class F>
+auto with_posterior_read(F&& f) -> decltype(f()) {
+    const py::gil_scoped_release release_gil;
+    { const std::lock_guard<std::mutex> wait_for_writer(posterior_writer_priority_mutex); }
+    const PosteriorReadLock read_lock(posterior_mutex);  // destroyed first, before the GIL returns
+    return f();
+}
+
+// A getter: the value is copied under the lock without the GIL, and converted to Python after both are back, so no
+// Python code (a garbage collector's finalizer) runs while the lock is held.
+template <class Ret>
+auto locked_getter(Ret (gpflash::GpPosterior::*getter)() const) {
+    return [getter](const gpflash::GpPosterior& post) {
+        return with_posterior_read([&]() -> std::decay_t<Ret> { return (post.*getter)(); });
+    };
+}
+
+// The same for an array getter.
+auto locked_array_getter(const arma::vec& (gpflash::GpPosterior::*getter)() const) {
+    return [getter](const gpflash::GpPosterior& post) {
+        const arma::vec value_vec = with_posterior_read([&]() -> arma::vec { return (post.*getter)(); });
+        return to_numpy(value_vec);
+    };
+}
+
 // ── Posterior queries ────────────────────────────────────────────────────────
 
 // A 2-D array is (n_dim, n_post), one point per column; a 1-D one is a single point. Read in place when already
@@ -131,8 +236,7 @@ gpflash::PosteriorResult eval_posterior(
     if (!arr) throw py::type_error("The query points must be convertible to a float64 array.");
     if (arr.ndim() == 1) {
         const arma::vec x_post_vec(const_cast<double*>(arr.data()), static_cast<arma::uword>(arr.size()), false, true);
-        py::gil_scoped_release release_gil;
-        return posterior.eval(x_post_vec, post_opts);
+        return with_posterior_read([&] { return posterior.eval(x_post_vec, post_opts); });
     }
     if (arr.ndim() == 2) {
         const arma::mat X_ndim_npost_mat(
@@ -141,20 +245,127 @@ gpflash::PosteriorResult eval_posterior(
                 static_cast<arma::uword>(arr.shape(1)),
                 false,
                 true);
-        py::gil_scoped_release release_gil;
-        return posterior.eval(X_ndim_npost_mat, post_opts);
+        return with_posterior_read([&] { return posterior.eval(X_ndim_npost_mat, post_opts); });
     }
     throw py::value_error(
             "The query points must be 1-D (one point) or 2-D (n_dim, n_post); got " + std::to_string(arr.ndim())
             + " dimensions.");
 }
 
+// The points as views of the ensured arrays, read in place when already float64 and column-major: (n_dim, n_post)
+// for one group or (n_dim, n_joint, n_group), and the shared points, one set every group reads, (n_dim, n_shared),
+// sets each read by n_group / n_set consecutive groups, (n_dim, n_shared, n_set), or None. The evaluation copies what
+// it keeps.
+gpflash::JointPosteriorEval eval_joint_posterior(
+        const gpflash::GpPosterior& posterior,
+        const py::handle& x_obj,
+        const gpflash::JointPosteriorOptions& joint_post_opts,
+        const py::object& x_shared_obj) {
+    const F64ArrayF arr = F64ArrayF::ensure(x_obj);
+    if (!arr) throw py::type_error("X_ndim_njoint_ngroup_cube must be convertible to a numeric array.");
+    if (arr.ndim() != 2 && arr.ndim() != 3)
+        throw py::value_error(
+                "X_ndim_njoint_ngroup_cube must be 2-D, (n_dim, n_post) for one group, or 3-D, (n_dim, n_joint, "
+                "n_group); got "
+                + std::to_string(arr.ndim()) + " dimensions.");
+
+    const arma::cube X_ndim_njoint_ngroup_cube(
+            const_cast<double*>(arr.data()),
+            static_cast<arma::uword>(arr.shape(0)),
+            static_cast<arma::uword>(arr.shape(1)),
+            arr.ndim() == 3 ? static_cast<arma::uword>(arr.shape(2)) : 1,
+            /*copy_aux_mem=*/false,
+            /*strict=*/true);
+
+    if (x_shared_obj.is_none()) {
+        const arma::mat X_shared_ndim_nshared_mat(X_ndim_njoint_ngroup_cube.n_rows, 0);
+        return with_posterior_read([&] {
+            return posterior.eval_joint_post(X_shared_ndim_nshared_mat, X_ndim_njoint_ngroup_cube, joint_post_opts);
+        });
+    }
+    // The shared points, converted once, nested lists included: a 3-D array is sets of them, a 2-D one a single set.
+    const F64ArrayF shared_arr = F64ArrayF::ensure(x_shared_obj);
+    if (!shared_arr)
+        throw py::type_error(
+                "X_shared_ndim_nshared_mat, or the sets X_shared_ndim_nshared_nset_cube, must be convertible to a "
+                "numeric array.");
+    if (shared_arr.ndim() != 2 && shared_arr.ndim() != 3)
+        throw py::value_error(
+                "X_shared_ndim_nshared_mat must be 2-D (n_dim, n_shared), or X_shared_ndim_nshared_nset_cube 3-D "
+                "(n_dim, n_shared, n_set); got "
+                + std::to_string(shared_arr.ndim()) + " dimensions.");
+    if (shared_arr.ndim() == 3) {
+        const arma::cube X_shared_ndim_nshared_nset_cube = cube_view(shared_arr);
+        return with_posterior_read([&] {
+            return posterior.eval_joint_post(
+                    X_shared_ndim_nshared_nset_cube, X_ndim_njoint_ngroup_cube, joint_post_opts);
+        });
+    }
+    const arma::mat X_shared_ndim_nshared_mat = mat_view(shared_arr);
+    return with_posterior_read([&] {
+        return posterior.eval_joint_post(X_shared_ndim_nshared_mat, X_ndim_njoint_ngroup_cube, joint_post_opts);
+    });
+}
+
+// The gradient entry points read their derivative arrays in place too; the C++ copies nothing of them.
+
+// calc_d_obj_d_x_post for NumPy arrays.
+gpflash::JointPosteriorGrad calc_joint_post_d_obj_d_x_post(
+        const gpflash::JointPosteriorEval& joint_post_eval,
+        const py::handle& d_obj_d_mean_obj,
+        const py::handle& d_obj_d_cov_obj) {
+    const F64ArrayF d_obj_d_mean_arr =
+            ensure_array<F64ArrayF>(d_obj_d_mean_obj, 2, "d_obj_d_mean_ngrouppoint_ngroup_mat");
+    const F64ArrayF d_obj_d_cov_arr =
+            ensure_array<F64ArrayF>(d_obj_d_cov_obj, 3, "d_obj_d_cov_ngrouppoint_ngrouppoint_ngroup_cube");
+    const arma::mat d_obj_d_mean_ngrouppoint_ngroup_mat = mat_view(d_obj_d_mean_arr);
+    const arma::cube d_obj_d_cov_ngrouppoint_ngrouppoint_ngroup_cube = cube_view(d_obj_d_cov_arr);
+
+    return with_posterior_read([&] {
+        return joint_post_eval.calc_d_obj_d_x_post(
+                d_obj_d_mean_ngrouppoint_ngroup_mat, d_obj_d_cov_ngrouppoint_ngrouppoint_ngroup_cube);
+    });
+}
+
+// calc_d_obj_d_x_post_blocks for NumPy arrays.
+gpflash::JointPosteriorGrad calc_joint_post_d_obj_d_x_post_blocks(
+        const gpflash::JointPosteriorEval& joint_post_eval,
+        const py::handle& d_obj_d_mean_obj,
+        const py::handle& d_obj_d_cov_shared_obj,
+        const py::handle& d_obj_d_cov_shared_joint_obj,
+        const py::handle& d_obj_d_cov_joint_obj,
+        const py::handle& d_obj_d_cov_eta_obj) {
+    const F64ArrayF d_obj_d_mean_arr =
+            ensure_array<F64ArrayF>(d_obj_d_mean_obj, 2, "d_obj_d_mean_ngrouppoint_ngroup_mat");
+    const F64ArrayF d_obj_d_cov_shared_arr =
+            ensure_array<F64ArrayF>(d_obj_d_cov_shared_obj, 2, "d_obj_d_cov_shared_nshared_nshared_mat");
+    const F64ArrayF d_obj_d_cov_shared_joint_arr = ensure_array<F64ArrayF>(
+            d_obj_d_cov_shared_joint_obj, 3, "d_obj_d_cov_shared_joint_nshared_njoint_ngroup_cube");
+    const F64ArrayF d_obj_d_cov_joint_arr =
+            ensure_array<F64ArrayF>(d_obj_d_cov_joint_obj, 3, "d_obj_d_cov_joint_njoint_njoint_ngroup_cube");
+    const F64ArrayF d_obj_d_cov_eta_arr = ensure_array<F64ArrayF>(d_obj_d_cov_eta_obj, 1, "d_obj_d_cov_eta_vec");
+    const arma::mat d_obj_d_mean_ngrouppoint_ngroup_mat = mat_view(d_obj_d_mean_arr);
+    const arma::mat d_obj_d_cov_shared_nshared_nshared_mat = mat_view(d_obj_d_cov_shared_arr);
+    const arma::cube d_obj_d_cov_shared_joint_nshared_njoint_ngroup_cube = cube_view(d_obj_d_cov_shared_joint_arr);
+    const arma::cube d_obj_d_cov_joint_njoint_njoint_ngroup_cube = cube_view(d_obj_d_cov_joint_arr);
+    const arma::vec d_obj_d_cov_eta_vec = vec_view(d_obj_d_cov_eta_arr);
+
+    return with_posterior_read([&] {
+        return joint_post_eval.calc_d_obj_d_x_post_blocks(
+                d_obj_d_mean_ngrouppoint_ngroup_mat,
+                d_obj_d_cov_shared_nshared_nshared_mat,
+                d_obj_d_cov_shared_joint_nshared_njoint_ngroup_cube,
+                d_obj_d_cov_joint_njoint_njoint_ngroup_cube,
+                d_obj_d_cov_eta_vec);
+    });
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_core, m) {
     m.doc() =
-            "GpFlash C++ bindings. Names and shapes follow the C++ interface; see the gpflash package for the "
-            "NumPy-style GaussianProcess wrapper.";
+            "GpFlash C++ bindings. Names and shapes follow the C++ interface;\n"
+            "see the gpflash package for the NumPy-style GaussianProcess wrapper.";
 
     // ── Version and constants ────────────────────────────────────────────────
     m.attr("__version__") = gpflash::version_string();
@@ -192,6 +403,15 @@ PYBIND11_MODULE(_core, m) {
             .value("Ccsaq", gpflash::NumericalOptzAlgorithm::Ccsaq)
             .finalize();
 
+    // None is a Python keyword, so that value is None_, as SymmetryKind's is.
+    py::native_enum<gpflash::HpPriorKind>(m, "HpPriorKind", "enum.Enum", "The distribution of a prior.")
+            .value("None_", gpflash::HpPriorKind::None)
+            .value("LogNormal", gpflash::HpPriorKind::LogNormal)
+            .value("Gamma", gpflash::HpPriorKind::Gamma)
+            .value("HalfCauchy", gpflash::HpPriorKind::HalfCauchy)
+            .value("Normal", gpflash::HpPriorKind::Normal)
+            .finalize();
+
     // ── Kernels ──────────────────────────────────────────────────────────────
     m.def("kernel_name",
           &gpflash::kernel::to_kernel_name,
@@ -221,14 +441,23 @@ PYBIND11_MODULE(_core, m) {
             "(n_dim, n_train) training points, one per column.");
     def_array_rw(
             training_data,
-            "f_train_vec",
-            &gpflash::TrainingData::f_train_vec,
-            "(n_train) function evaluations at those points.");
+            "f_val_train_vec",
+            &gpflash::TrainingData::f_val_train_vec,
+            "(n_train) values of the target function at those points.");
     training_data.def_readwrite(
             "sig2_f_val",
             &gpflash::TrainingData::sig2_f_val,
             "Noise variance: 0 noise-free, > 0 known and fixed, < 0 estimated by the fit.");
+    def_array_rw(
+            training_data,
+            "sig2_f_val_vec",
+            &gpflash::TrainingData::sig2_f_val_vec,
+            "(n_train) known noise variances, one per evaluation, each >= 0, in place of sig2_f_val, which must then "
+            "be 0. Empty by default.");
     training_data.def("__repr__", [](const gpflash::TrainingData& data) {
+        if (!data.sig2_f_val_vec.is_empty())
+            return py::str("TrainingData(n_dim={}, n_train={}, sig2_f_val_vec=(n_train))")
+                    .format(data.X_ndim_ntrain_mat.n_rows, data.X_ndim_ntrain_mat.n_cols);
         return py::str("TrainingData(n_dim={}, n_train={}, sig2_f_val={})")
                 .format(data.X_ndim_ntrain_mat.n_rows, data.X_ndim_ntrain_mat.n_cols, data.sig2_f_val);
     });
@@ -276,7 +505,9 @@ PYBIND11_MODULE(_core, m) {
     model_options.def(py::init<const gpflash::ModelOptions&>(), "A copy.");
     model_options.def_readwrite("kernel_id", &gpflash::ModelOptions::kernel_id);
     model_options.def_readwrite(
-            "cond_max", &gpflash::ModelOptions::cond_max, "Condition-number bound that sizes the nuggets.");
+            "cond_max",
+            &gpflash::ModelOptions::cond_max,
+            "Condition-number bound that sizes the kernel and mean model nuggets.");
     model_options.def_readwrite("kmat_eig_max_ub_method", &gpflash::ModelOptions::kmat_eig_max_ub_method);
     model_options.def_readwrite("has_mean_model_constant", &gpflash::ModelOptions::has_mean_model_constant);
     def_array_rw(
@@ -287,13 +518,51 @@ PYBIND11_MODULE(_core, m) {
     model_options.def_readwrite("mean_model_eig_max_ub_method", &gpflash::ModelOptions::mean_model_eig_max_ub_method);
     model_options.def_readwrite("symmetry_spec", &gpflash::ModelOptions::symmetry_spec);
 
+    py::class_<gpflash::HpPrior> hp_prior(m, "HpPrior", "A prior on every component of one hyperparameter block.");
+    hp_prior.def(py::init<>());
+    hp_prior.def(py::init<const gpflash::HpPrior&>(), "A copy.");
+    hp_prior.def_readwrite("kind", &gpflash::HpPrior::kind);
+    hp_prior.def_readwrite(
+            "ln_mean", &gpflash::HpPrior::ln_mean, "LogNormal: the mean of the logarithm of the quantity.");
+    hp_prior.def_readwrite(
+            "ln_stddev",
+            &gpflash::HpPrior::ln_stddev,
+            "LogNormal: the standard deviation of the logarithm of the quantity.");
+    hp_prior.def_readwrite("concentration", &gpflash::HpPrior::concentration, "Gamma: the shape.");
+    hp_prior.def_readwrite("rate", &gpflash::HpPrior::rate, "Gamma: the rate, the inverse of the scale.");
+    hp_prior.def_readwrite("scale", &gpflash::HpPrior::scale, "HalfCauchy: the scale.");
+    hp_prior.def_readwrite("mean", &gpflash::HpPrior::mean, "Normal: the mean of the quantity.");
+    hp_prior.def_readwrite("stddev", &gpflash::HpPrior::stddev, "Normal: the standard deviation of the quantity.");
+
     py::class_<gpflash::OptzOptions> optz_options(m, "OptzOptions", "How the hyperparameters are fitted.");
     optz_options.def(py::init<>());
     optz_options.def(py::init<const gpflash::OptzOptions&>(), "A copy.");
     optz_options.def_readwrite("model_options", &gpflash::OptzOptions::model_options);
+    optz_options.def_readwrite(
+            "hp_sig2_k_fixed",
+            &gpflash::OptzOptions::hp_sig2_k_fixed,
+            "> 0 fixes hp_sig2_k at this absolute value instead of fitting it; < 0, the default, fits it.");
+    def_array_rw(
+            optz_options,
+            "hp_gamma_fixed_vec",
+            &gpflash::OptzOptions::hp_gamma_fixed_vec,
+            "Empty, the default, fixes none; else 1 entry or n_dim, each > 0 fixing that component at that value, < 0 "
+            "fitting it.");
+    def_array_rw(
+            optz_options,
+            "hp_kern_extra_fixed_vec",
+            &gpflash::OptzOptions::hp_kern_extra_fixed_vec,
+            "Empty, the default, fixes none; else 1 entry or n_hp_kern_extra, each > 0 fixing that component at that "
+            "value, < 0 fitting it.");
     optz_options.def_readwrite("use_multistart", &gpflash::OptzOptions::use_multistart);
     optz_options.def_readwrite("n_ind_optz", &gpflash::OptzOptions::n_ind_optz);
     optz_options.def_readwrite("hypercube_sampling_seed", &gpflash::OptzOptions::hypercube_sampling_seed);
+    optz_options.def_readwrite(
+            "n_sampled_start_candidate",
+            &gpflash::OptzOptions::n_sampled_start_candidate,
+            "> 0 scores hp_val_init_struct if set, the default start and this many sampled candidates by the fit's "
+            "objective (the MLL, plus the log prior when one is set), and starts the one solve from the best. Refused "
+            "with use_multistart or without use_bounds.");
     optz_options.def_readwrite("max_parallel_ind_optz", &gpflash::OptzOptions::max_parallel_ind_optz);
     optz_options.def_readwrite("numerical_optz_algorithm", &gpflash::OptzOptions::numerical_optz_algorithm);
     optz_options.def_readwrite("rel_step_tol", &gpflash::OptzOptions::rel_step_tol);
@@ -321,6 +590,25 @@ PYBIND11_MODULE(_core, m) {
     optz_options.def_readwrite("hp_sig2_k_init", &gpflash::OptzOptions::hp_sig2_k_init);
     optz_options.def_readwrite("hp_sig2_f_val_init", &gpflash::OptzOptions::hp_sig2_f_val_init);
     optz_options.def_readwrite("hp_kern_extra_init", &gpflash::OptzOptions::hp_kern_extra_init);
+    optz_options.def_readwrite(
+            "hp_val_init_struct",
+            &gpflash::OptzOptions::hp_val_init_struct,
+            "Where the first optimization starts, in absolute units; a default HpVal means the default start.");
+    optz_options.def_readwrite(
+            "hp_gamma_prior", &gpflash::OptzOptions::hp_gamma_prior, "Prior on the length scale 1 / hp_gamma.");
+    optz_options.def_readwrite("hp_sig2_k_prior", &gpflash::OptzOptions::hp_sig2_k_prior);
+    optz_options.def_readwrite("hp_sig2_f_val_prior", &gpflash::OptzOptions::hp_sig2_f_val_prior);
+
+    py::class_<gpflash::PosteriorBuildOptions> posterior_build_options(
+            m, "PosteriorBuildOptions", "How a posterior is built from a fit; the fit reads none of these.");
+    posterior_build_options.def(py::init<>());
+    posterior_build_options.def(py::init<const gpflash::PosteriorBuildOptions&>(), "A copy.");
+    posterior_build_options.def_readwrite(
+            "n_post_cond_obs_max",
+            &gpflash::PosteriorBuildOptions::n_post_cond_obs_max,
+            "How many observations the posterior can be conditioned on keeping kappa <= cond_max, when the noise is "
+            "preconditioned with K or each observation has the training's one noise variance; the nugget and factor "
+            "leave room for them.");
 
     py::class_<gpflash::PosteriorOptions> posterior_options(
             m, "PosteriorOptions", "Which parts of a posterior query to compute.");
@@ -330,7 +618,52 @@ PYBIND11_MODULE(_core, m) {
     posterior_options.def_readwrite("return_var", &gpflash::PosteriorOptions::return_var);
     posterior_options.def_readwrite("return_mean_gradient", &gpflash::PosteriorOptions::return_mean_gradient);
     posterior_options.def_readwrite("return_var_gradient", &gpflash::PosteriorOptions::return_var_gradient);
-    posterior_options.def_readwrite("check_query_points", &gpflash::PosteriorOptions::check_query_points);
+    posterior_options.def_readwrite(
+            "include_mean_model_var",
+            &gpflash::PosteriorOptions::include_mean_model_var,
+            "Add the uncertainty in the mean model weights to the variance and its gradient. Refused for a posterior "
+            "conditioned on observations since its build, or loaded from a cache file of format 1.0.");
+    posterior_options.def_readwrite(
+            "check_query_finite",
+            &gpflash::PosteriorOptions::check_query_finite,
+            "Check that every query coordinate is finite; the row count is always checked.");
+
+    py::class_<gpflash::PosteriorSampleOptions> posterior_sample_options(
+            m, "PosteriorSampleOptions", "How a posterior is sampled.");
+    posterior_sample_options.def(py::init<>());
+    posterior_sample_options.def(py::init<const gpflash::PosteriorSampleOptions&>(), "A copy.");
+    posterior_sample_options.def_readwrite(
+            "add_cov_nugget",
+            &gpflash::PosteriorSampleOptions::add_cov_nugget,
+            "Add eta_g to each group's covariance, which guarantees its factorization; clear it for the exact "
+            "covariance.");
+    posterior_sample_options.def_readwrite(
+            "include_mean_model_var",
+            &gpflash::PosteriorSampleOptions::include_mean_model_var,
+            "Add the uncertainty in the mean model weights to the covariance sampled from.");
+    def_copy_protocol(posterior_sample_options);
+
+    py::class_<gpflash::JointPosteriorOptions> joint_posterior_options(
+            m, "JointPosteriorOptions", "How to evaluate a joint posterior.");
+    joint_posterior_options.def(py::init<>());
+    joint_posterior_options.def(py::init<const gpflash::JointPosteriorOptions&>(), "A copy.");
+    joint_posterior_options.def_readwrite(
+            "keep_gradient_data",
+            &gpflash::JointPosteriorOptions::keep_gradient_data,
+            "Keep what the gradient reads; clear it if no gradient will follow.");
+    joint_posterior_options.def_readwrite(
+            "add_cov_nugget",
+            &gpflash::JointPosteriorOptions::add_cov_nugget,
+            "Add eta_g to each covariance's diagonal; clear it for the exact covariance.");
+    joint_posterior_options.def_readwrite(
+            "return_cov_blocks",
+            &gpflash::JointPosteriorOptions::return_cov_blocks,
+            "Return each covariance in blocks, the shared block once, with eta_g in cov_eta_vec rather than added; "
+            "one set of shared points only.");
+    joint_posterior_options.def_readwrite(
+            "include_mean_model_var",
+            &gpflash::JointPosteriorOptions::include_mean_model_var,
+            "Add the uncertainty in the mean model weights to each covariance, as PosteriorOptions does.");
 
     // ── Results ──────────────────────────────────────────────────────────────
     py::class_<gpflash::MllHpGrad> mll_hp_grad(m, "MllHpGrad", "The MLL's derivative per hyperparameter.");
@@ -348,10 +681,23 @@ PYBIND11_MODULE(_core, m) {
     def_array_ro(mll_result, "hp_beta_vec", &gpflash::MllResult::hp_beta_vec, "(n_basis) mean model weights.");
     mll_result.def_readonly("hp_sig2_k_from_closed_form", &gpflash::MllResult::hp_sig2_k_from_closed_form);
     mll_result.def_readonly("hp_sig2_k", &gpflash::MllResult::hp_sig2_k);
+    mll_result.def_readonly(
+            "ln_det_sigma",
+            &gpflash::MllResult::ln_det_sigma,
+            "ln|Sigma|, Sigma the training covariance with the kernel nugget.");
+    mll_result.def_readonly(
+            "kmat_eta",
+            &gpflash::MllResult::kmat_eta,
+            "The kernel nugget eta in Sigma = hp_sig2_k (K + eta W) + V, W = diag(K); where the noise is "
+            "preconditioned with K, Sigma also carries eta V.");
+    mll_result.def_readonly(
+            "mean_model_eta",
+            &gpflash::MllResult::mean_model_eta,
+            "The mean model nugget, on the diagonal of the weights' Gram matrix; 0 with one weight or none.");
     mll_result.def_readonly("mll_hp_grad_struct", &gpflash::MllResult::mll_hp_grad_struct);
     mll_result.def("__repr__", [](const gpflash::MllResult& result) {
-        return py::str("MllResult(mll={}, hp_sig2_k={}, hp_beta_vec={})")
-                .format(result.mll, result.hp_sig2_k, to_numpy(result.hp_beta_vec).attr("tolist")());
+        return py::str("MllResult(mll={}, hp_sig2_k={}, kmat_eta={}, hp_beta_vec={})")
+                .format(result.mll, result.hp_sig2_k, result.kmat_eta, to_numpy(result.hp_beta_vec).attr("tolist")());
     });
 
     // ── Fit diagnostics ──────────────────────────────────────────────────────
@@ -374,12 +720,16 @@ PYBIND11_MODULE(_core, m) {
     local_optz_result.def_readonly("stop_reason", &gpflash::LocalOptzResult::stop_reason);
 
     py::class_<gpflash::HpAtBound> hp_at_bound(m, "HpAtBound", "Which hyperparameters a bound is holding.");
-    def_array_ro(hp_at_bound, "hp_gamma_at_bound_vec", &gpflash::HpAtBound::hp_gamma_at_bound_vec, "(n_dim), 1 or 0.");
+    def_array_ro(
+            hp_at_bound,
+            "hp_gamma_at_bound_vec",
+            &gpflash::HpAtBound::hp_gamma_at_bound_vec,
+            "(n_dim), 1 or 0; 0 at a fixed component.");
     def_array_ro(
             hp_at_bound,
             "hp_kern_extra_at_bound_vec",
             &gpflash::HpAtBound::hp_kern_extra_at_bound_vec,
-            "(n_hp_kern_extra), 1 or 0; empty when the kernel has no extras.");
+            "(n_hp_kern_extra), 1 or 0; 0 at a fixed component; empty when the kernel has no extras.");
     hp_at_bound.def_readonly("hp_sig2_k_at_bound", &gpflash::HpAtBound::hp_sig2_k_at_bound);
     hp_at_bound.def_readonly("hp_sig2_f_val_at_bound", &gpflash::HpAtBound::hp_sig2_f_val_at_bound);
     hp_at_bound.def("has_any", &gpflash::HpAtBound::has_any);
@@ -392,7 +742,30 @@ PYBIND11_MODULE(_core, m) {
     mll_optz_result.def_readonly("model_options", &gpflash::MllOptzResult::model_options);
     mll_optz_result.def_readonly(
             "optimality", &gpflash::MllOptzResult::optimality, "Projected gradient norm at the winner.");
+    def_array_ro(
+            mll_optz_result,
+            "hp_beta_vec",
+            &gpflash::MllOptzResult::hp_beta_vec,
+            "(n_basis) mean model weights at the winner.");
+    mll_optz_result.def_readonly(
+            "ln_det_sigma", &gpflash::MllOptzResult::ln_det_sigma, "ln|Sigma| at the winner, as MllResult's.");
+    mll_optz_result.def_readonly(
+            "kmat_eta", &gpflash::MllOptzResult::kmat_eta, "The kernel nugget at the winner, as MllResult's.");
+    mll_optz_result.def_readonly(
+            "mean_model_eta",
+            &gpflash::MllOptzResult::mean_model_eta,
+            "The mean model nugget at the winner, as MllResult's.");
+    mll_optz_result.def(
+            "has_hp_prior",
+            &gpflash::MllOptzResult::has_hp_prior,
+            "Whether a searched hyperparameter had a prior, so the fit maximized the MLL plus the log prior.");
+    mll_optz_result.def_readonly(
+            "ln_prior_val", &gpflash::MllOptzResult::ln_prior_val, "The log prior at the winner; 0 without a prior.");
     mll_optz_result.def("mll", &gpflash::MllOptzResult::mll);
+    mll_optz_result.def(
+            "mll_plus_ln_prior",
+            &gpflash::MllOptzResult::mll_plus_ln_prior,
+            "What a fit with priors maximizes; the MLL without them.");
     mll_optz_result.def("n_ind_optz_run", &gpflash::MllOptzResult::n_ind_optz_run);
     mll_optz_result.def("idx_best", &gpflash::MllOptzResult::idx_best);
     mll_optz_result.def("calc_n_failed_start", &gpflash::MllOptzResult::calc_n_failed_start);
@@ -466,6 +839,85 @@ PYBIND11_MODULE(_core, m) {
             &gpflash::PosteriorResult::d_var_post_d_x_post_ndim_npost_mat,
             "(n_dim, n_post), or empty.");
 
+    py::class_<gpflash::JointPosteriorResult> joint_post_result(
+            m, "JointPosteriorResult", "What GpPosterior.eval_joint_post computes.");
+    def_array_ro(
+            joint_post_result,
+            "mean_ngrouppoint_ngroup_mat",
+            &gpflash::JointPosteriorResult::mean_ngrouppoint_ngroup_mat,
+            "(n_shared + n_joint, n_group), column g the means of group g.");
+    def_array_ro(
+            joint_post_result,
+            "cov_ngrouppoint_ngrouppoint_ngroup_cube",
+            &gpflash::JointPosteriorResult::cov_ngrouppoint_ngrouppoint_ngroup_cube,
+            "(n_shared + n_joint, n_shared + n_joint, n_group), slice g group g's covariance; empty with "
+            "return_cov_blocks.");
+    def_array_ro(
+            joint_post_result,
+            "cov_eta_vec",
+            &gpflash::JointPosteriorResult::cov_eta_vec,
+            "(n_group) each group's nugget eta_g, added to its diagonal unless return_cov_blocks; 0 with "
+            "add_cov_nugget off.");
+    def_array_ro(
+            joint_post_result,
+            "cov_shared_nshared_nshared_mat",
+            &gpflash::JointPosteriorResult::cov_shared_nshared_nshared_mat,
+            "With return_cov_blocks: (n_shared, n_shared), the shared points' block, the same in every group.");
+    def_array_ro(
+            joint_post_result,
+            "cov_shared_joint_nshared_njoint_ngroup_cube",
+            &gpflash::JointPosteriorResult::cov_shared_joint_nshared_njoint_ngroup_cube,
+            "With return_cov_blocks: (n_shared, n_joint, n_group), each group's shared-by-joint block.");
+    def_array_ro(
+            joint_post_result,
+            "cov_joint_njoint_njoint_ngroup_cube",
+            &gpflash::JointPosteriorResult::cov_joint_njoint_njoint_ngroup_cube,
+            "With return_cov_blocks: (n_joint, n_joint, n_group), each group's joint block.");
+
+    py::class_<gpflash::JointPosteriorGrad> joint_post_grad(
+            m, "JointPosteriorGrad", "An objective's derivative with respect to the joint posterior's query points.");
+    def_array_ro(
+            joint_post_grad,
+            "d_obj_d_x_shared_ndim_nshared_mat",
+            &gpflash::JointPosteriorGrad::d_obj_d_x_shared_ndim_nshared_mat,
+            "(n_dim, n_shared n_set), each set's summed over the groups that read it, set s in columns from s n_shared "
+            "on.");
+    def_array_ro(
+            joint_post_grad,
+            "d_obj_d_x_post_ndim_njoint_ngroup_cube",
+            &gpflash::JointPosteriorGrad::d_obj_d_x_post_ndim_njoint_ngroup_cube,
+            "(n_dim, n_joint, n_group), each group's joint points.");
+
+    py::class_<gpflash::JointPosteriorEval> joint_post_eval(
+            m,
+            "JointPosteriorEval",
+            "A joint posterior evaluation, and its gradient with respect to the query points.");
+    joint_post_eval.def(
+            "result",
+            &gpflash::JointPosteriorEval::result,
+            py::return_value_policy::reference_internal,
+            "The means and covariances.");
+    joint_post_eval.def(
+            "calc_d_obj_d_x_post",
+            &calc_joint_post_d_obj_d_x_post,
+            py::arg("d_obj_d_mean_ngrouppoint_ngroup_mat"),
+            py::arg("d_obj_d_cov_ngrouppoint_ngrouppoint_ngroup_cube"),
+            "An objective's derivative with respect to the query points, shared and joint, from its derivatives with "
+            "respect to the means, (n_group_point, n_group), and the covariances, (n_group_point, n_group_point, "
+            "n_group).");
+    joint_post_eval.def(
+            "calc_d_obj_d_x_post_blocks",
+            &calc_joint_post_d_obj_d_x_post_blocks,
+            py::arg("d_obj_d_mean_ngrouppoint_ngroup_mat"),
+            py::arg("d_obj_d_cov_shared_nshared_nshared_mat"),
+            py::arg("d_obj_d_cov_shared_joint_nshared_njoint_ngroup_cube"),
+            py::arg("d_obj_d_cov_joint_njoint_njoint_ngroup_cube"),
+            py::arg("d_obj_d_cov_eta_vec"),
+            "An objective's derivative with respect to the query points, for an evaluation with return_cov_blocks, "
+            "from its derivatives with respect to the means, the shared block, each shared-by-joint block (which "
+            "stands "
+            "for its transpose too), each joint block and the nuggets, (n_group).");
+
     // ── Cache files ──────────────────────────────────────────────────────────
     // From C++'s gpflash::cache namespace, flattened into the module like the kernel functions.
     // None is a Python keyword, so that value is None_, after PEP 8's trailing underscore.
@@ -482,14 +934,36 @@ PYBIND11_MODULE(_core, m) {
     post_model_info.def_readonly("mll", &gpflash::cache::PosteriorModelInfo::mll);
     post_model_info.def_readonly(
             "sig2_f_val", &gpflash::cache::PosteriorModelInfo::sig2_f_val, "The noise variance the fit used.");
+    def_array_ro(
+            post_model_info,
+            "sig2_f_val_vec",
+            &gpflash::cache::PosteriorModelInfo::sig2_f_val_vec,
+            "(n_train) the per-point noise variances the fit used, where those were given; empty otherwise.");
     post_model_info.def_readonly("cond_max", &gpflash::cache::PosteriorModelInfo::cond_max);
+    post_model_info.def_readonly(
+            "kmat_eta",
+            &gpflash::cache::PosteriorModelInfo::kmat_eta,
+            "The kernel nugget the posterior was built with, as MllResult's; 0 from a file of format 1.0, or saved "
+            "again from one.");
+    post_model_info.def_readonly(
+            "mean_model_eta",
+            &gpflash::cache::PosteriorModelInfo::mean_model_eta,
+            "The mean model nugget the posterior was built with, as MllResult's; 0 from a file of format 1.0, or "
+            "saved again from one.");
     post_model_info.def_readonly("kmat_eig_max_ub_method", &gpflash::cache::PosteriorModelInfo::kmat_eig_max_ub_method);
+    post_model_info.def_readonly(
+            "n_post_cond_obs_max",
+            &gpflash::cache::PosteriorModelInfo::n_post_cond_obs_max,
+            "The observations its kernel nugget leaves room for; 0 from a file of format 1.0.");
     post_model_info.def_readonly(
             "mean_model_eig_max_ub_method", &gpflash::cache::PosteriorModelInfo::mean_model_eig_max_ub_method);
     post_model_info.def("to_summary_string", [](const gpflash::cache::PosteriorModelInfo& info) {
         return gpflash::cache::to_summary_string(info);
     });
     post_model_info.def("__repr__", [](const gpflash::cache::PosteriorModelInfo& info) {
+        if (!info.sig2_f_val_vec.is_empty())
+            return py::str("PosteriorModelInfo(kernel_id={}, mll={}, sig2_f_val_vec=(n_train), cond_max={})")
+                    .format(py::cast(info.kernel_id), info.mll, info.cond_max);
         return py::str("PosteriorModelInfo(kernel_id={}, mll={}, sig2_f_val={}, cond_max={})")
                 .format(py::cast(info.kernel_id), info.mll, info.sig2_f_val, info.cond_max);
     });
@@ -498,8 +972,18 @@ PYBIND11_MODULE(_core, m) {
             m, "CacheInfo", "What a cache file says about itself, read without loading its arrays.");
     cache_info.def_readonly("post_model_info", &gpflash::cache::CacheInfo::post_model_info);
     cache_info.def_readonly("format_version", &gpflash::cache::CacheInfo::format_version);
+    cache_info.def_readonly("format_minor_version", &gpflash::cache::CacheInfo::format_minor_version);
+    cache_info.def_readonly(
+            "has_sig2_f_val_vec",
+            &gpflash::cache::CacheInfo::has_sig2_f_val_vec,
+            "Whether the noise variances were given per point; they are then in post_model_info.sig2_f_val_vec.");
     cache_info.def_readonly(
             "has_variance_data", &gpflash::cache::CacheInfo::has_variance_data, "False for a mean-only file.");
+    cache_info.def_readonly(
+            "has_mean_model_var_data",
+            &gpflash::cache::CacheInfo::has_mean_model_var_data,
+            "Whether the file holds what the mean model variance reads; False without mean model weights, without the "
+            "variance data, and for a file of format 1.0 or saved again from one.");
     cache_info.def_readonly("n_train", &gpflash::cache::CacheInfo::n_train);
     cache_info.def_readonly("n_dim", &gpflash::cache::CacheInfo::n_dim);
     cache_info.def_readonly("n_feature", &gpflash::cache::CacheInfo::n_feature);
@@ -546,35 +1030,178 @@ PYBIND11_MODULE(_core, m) {
           "A readable cache filename from the kernel and the training set's shape.");
 
     // ── The posterior ────────────────────────────────────────────────────────
-    py::class_<gpflash::GpPosterior>(m, "GpPosterior", "A fitted posterior: queries, and saving to a cache file.")
+    py::class_<gpflash::GpPosterior> gp_posterior(
+            m,
+            "GpPosterior",
+            "A fitted posterior: queries, the joint posterior, conditioning on more observations, and saving to a "
+            "cache file.");
+    gp_posterior
             .def("eval",
                  &eval_posterior,
                  py::arg("X_ndim_npost_mat"),
                  py::arg_v("post_opts", gpflash::PosteriorOptions(), "PosteriorOptions()"),
                  "Query at (n_dim, n_post) points, one per column, or at one 1-D point.")
-            .def("n_train", &gpflash::GpPosterior::n_train)
-            .def("n_dim", &gpflash::GpPosterior::n_dim)
-            .def("n_feature", &gpflash::GpPosterior::n_feature)
-            .def("hp_gamma_vec", [](const gpflash::GpPosterior& post) { return to_numpy(post.hp_gamma_vec()); })
-            .def("hp_kern_extra_vec",
-                 [](const gpflash::GpPosterior& post) { return to_numpy(post.hp_kern_extra_vec()); })
-            .def("hp_beta_vec", [](const gpflash::GpPosterior& post) { return to_numpy(post.hp_beta_vec()); })
-            .def("hp_sig2_k", &gpflash::GpPosterior::hp_sig2_k)
-            .def("has_variance_data", &gpflash::GpPosterior::has_variance_data)
-            .def("kernel_id", &gpflash::GpPosterior::kernel_id)
-            .def("input_hash", &gpflash::GpPosterior::input_hash)
-            .def("mll", &gpflash::GpPosterior::mll)
+            .def("eval_joint_post",
+                 &eval_joint_posterior,
+                 py::arg("X_ndim_njoint_ngroup_cube"),
+                 py::arg_v("joint_post_opts", gpflash::JointPosteriorOptions(), "JointPosteriorOptions()"),
+                 py::arg("X_shared_ndim_nshared_mat") = py::none(),
+                 py::keep_alive<0, 1>(),
+                 "The joint posterior of each group of points. X_ndim_njoint_ngroup_cube is (n_dim, n_joint, n_group), "
+                 "or 2-D (n_dim, n_post) for one group. X_shared_ndim_nshared_mat, if given, leads every group: "
+                 "(n_dim, n_shared), or (n_dim, n_shared, n_set) sets, group g led by set g // (n_group // n_set).")
+            .def(
+                    "calc_sample_post_mat",
+                    [](const gpflash::GpPosterior& posterior,
+                       const py::handle& x_obj,
+                       const int n_sample,
+                       const std::uint64_t seed,
+                       const gpflash::PosteriorSampleOptions& post_sample_opts) {
+                        const F64ArrayF x_arr = ensure_array<F64ArrayF>(x_obj, 2, "X_ndim_npost_mat");
+                        const arma::mat sample_mat = with_posterior_read([&] {
+                            return posterior.calc_sample_post_mat(mat_view(x_arr), n_sample, seed, post_sample_opts);
+                        });
+                        return to_numpy(sample_mat);
+                    },
+                    py::arg("X_ndim_npost_mat"),
+                    py::arg("n_sample"),
+                    py::arg("seed") = 0,
+                    py::arg_v("post_sample_opts", gpflash::PosteriorSampleOptions(), "PosteriorSampleOptions()"),
+                    "n_sample joint samples of the target function at the (n_dim, n_post) points, (n_post, n_sample). "
+                    "The same seed gives the same standard normals on every platform, so the samples agree up to "
+                    "rounding.")
+            .def(
+                    "calc_sample_post_mat",
+                    [](const gpflash::GpPosterior& posterior,
+                       const py::handle& x_obj,
+                       const py::handle& std_normal_obj,
+                       const gpflash::PosteriorSampleOptions& post_sample_opts) {
+                        const F64ArrayF x_arr = ensure_array<F64ArrayF>(x_obj, 2, "X_ndim_npost_mat");
+                        const F64ArrayF std_normal_arr =
+                                ensure_array<F64ArrayF>(std_normal_obj, 2, "std_normal_npost_nsample_mat");
+                        const arma::mat sample_mat = with_posterior_read([&] {
+                            return posterior.calc_sample_post_mat(
+                                    mat_view(x_arr), mat_view(std_normal_arr), post_sample_opts);
+                        });
+                        return to_numpy(sample_mat);
+                    },
+                    py::arg("X_ndim_npost_mat"),
+                    py::arg("std_normal_npost_nsample_mat"),
+                    py::arg_v("post_sample_opts", gpflash::PosteriorSampleOptions(), "PosteriorSampleOptions()"),
+                    "The same from given standard normals, (n_post, n_sample).")
+            .def(
+                    "calc_sample_post_cube",
+                    [](const gpflash::GpPosterior& posterior,
+                       const py::handle& x_obj,
+                       const int n_sample,
+                       const std::uint64_t seed,
+                       const gpflash::PosteriorSampleOptions& post_sample_opts) {
+                        const F64ArrayF x_arr = ensure_array<F64ArrayF>(x_obj, 3, "X_ndim_njoint_ngroup_cube");
+                        const arma::cube sample_cube = with_posterior_read([&] {
+                            return posterior.calc_sample_post_cube(cube_view(x_arr), n_sample, seed, post_sample_opts);
+                        });
+                        return to_numpy(sample_cube);
+                    },
+                    py::arg("X_ndim_njoint_ngroup_cube"),
+                    py::arg("n_sample"),
+                    py::arg("seed") = 0,
+                    py::arg_v("post_sample_opts", gpflash::PosteriorSampleOptions(), "PosteriorSampleOptions()"),
+                    "n_sample samples of the target function at each group of (n_dim, n_joint, n_group) points, joint "
+                    "within a group, (n_joint, n_sample, n_group).")
+            .def(
+                    "calc_sample_post_cube",
+                    [](const gpflash::GpPosterior& posterior,
+                       const py::handle& x_obj,
+                       const py::handle& std_normal_obj,
+                       const gpflash::PosteriorSampleOptions& post_sample_opts) {
+                        const F64ArrayF x_arr = ensure_array<F64ArrayF>(x_obj, 3, "X_ndim_njoint_ngroup_cube");
+                        const F64ArrayF std_normal_arr =
+                                ensure_array<F64ArrayF>(std_normal_obj, 3, "std_normal_njoint_nsample_ngroup_cube");
+                        const arma::cube sample_cube = with_posterior_read([&] {
+                            return posterior.calc_sample_post_cube(
+                                    cube_view(x_arr), cube_view(std_normal_arr), post_sample_opts);
+                        });
+                        return to_numpy(sample_cube);
+                    },
+                    py::arg("X_ndim_njoint_ngroup_cube"),
+                    py::arg("std_normal_njoint_nsample_ngroup_cube"),
+                    py::arg_v("post_sample_opts", gpflash::PosteriorSampleOptions(), "PosteriorSampleOptions()"),
+                    "The same from given standard normals, (n_joint, n_sample, n_group).")
+            .def("n_train", locked_getter(&gpflash::GpPosterior::n_train))
+            .def("n_dim", locked_getter(&gpflash::GpPosterior::n_dim))
+            .def("n_feature", locked_getter(&gpflash::GpPosterior::n_feature))
+            .def("hp_gamma_vec", locked_array_getter(&gpflash::GpPosterior::hp_gamma_vec))
+            .def("hp_kern_extra_vec", locked_array_getter(&gpflash::GpPosterior::hp_kern_extra_vec))
+            .def("hp_beta_vec", locked_array_getter(&gpflash::GpPosterior::hp_beta_vec))
+            .def("hp_sig2_k", locked_getter(&gpflash::GpPosterior::hp_sig2_k))
+            .def("has_variance_data",
+                 locked_getter(&gpflash::GpPosterior::has_variance_data),
+                 "False for a posterior loaded from a mean-only cache file.")
+            .def("has_mean_model_var_data",
+                 locked_getter(&gpflash::GpPosterior::has_mean_model_var_data),
+                 "Whether a query can include the mean model variance. False for a mean-only file, a format 1.0 file "
+                 "or one saved again from it, or a posterior conditioned since its build; True with no mean model "
+                 "weights.")
+            .def(
+                    "condition_on_observations",
+                    [](const py::object& posterior_obj,
+                       const gpflash::TrainingData& obs_data,
+                       const bool keep_base_posterior) -> py::object {
+                        gpflash::GpPosterior& posterior = posterior_obj.cast<gpflash::GpPosterior&>();
+                        if (keep_base_posterior) {
+                            gpflash::GpPosterior cond_posterior =
+                                    with_posterior_read([&] { return posterior.condition_on_observations(obs_data); });
+                            return py::cast(std::move(cond_posterior));
+                        }
+                        // Alone on the lock: no other thread's query reads this posterior mid-change.
+                        {
+                            const py::gil_scoped_release release_gil;
+                            const std::lock_guard<std::mutex> hold_writer_priority(posterior_writer_priority_mutex);
+                            const std::unique_lock<std::shared_timed_mutex> write_lock(posterior_mutex);
+                            posterior.condition_on_observations_inplace(obs_data);
+                        }
+                        return posterior_obj;  // the same object, no copy
+                    },
+                    py::arg("obs_data"),
+                    py::arg("keep_base_posterior") = false,
+                    "Condition on obs_data, whose noise must be known (sig2_f_val >= 0 or sig2_f_val_vec), at the "
+                    "same hyperparameters and mean model weights. In place by default, returning this posterior, "
+                    "which C++ names condition_on_observations_inplace; with keep_base_posterior, returns a "
+                    "conditioned copy and leaves this one unchanged.")
+            .def("n_cond_obs",
+                 locked_getter(&gpflash::GpPosterior::n_cond_obs),
+                 "Observations conditioned on since the build.")
+            .def(
+                    "calc_obs_nugget_noise_vec",
+                    [](const gpflash::GpPosterior& posterior, const py::handle& x_obj, const py::handle& noise_obj) {
+                        const arma::mat X_ndim_nobs_mat = from_numpy<arma::mat>(x_obj, "X_ndim_nobs_mat");
+                        const arma::vec noise_var_vec = from_numpy<arma::vec>(noise_obj, "noise_var_vec");
+                        const arma::vec obs_nugget_noise_vec = with_posterior_read(
+                                [&] { return posterior.calc_obs_nugget_noise_vec(X_ndim_nobs_mat, noise_var_vec); });
+                        return to_numpy(obs_nugget_noise_vec);
+                    },
+                    py::arg("X_ndim_nobs_mat"),
+                    py::arg("noise_var_vec"),
+                    "What conditioning adds to the covariance's diagonal at (n_dim, n_obs) points: the nugget and the "
+                    "noise.")
+            .def("kernel_id", locked_getter(&gpflash::GpPosterior::kernel_id))
+            .def("input_hash", locked_getter(&gpflash::GpPosterior::input_hash))
+            .def("mll", locked_getter(&gpflash::GpPosterior::mll))
             .def("post_model_info",
-                 &gpflash::GpPosterior::post_model_info,
-                 py::return_value_policy::copy,
+                 locked_getter(&gpflash::GpPosterior::post_model_info),
                  "The record of the fit this posterior came from.")
-            .def("save_precompute",
-                 &gpflash::GpPosterior::save_precompute,
-                 py::arg("path"),
-                 py::arg("note") = "",
-                 py::arg("include_variance_data") = true,
-                 py::call_guard<py::gil_scoped_release>(),
-                 "Save to an HDF5 cache file that load_posterior, in Python or C++, reads back.");
+            .def(
+                    "save_precompute",
+                    [](const gpflash::GpPosterior& posterior,
+                       const std::string& path,
+                       const std::string& note,
+                       const bool include_variance_data) {
+                        with_posterior_read([&] { posterior.save_precompute(path, note, include_variance_data); });
+                    },
+                    py::arg("path"),
+                    py::arg("note") = "",
+                    py::arg("include_variance_data") = true,
+                    "Save to an HDF5 cache file that load_posterior, in Python or C++, reads back.");
 
     // ── Computations ─────────────────────────────────────────────────────────
     m.def("eval_mll",
@@ -602,6 +1229,7 @@ PYBIND11_MODULE(_core, m) {
           py::arg("train_data"),
           py::arg("hp_val_struct"),
           py::arg("model_opts"),
+          py::arg_v("post_build_opts", gpflash::PosteriorBuildOptions(), "PosteriorBuildOptions()"),
           py::call_guard<py::gil_scoped_release>(),
           "Build a posterior from hyperparameters held directly.");
 
@@ -609,6 +1237,7 @@ PYBIND11_MODULE(_core, m) {
           &gpflash::make_posterior_from_fit,
           py::arg("train_data"),
           py::arg("mll_optz_result"),
+          py::arg_v("post_build_opts", gpflash::PosteriorBuildOptions(), "PosteriorBuildOptions()"),
           py::call_guard<py::gil_scoped_release>(),
           "Build the posterior of a fit; train_data must be the data the fit read.");
 
@@ -634,6 +1263,39 @@ PYBIND11_MODULE(_core, m) {
           py::arg("train_data"),
           py::arg("hp_val_struct"),
           py::arg("model_opts"),
+          py::arg_v("post_build_opts", gpflash::PosteriorBuildOptions(), "PosteriorBuildOptions()"),
           py::call_guard<py::gil_scoped_release>(),
           "Load a posterior, refusing a file these inputs did not produce.");
+
+    // ── Copies ───────────────────────────────────────────────────────────────
+    // Every value type, the posterior included; not JointPosteriorEval, which points into the posterior that built it.
+    def_copy_protocol(training_data);
+    def_copy_protocol(hp_val);
+    def_copy_protocol(symmetry_spec);
+    def_copy_protocol(model_options);
+    def_copy_protocol(hp_prior);
+    def_copy_protocol(optz_options);
+    def_copy_protocol(posterior_build_options);
+    def_copy_protocol(posterior_options);
+    def_copy_protocol(joint_posterior_options);
+    def_copy_protocol(mll_hp_grad);
+    def_copy_protocol(mll_result);
+    def_copy_protocol(local_optz_result);
+    def_copy_protocol(hp_at_bound);
+    def_copy_protocol(mll_optz_result);
+    def_copy_protocol(posterior_result);
+    def_copy_protocol(joint_post_result);
+    def_copy_protocol(joint_post_grad);
+    def_copy_protocol(post_model_info);
+    def_copy_protocol(cache_info);
+    // The posterior's copy under the lock, as another thread may be conditioning it in place.
+    gp_posterior.def("__copy__", [](const gpflash::GpPosterior& post) {
+        return with_posterior_read([&] { return gpflash::GpPosterior(post); });
+    });
+    gp_posterior.def(
+            "__deepcopy__",
+            [](const gpflash::GpPosterior& post, const py::dict&) {
+                return with_posterior_read([&] { return gpflash::GpPosterior(post); });
+            },
+            py::arg("memo"));
 }

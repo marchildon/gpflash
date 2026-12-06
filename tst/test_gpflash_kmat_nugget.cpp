@@ -37,7 +37,7 @@ bool test_eta_terms_vs_dense_reference(
     const double* hp_kern_extra_ptr = (kern_fun.n_hp_kern_extra(n_dim) > 0) ? &hp_rho : nullptr;
 
     const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
-    arma::mat K_built_mat = gpflash::detail::build_kmat_lower_tri(
+    arma::mat K_built_mat = gpflash::detail::calc_kmat_lower(
             kern_fun, Ydot_nfeature_ntrain_mat, hp_kern_extra_ptr, /*store_hp_grad_factors=*/true);
     // Every kernel here has a unit diagonal, so this reads the bound without altering K.
     const gpflash::detail::EtaTerms kmat_eta_terms = gpflash::detail::build_eta_terms(
@@ -45,6 +45,7 @@ bool test_eta_terms_vs_dense_reference(
             K_built_mat,
             /*cond_max=*/1.0e4,
             gpflash::EigMaxUbMethod::Gershgorin,
+            /*eig_max_ub_margin=*/0.0,
             /*want_active_row=*/true);
 
     // fill_eta_bound_data walks the lower triangle column-major into two accumulators per entry; this reference
@@ -72,7 +73,7 @@ bool test_eta_terms_vs_dense_reference(
     // Relative, since the error of a sum of n_train terms grows with n_train while each kernel value stays O(1).
     const double row_sum_err =
             std::abs(kmat_eta_terms.eig_max_ub_M_precon - ref_max_abs_row_sum) / std::max(ref_max_abs_row_sum, 1.0);
-    // The row index feeds the eta derivative, so a wrong one corrupts the gradient. Asserted only where the
+    // The row index feeds the eta derivative, so a wrong one corrupts the MLL gradient. Asserted only where the
     // maximum is unique; the skip is reported so it cannot be mistaken for a pass.
     const bool argmax_unique = (n_ties == 1);
     const bool argmax_ok = !argmax_unique || (kmat_eta_terms.idx_M_precon_max_abs_row_sum == ref_row_idx);
@@ -198,7 +199,10 @@ bool test_precon_path_bounds_condition(const char* name) {
         // The matrix dpotrf actually sees.
         arma::mat Sigma_corr_mat_lower = K_corr_mat_lower;
         add_nugget_and_noise_to_diag_inplace(
-                Sigma_corr_mat_lower, eta, /*sig2_f_val=*/0.0, /*hp_sig2_k=*/1.0, inv_precon_scale_vec);
+                Sigma_corr_mat_lower,
+                eta,
+                /*noise_var_vec=*/arma::vec(Sigma_corr_mat_lower.n_rows, arma::fill::zeros),
+                /*hp_sig2_k=*/1.0);
         const arma::vec eig_corr_vec = arma::eig_sym(arma::symmatl(Sigma_corr_mat_lower));
         const double kappa_corr = eig_corr_vec.max() / eig_corr_vec.min();
         worst_ratio = std::max(worst_ratio, kappa_corr / cond_max);
@@ -254,7 +258,7 @@ bool test_eta_bounds_condition(const gpflash::kernel::KernelBase& kern_fun, cons
     const double* hp_kern_extra_ptr = (kern_fun.n_hp_kern_extra(n_dim) > 0) ? &hp_rho : nullptr;
 
     const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
-    const arma::mat K_mat_lower = gpflash::detail::build_kmat_lower_tri(
+    const arma::mat K_mat_lower = gpflash::detail::calc_kmat_lower(
             kern_fun, Ydot_nfeature_ntrain_mat, hp_kern_extra_ptr, /*store_hp_grad_factors=*/false);
 
     double worst_ratio = 0.0;
@@ -266,6 +270,7 @@ bool test_eta_bounds_condition(const gpflash::kernel::KernelBase& kern_fun, cons
                 K_corr_mat_lower,
                 cond_max,
                 gpflash::EigMaxUbMethod::Gershgorin,
+                /*eig_max_ub_margin=*/0.0,
                 /*want_active_row=*/false);
         arma::mat Sigma_mat = arma::symmatl(K_corr_mat_lower);
         Sigma_mat.diag() += kmat_eta_terms.eta;
@@ -290,7 +295,7 @@ bool test_trace_eta_bounds_condition(const char* name) {
     for (int i_dim = 0; i_dim < n_dim; ++i_dim) hp_gamma_vec(i_dim) = 0.05 + 0.01 * i_dim;
 
     const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
-    const arma::mat K_mat_lower = gpflash::detail::build_kmat_lower_tri(
+    const arma::mat K_mat_lower = gpflash::detail::calc_kmat_lower(
             kern_fun, Ydot_nfeature_ntrain_mat, /*hp_kern_extra_ptr=*/nullptr, /*store_hp_grad_factors=*/false);
 
     double worst_ratio = 0.0, worst_eta_rel_err = 0.0;
@@ -302,6 +307,7 @@ bool test_trace_eta_bounds_condition(const char* name) {
                 K_corr_mat_lower,
                 cond_max,
                 gpflash::EigMaxUbMethod::Trace,
+                /*eig_max_ub_margin=*/0.0,
                 /*want_active_row=*/true);
         const double eta_expected = n_train / (cond_max - 1.0);
         const double eta_rel_err = std::fabs(kmat_eta_terms.eta - eta_expected) / eta_expected;
@@ -326,6 +332,7 @@ bool test_trace_eta_bounds_condition(const char* name) {
             K_one_mat,
             /*cond_max=*/1.0e6,
             gpflash::EigMaxUbMethod::Trace,
+            /*eig_max_ub_margin=*/0.0,
             /*want_active_row=*/true);
     const bool one_ok = one_eta_terms.eig_max_ub_M_precon == 0.0 && one_eta_terms.eta == 0.0;
     if (!one_ok) all_ok = false;
@@ -356,6 +363,7 @@ bool test_build_eta_terms_rejects(const char* name) {
                 M_in_M_precon_out_mat_lower,
                 /*cond_max=*/1.0e6,
                 eig_max_ub_method,
+                /*eig_max_ub_margin=*/0.0,
                 /*want_active_row=*/false);
     };
     const bool end_rejected = gpflash_test::rejects([&] { built(true, gpflash::EigMaxUbMethod::End); });

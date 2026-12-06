@@ -1,6 +1,6 @@
 // The validation tier: every check that runs before allocation or BLAS. What this file asserts:
 //
-//   1) training_data           empty X, a mismatched f_train length, and non-finite entries are rejected
+//   1) training_data           empty X, a mismatched f_val_train length, and non-finite entries are rejected
 //   2) hp_val                  a wrong length in either block, non-finite, and non-positive values are rejected
 //   3) model_options           kernel_id must name a kernel; cond_max must be finite, above 1, within COND_MAX_LIMIT
 //   4) mean_model_fields       a mean model degree_vec of the wrong length or past the cap is rejected, degrees
@@ -34,7 +34,7 @@
 #include "gpflash/core/Errors.hpp"
 #include "gpflash/inputs/EigMaxUbMethod.hpp"                  // EigMaxUbMethod, to_eig_max_ub_method_name
 #include "gpflash/inputs/KernelId.hpp"                        // kernel::KernelId, N_KERNEL_ID
-#include "gpflash/mean/MeanModel.hpp"                         // mean::make_mean_model, build_train_basis_mat
+#include "gpflash/mean/MeanModel.hpp"                         // mean::make_mean_model, calc_train_basis_mat
 #include "gpflash/optimization/HpOptimizer.hpp"               // select_hp_with_max_mll
 #include "gpflash/optimization/search_space/OptzOptions.hpp"  // OptzOptions, check_optz_options
 #include "gpflash/posterior_build/PosteriorBuild.hpp"
@@ -57,21 +57,21 @@ bool test_training_data(const char* name) {
 
     // check_training_data takes the struct, so each case builds one in place.
     const auto checked =
-            [](const arma::mat& X_ndim_ntrain_mat, const arma::vec& f_train_vec, const double sig2_f_val = 0.0) {
+            [](const arma::mat& X_ndim_ntrain_mat, const arma::vec& f_val_train_vec, const double sig2_f_val = 0.0) {
                 gpflash::TrainingData train_data;
                 train_data.X_ndim_ntrain_mat = X_ndim_ntrain_mat;
-                train_data.f_train_vec = f_train_vec;
+                train_data.f_val_train_vec = f_val_train_vec;
                 train_data.sig2_f_val = sig2_f_val;
                 check_training_data(train_data, "test");
             };
 
     const bool good_ok = accepts([&] { checked(X_good_mat, f_good_vec); });
-    // An empty X would make every downstream dimension zero. The (3, 0) case pairs with an empty f_train, so only
+    // An empty X would make every downstream dimension zero. The (3, 0) case pairs with an empty f_val_train, so only
     // the column count is wrong.
     const bool empty_rejected = rejects([&] { checked(arma::mat(), f_good_vec); })
             && rejects([&] { checked(arma::mat(3, 0), arma::vec()); })
             && rejects([&] { checked(arma::mat(0, 8), f_good_vec); });
-    // A mismatched f_train is the case that reads past the allocation under ARMA_NO_DEBUG.
+    // A mismatched f_val_train is the case that reads past the allocation under ARMA_NO_DEBUG.
     const bool length_rejected = rejects([&] { checked(X_good_mat, arma::vec(7, arma::fill::ones)); })
             && rejects([&] { checked(X_good_mat, arma::vec(9, arma::fill::ones)); });
     // Non-finite input silently poisons K, the bound, and the factorization.
@@ -271,13 +271,13 @@ bool test_mean_model_basis_columns(const char* name) {
     return report(name, constant_ok && no_constant_ok, detail);
 }
 
-// Asserts build_train_basis_mat rejects a mean model basis with more columns than there are training points, with a
+// Asserts calc_train_basis_mat rejects a mean model basis with more columns than there are training points, with a
 // power that overflows, or with a column that is zero at every point, and accepts one whose columns are dependent,
 // which the mean model nugget handles.
 bool test_mean_model_train_basis(const char* name) {
     static constexpr int n_dim = 3;
     const auto build_train_basis_at = [](const arma::uvec& mean_model_degree_vec, const arma::mat& X_ndim_ntrain_mat) {
-        return gpflash::mean::build_train_basis_mat(
+        return gpflash::mean::calc_train_basis_mat(
                 make_mean_model_for(true, mean_model_degree_vec, n_dim), X_ndim_ntrain_mat, "test");
     };
 
@@ -482,12 +482,12 @@ bool test_supplied_hp_sig2_k(const char* name) {
 // Asserts check_optz_options validates every option the selected layout will read, and ignores the ones it
 // will not.
 bool test_optz_options(const char* name) {
-    using gpflash::detail::build_hp_optz_layout;
     using gpflash::detail::check_optz_options;
+    using gpflash_test::build_hp_optz_layout;
     const int n_dim = 3;
     // The widest active layout, so every group below is reached: both variances searched, and an extras block.
-    const gpflash::HpOptzLayout hp_optz_layout_all_active =
-            build_hp_optz_layout(n_dim, /*n_hp_kern_extra=*/n_dim, gpflash::NoiseRequest::Estimate, "test");
+    const gpflash::HpOptzLayout hp_optz_layout_all_active = build_hp_optz_layout(
+            n_dim, /*n_hp_kern_extra=*/n_dim, gpflash::NoiseRequest::Estimate, /*is_hp_sig2_k_fixed=*/false, "test");
     const auto check_all_active = [&](const gpflash::OptzOptions& optz_opts) {
         check_optz_options(optz_opts, hp_optz_layout_all_active, "test");
     };
@@ -580,8 +580,8 @@ bool test_optz_options(const char* name) {
     // An inactive block is not read: the extras bounds may be nonsense for a kernel that has none.
     gpflash::OptzOptions bad_hp_kern_extra;
     bad_hp_kern_extra.hp_kern_extra_lb_vec = arma::vec{-1.0};
-    const gpflash::HpOptzLayout hp_optz_layout_bare =
-            build_hp_optz_layout(n_dim, /*n_hp_kern_extra=*/0, gpflash::NoiseRequest::NoiseFree, "test");
+    const gpflash::HpOptzLayout hp_optz_layout_bare = build_hp_optz_layout(
+            n_dim, /*n_hp_kern_extra=*/0, gpflash::NoiseRequest::NoiseFree, /*is_hp_sig2_k_fixed=*/false, "test");
     const bool inactive_ignored = accepts([&] { check_optz_options(bad_hp_kern_extra, hp_optz_layout_bare, "test"); })
             && rejects([&] { check_all_active(bad_hp_kern_extra); });
 
@@ -614,7 +614,7 @@ bool test_resolved_hp_bound(const char* name) {
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = make_points(2, 12);
     std::mt19937_64 rng(3);
-    train_data.f_train_vec = draw_uniform_vec(rng, 12);
+    train_data.f_val_train_vec = draw_uniform_vec(rng, 12);
     train_data.sig2_f_val = 1.0e-3;
 
     const auto fitted = [&](const gpflash::OptzOptions& optz_opts) {
@@ -694,7 +694,7 @@ bool test_public_entry_points(const char* name) {
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = make_points(3, 10);
     std::mt19937_64 rng(5);
-    train_data.f_train_vec = draw_uniform_vec(rng, 10);
+    train_data.f_val_train_vec = draw_uniform_vec(rng, 10);
 
     gpflash::HpVal hp_good_struct;
     hp_good_struct.hp_gamma_vec = arma::vec(3, arma::fill::ones);
@@ -767,7 +767,7 @@ bool test_public_entry_points(const char* name) {
         optz_opts.model_options = model_opts_fit;
         gpflash::select_hp_with_max_mll(train_data_fit, optz_opts);
     };
-    const bool mean_model_rejected =
+    bool mean_model_rejected =
             rejects_mean_model([&] { gpflash::eval_mll(train_data, hp_good_struct, model_opts_bad_mean_model_length); })
             && rejects_mean_model([&] {
                    gpflash::eval_mll(train_data_first_dim_zero, hp_good_struct, model_opts_bad_mean_model_basis);
@@ -778,11 +778,14 @@ bool test_public_entry_points(const char* name) {
                    gpflash::make_posterior(train_data_first_dim_zero, hp_good_struct, model_opts_bad_mean_model_basis);
                })
             && rejects_mean_model([&] { fit_with(train_data, model_opts_bad_mean_model_length); })
-            && rejects_mean_model([&] { fit_with(train_data_first_dim_zero, model_opts_bad_mean_model_basis); })
-            && rejects_mean_model([&] {
-                   gpflash::load_posterior_verified(
-                           "no_such_cache_file.h5", train_data, hp_good_struct, model_opts_bad_mean_model_length);
-               });
+            && rejects_mean_model([&] { fit_with(train_data_first_dim_zero, model_opts_bad_mean_model_basis); });
+#if GPFLASH_HAVE_POSTERIOR_CACHE
+    mean_model_rejected =
+            mean_model_rejected && rejects_mean_model([&] {
+                gpflash::load_posterior_verified(
+                        "no_such_cache_file.h5", train_data, hp_good_struct, model_opts_bad_mean_model_length);
+            });
+#endif
 
     char detail[kDetailLen];
     std::snprintf(
@@ -812,14 +815,14 @@ bool test_public_entry_points(const char* name) {
 
 // Asserts a posterior query rejects a point of the wrong dimension or with a non-finite coordinate, naming the
 // argument, in both the single-point and the batch call. Unchecked, the first reads past the training features and
-// the second returns the far-field answer, which looks valid. With PosteriorOptions::check_query_points cleared, a
+// the second returns the far-field answer, which looks valid. With PosteriorOptions::check_query_finite cleared, a
 // valid point gives the same result and a non-finite one is not rejected by name, but a wrong dimension still is,
 // even when no quantity is asked for.
 bool test_post_points(const char* name) {
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = make_points(3, 10);
     std::mt19937_64 rng(5);
-    train_data.f_train_vec = draw_uniform_vec(rng, 10);
+    train_data.f_val_train_vec = draw_uniform_vec(rng, 10);
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = arma::vec(3, arma::fill::ones);
     hp_val_struct.hp_sig2_k = 1.5;
@@ -859,7 +862,7 @@ bool test_post_points(const char* name) {
             && rejects_naming("X_ndim_npost_mat", [&] { posterior.eval(X_inf_mat); });
 
     gpflash::PosteriorOptions post_opts_unchecked;
-    post_opts_unchecked.check_query_points = false;
+    post_opts_unchecked.check_query_finite = false;
     const gpflash::PosteriorResult checked_vec_result = posterior.eval(x_good_vec);
     const gpflash::PosteriorResult unchecked_vec_result = posterior.eval(x_good_vec, post_opts_unchecked);
     const gpflash::PosteriorResult checked_mat_result = posterior.eval(X_good_mat);

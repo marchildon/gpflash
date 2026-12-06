@@ -1,4 +1,4 @@
-# Fails if a C++ file under include/ or tst/ differs from what clang-format makes of it. With
+# Fails if a C++ file under include/, tst/ or python/src/ differs from what clang-format makes of it. With
 # GPFLASH_FORMAT_IN_PLACE, reformats each file instead.
 #
 # clang-format finds the package's .clang-format by walking up from each file.
@@ -13,7 +13,8 @@ endif()
 
 # Relative to the package, so a build* directory above it does not match the filter below.
 file(GLOB_RECURSE relative_source_list RELATIVE "${GPFLASH_ROOT}"
-     "${GPFLASH_ROOT}/include/*.hpp" "${GPFLASH_ROOT}/tst/*.hpp" "${GPFLASH_ROOT}/tst/*.cpp")
+     "${GPFLASH_ROOT}/include/*.hpp" "${GPFLASH_ROOT}/tst/*.hpp" "${GPFLASH_ROOT}/tst/*.cpp"
+     "${GPFLASH_ROOT}/python/src/*.cpp")
 # A build tree configured inside the package holds generated sources that are not ours to format.
 list(FILTER relative_source_list EXCLUDE REGEX "(^|/)build[^/]*/")
 

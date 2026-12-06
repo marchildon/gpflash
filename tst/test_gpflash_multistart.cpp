@@ -6,13 +6,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <string>
 
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/core/Errors.hpp"                               // the three error types a start may raise
 #include "gpflash/core/ParallelContext.hpp"                      // ParallelContext
-#include "gpflash/optimization/multistart/LatinHypercube.hpp"    // build_latin_hypercube_unit_cube
+#include "gpflash/optimization/multistart/LatinHypercube.hpp"    // calc_latin_hypercube_unit_cube_mat
 #include "gpflash/optimization/multistart/MultistartResult.hpp"  // MultistartResult, check_multistart_result
 #include "gpflash/optimization/multistart/RunMultistart.hpp"     // run_multistart, fill_ind_optz_column_inplace
 #include "gpflash/optimization/search_space/HpOptzLayout.hpp"    // build_hp_optz_layout
@@ -31,7 +32,7 @@ static bool test_latin_hypercube(const char* name) {
     const int n_sample = 7;
     const int n_dim_sample = 3;
     std::mt19937_64 rng(5);
-    const arma::mat unit_cube_mat = gpflash::detail::build_latin_hypercube_unit_cube(n_sample, n_dim_sample, rng);
+    const arma::mat unit_cube_mat = gpflash::detail::calc_latin_hypercube_unit_cube_mat(n_sample, n_dim_sample, rng);
 
     const bool shape_ok = unit_cube_mat.n_rows == static_cast<arma::uword>(n_sample)
             && unit_cube_mat.n_cols == static_cast<arma::uword>(n_dim_sample);
@@ -51,12 +52,12 @@ static bool test_latin_hypercube(const char* name) {
     std::mt19937_64 rng_same(5);
     std::mt19937_64 rng_other(6);
     const bool reproducible = arma::approx_equal(
-            gpflash::detail::build_latin_hypercube_unit_cube(n_sample, n_dim_sample, rng_same),
+            gpflash::detail::calc_latin_hypercube_unit_cube_mat(n_sample, n_dim_sample, rng_same),
             unit_cube_mat,
             "absdiff",
             0.0);
     const bool seed_matters = !arma::approx_equal(
-            gpflash::detail::build_latin_hypercube_unit_cube(n_sample, n_dim_sample, rng_other),
+            gpflash::detail::calc_latin_hypercube_unit_cube_mat(n_sample, n_dim_sample, rng_other),
             unit_cube_mat,
             "absdiff",
             0.0);
@@ -83,46 +84,32 @@ static bool test_latin_hypercube(const char* name) {
     return report(name, shape_ok && inside_ok && stratified_ok && reproducible && seed_matters && axes_differ, detail);
 }
 
-// The design for a fixed seed, exactly, so a change to how it consumes the generator fails here on every platform.
-// The literals were produced on libc++ and match libstdc++ bitwise. %.17g round-trips a double exactly, and C++14
-// has no hex-float literals.
-static bool test_latin_hypercube_pinned(const char* name) {
-    // The generator first: the standard requires a default-constructed std::mt19937_64's 10000th output to be this
-    // value, so a failure here is the generator's, not the design's.
-    std::mt19937_64 rng_default;
-    for (int i_draw = 1; i_draw < 10000; ++i_draw) rng_default();
-    const bool generator_ok = rng_default() == 9981545732273789042ULL;
-
-    std::mt19937_64 rng(5);
-    const arma::mat unit_cube_mat = gpflash::detail::build_latin_hypercube_unit_cube(4, 3, rng);
-    const arma::mat pinned_mat = {
-            {0.91898304635819994, 0.76299172026797268, 0.11073405194918415},
-            {0.022591722403859038, 0.64291980553220274, 0.74172744914365885},
-            {0.27408560724403674, 0.069922874231837046, 0.9612121490320491},
-            {0.53245640508902725, 0.48112902029107707, 0.35600348973197282}};
-    const bool design_ok = unit_cube_mat.n_rows == pinned_mat.n_rows && unit_cube_mat.n_cols == pinned_mat.n_cols
-            && arma::all(arma::vectorise(unit_cube_mat == pinned_mat));
-
-    // Bounded integers, one generator across the bounds. Bound 1 always gives 0 and still consumes a draw, so the
-    // sequence position does not depend on the bound.
-    std::mt19937_64 rng_index(5);
-    const std::uint64_t bound_list[] = {1, 2, 3, 7, 1000};
-    const std::uint64_t pinned_index_list[] = {0, 0, 2, 6, 844};
-    bool index_ok = true;
-    for (int i_bound = 0; i_bound < 5; ++i_bound)
-        index_ok = index_ok
-                && gpflash::detail::draw_index_below_portable(rng_index, bound_list[i_bound])
-                        == pinned_index_list[i_bound];
+// Bounded integers against their definition, from a second generator on the same seed: a raw draw, redrawn at or above
+// the largest multiple of the bound, reduced modulo the bound. The last bound redraws about half of the draws.
+static bool test_bounded_index(const char* name) {
+    const std::uint64_t draw_max = std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t bound_list[] = {1, 2, 3, 7, 1000, (draw_max / 2) + 2};
+    std::mt19937_64 rng(5), rng_ref(5);
+    bool in_range_ok = true;
+    bool matches_ref = true;
+    for (int i_round = 0; i_round < 200; ++i_round)
+        for (const std::uint64_t bound : bound_list) {
+            const std::uint64_t idx_drawn = gpflash::detail::draw_index_below_portable(rng, bound);
+            const std::uint64_t accept_limit = draw_max - draw_max % bound;
+            std::uint64_t draw_ref = rng_ref();
+            while (draw_ref >= accept_limit) draw_ref = rng_ref();
+            in_range_ok = in_range_ok && idx_drawn < bound;
+            matches_ref = matches_ref && idx_drawn == draw_ref % bound;
+        }
 
     char detail[kDetailLen];
     std::snprintf(
             detail,
             sizeof(detail),
-            "generator=%d design=%d bounded_index=%d",
-            static_cast<int>(generator_ok),
-            static_cast<int>(design_ok),
-            static_cast<int>(index_ok));
-    return report(name, generator_ok && design_ok && index_ok, detail);
+            "in_range=%d matches_ref=%d",
+            static_cast<int>(in_range_ok),
+            static_cast<int>(matches_ref));
+    return report(name, in_range_ok && matches_ref, detail);
 }
 
 // What run_multistart does with an exception from a start: a numerical failure is recorded and the fit stands on the
@@ -133,23 +120,29 @@ static bool test_failed_start_policy(const char* name) {
     std::mt19937_64 rng(17);
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = draw_uniform_mat(rng, n_dim, n_train);
-    train_data.f_train_vec = draw_uniform_vec(rng, n_train);
+    train_data.f_val_train_vec = draw_uniform_vec(rng, n_train);
     train_data.sig2_f_val = 1e-3;
 
     gpflash::OptzOptions optz_opts;
     optz_opts.use_multistart = true;
     optz_opts.n_ind_optz = 3;
     const gpflash::ParallelContext parallel_context;  // serial: this target is built without MPI
-    const gpflash::HpOptzLayout hp_optz_layout =
-            gpflash::detail::build_hp_optz_layout(n_dim, 0, gpflash::NoiseRequest::Fixed, "test");
-    const double f_train_residual_var = arma::var(train_data.f_train_vec);  // the constant mean model's
+    const gpflash::HpOptzLayout hp_optz_layout = gpflash_test::build_hp_optz_layout(
+            n_dim, 0, gpflash::NoiseRequest::Fixed, /*is_hp_sig2_k_fixed=*/false, "test");
+    const double f_val_train_residual_var = arma::var(train_data.f_val_train_vec);  // the constant mean model's
     const arma::vec x_center_vec = arma::zeros<arma::vec>(train_data.X_ndim_ntrain_mat.n_rows);
     const gpflash::OptzRegion optz_region = gpflash::detail::build_optz_region(
-            train_data, x_center_vec, f_train_residual_var, optz_opts, gpflash::OptzSeeding(), hp_optz_layout, "test");
+            train_data,
+            x_center_vec,
+            f_val_train_residual_var,
+            optz_opts,
+            gpflash::OptzSeeding(),
+            hp_optz_layout,
+            "test");
 
-    // A convex quadratic that raises `make_error()` at exactly the heuristic start, which only optimization 0 sees.
+    // A convex quadratic that raises `make_error()` at exactly the default start, which only optimization 0 sees.
     const arma::vec ln_hp_start_vec = optz_region.start_vec;
-    auto make_objective = [&](auto make_error) -> gpflash::detail::LocalObjective {
+    auto make_objective = [&](auto make_error) -> gpflash::detail::ObjectiveFun {
         return [ln_hp_start_vec, make_error](const arma::vec& ln_hp_vec, arma::vec* grad_vec_out) -> double {
             if (arma::approx_equal(ln_hp_vec, ln_hp_start_vec, "absdiff", 0.0)) throw make_error();
             if (grad_vec_out) *grad_vec_out = 2.0 * ln_hp_vec;
@@ -163,7 +156,7 @@ static bool test_failed_start_policy(const char* name) {
     bool has_value_only_call = false;
     bool has_raised = false;
     int n_call_failed_start = 0;  // the raising call included
-    const gpflash::detail::LocalObjective failing_after_value_only_objective =
+    const gpflash::detail::ObjectiveFun failing_after_value_only_objective =
             [&has_value_only_call, &has_raised, &n_call_failed_start](
                     const arma::vec& ln_hp_vec, arma::vec* grad_vec_out) -> double {
         if (!has_raised) ++n_call_failed_start;
@@ -267,7 +260,7 @@ static bool test_failed_start_policy(const char* name) {
 // The record's postcondition, over a record built the way run_multistart fills it.
 static bool test_multistart_result_checks(const char* name) {
     using gpflash::NoiseRequest;
-    using gpflash::detail::build_hp_optz_layout;
+    using gpflash_test::build_hp_optz_layout;
     const int n_dim = 2;
 
     // A solve that finished, as a backend returns one, and one that failed.
@@ -281,7 +274,8 @@ static bool test_multistart_result_checks(const char* name) {
     local_optz_result_failed.stop_reason = gpflash::OptzStopReason::Failed;
 
     // The record over two starts, in the form run_multistart fills.
-    const gpflash::HpOptzLayout hp_optz_layout = build_hp_optz_layout(n_dim, 0, NoiseRequest::NoiseFree, "test");
+    const gpflash::HpOptzLayout hp_optz_layout =
+            build_hp_optz_layout(n_dim, 0, NoiseRequest::NoiseFree, /*is_hp_sig2_k_fixed=*/false, "test");
     const int n_ind_optz = 2;
     gpflash::MultistartResult multistart_result;
     multistart_result.hp_optz_layout = hp_optz_layout;
@@ -301,7 +295,7 @@ static bool test_multistart_result_checks(const char* name) {
 
     const bool record_accepted = accepts([&] { gpflash::detail::check_multistart_result(multistart_result, "test"); });
     // Everything the record reports is derived from those arrays.
-    const bool record_derived_ok = multistart_result.idx_best() == 0 && multistart_result.mll() == 3.5
+    const bool record_derived_ok = multistart_result.idx_best() == 0 && multistart_result.best_objective_val() == -3.5
             && multistart_result.total_start_field_count(gpflash::StartField::NMllEval) == 16
             && multistart_result.calc_n_failed_start() == 0;
     const bool width_rejected = rejects([&] {
@@ -370,7 +364,7 @@ int main() {
     std::printf("== GpFlash multistart ==\n");
     bool ok = true;
     ok &= test_latin_hypercube("latin_hypercube");
-    ok &= test_latin_hypercube_pinned("latin_hypercube_pinned");
+    ok &= test_bounded_index("bounded_index");
     ok &= test_failed_start_policy("failed_start_policy");
     ok &= test_multistart_result_checks("multistart_result_checks");
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");

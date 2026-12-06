@@ -5,15 +5,15 @@
  * overwritten in place by every later stage. Its lower triangle and diagonal carry that chain while, when a gradient
  * follows, its strict upper holds c^(rdot) -- written once by assembly, read once by the gradient, untouched between:
  *
- *   lower with diag memory: IN: K_corr, OUT: Sigma_corr (noisy) or K_corr + eta I (noise-free), then its Cholesky
- *                           factor, then Sigma^-1
+ *   lower with diag memory: IN: K_corr, OUT: K_corr + eta I where hp_sig2_k is in closed form, Sigma_corr
+ *                           otherwise, then its Cholesky factor, then Sigma^-1
  *
  * The inverse is the GpFlash paper's recursive one, not the vendor DPOTRI.
  *
- * One driver per noise case (see "The two noise cases" below), each a sequence of the shared stages here and
- * in EvalMllGrad.hpp. Validation and every checked entry point are EvalMllDispatch.hpp's, including the
- * public one:
- *   gpflash::MllResult mll_result = gpflash::eval_mll(train_data, hp_val_struct, model_opts, return_mll_gradient);
+ * Two stages, a factorization and a gradient on it, each serving both cases ("The two cases" below), built from
+ * the shared steps here and in EvalMllGrad.hpp. Validation and every checked entry point are EvalMllDispatch.hpp's,
+ * including the public one: gpflash::MllResult mll_result = gpflash::eval_mll(train_data, hp_val_struct, model_opts,
+ * return_mll_gradient);
  */
 #pragma once
 
@@ -21,13 +21,13 @@
 #include <armadillo>
 #include <cmath>
 #include <string>
+#include <utility>  // std::move
 
 #include "gpflash/assembly/CholTerms.hpp"                   // CholTerms, calc_chol_terms
 #include "gpflash/assembly/KernelAssembly.hpp"              // KernelAssembly, build_kern_assembly
 #include "gpflash/assembly/SigmaGrad.hpp"                   // calc_trace_psi_sigma
 #include "gpflash/assembly/SigmaMatrix.hpp"                 // build_sigma_corr_inplace, scale_lower_with_diag_inplace
 #include "gpflash/core/Errors.hpp"                          // ErrorNumericalFailure, is_finite_val, POSITIVE_MIN
-#include "gpflash/core/NoiseModel.hpp"                      // NoiseRequest, classify_noise_request
 #include "gpflash/core/Platform.hpp"                        // GPFLASH_CHECK
 #include "gpflash/inputs/HpVal.hpp"                         // HpVal
 #include "gpflash/inputs/ModelOptions.hpp"                  // ModelOptions
@@ -39,22 +39,25 @@
 #include "gpflash/preconditioning/ConditionedCholesky.hpp"  // the nugget and the conditioned factorization
 #include "gpflash/preconditioning/EtaTerms.hpp"             // EtaTerms
 #include "gpflash/training/EvalMllGrad.hpp"                 // calc_mll_hp_grad
-#include "gpflash/training/EvalVariances.hpp"               // EvalVariances
+#include "gpflash/training/EvalVariances.hpp"               // EvalVariances, is_hp_sig2_k_closed_form
 #include "gpflash/training/MllResult.hpp"                   // MllResult
 #include "gpflash/training/StageTiming.hpp"                 // GPFLASH_STAGE_BEGIN, GPFLASH_STAGE_MARK
 
 namespace gpflash {
 namespace detail {
 
-// ── The two noise cases ──────────────────────────────────────────────────────
-// One driver each, differing in whether hp_sig2_k factors out of the covariance:
+// ── The two cases ────────────────────────────────────────────────────────────
+// They differ in whether hp_sig2_k is solved in closed form, which leaves it outside the matrix:
 //
-//   noise-free  sig2_f_val == 0:  Sigma = hp_sig2_k (K + eta W)
-//   noisy       sig2_f_val  > 0:  Sigma = hp_sig2_k (K + eta W) + sig2_f_val I
+//   noise-free  V == 0:  Sigma = hp_sig2_k (K + eta W)
+//   noisy       V != 0:  Sigma = hp_sig2_k (K + eta W) + V
 //
-// Noise-free: the factor is L_K_nugget, the MLL solves hp_sig2_k in closed form, and the gradient inputs need
-// a rescale into absolute coordinates. Noisy: the factor is L_Sigma, hp_sig2_k is the caller's, nothing
-// rescales.
+// with W = diag(K), plus V / hp_sig2_k where the noise is preconditioned with K (calc_kern_diag_noise_vec):
+// Sigma = hp_sig2_k (K + eta diag(K)) + (1 + eta) V.
+//
+// Noise-free: the factor is L_K_nugget, the MLL solves hp_sig2_k in closed form, and the MLL gradient's inputs need
+// a rescale into absolute coordinates. Noisy, or noise-free with hp_sig2_k fixed: the factor is L_Sigma, hp_sig2_k is
+// the caller's, nothing rescales.
 
 // ── The likelihood, read off the Cholesky factor ─────────────────────────────
 
@@ -75,117 +78,43 @@ inline double calc_mll_from_L_Sigma(const CholTerms& chol_terms, const int n_tra
     return -0.5 * (chol_terms.lin_sol_L_residual_sq_norm + chol_terms.ln_det) - n_train * arma::datum::log_sqrt2pi;
 }
 
+// Off L_K_nugget: Sigma = hp_sig2_k (K + eta W), so ln|Sigma| = ln|K + eta W| + n_train ln(hp_sig2_k).
+inline double calc_ln_det_sigma_from_L_K_nugget(
+        const CholTerms& chol_terms, const double hp_sig2_k, const int n_train) {
+    return chol_terms.ln_det + n_train * std::log(hp_sig2_k);
+}
+
 // Off L_K_nugget, at the hp_sig2_k above: hp_sig2_k was outside the matrix, so substituting it makes the
-// quadratic form exactly n_train and the variance the matrix left out enters ln|Sigma| here.
-inline double calc_mll_from_L_K_nugget(const CholTerms& chol_terms, const double hp_sig2_k, const int n_train) {
-    const double ln_det_sigma = chol_terms.ln_det + n_train * std::log(hp_sig2_k);
+// quadratic form exactly n_train.
+inline double calc_mll_from_L_K_nugget(const double ln_det_sigma, const int n_train) {
     return -0.5 * (n_train + ln_det_sigma) - n_train * arma::datum::log_sqrt2pi;
 }
 
-// ── The two drivers ──────────────────────────────────────────────────────────
+// ── The evaluation, in two stages ────────────────────────────────────────────
+// build_mll_factorization assembles, factorizes and reads the MLL off the factor; add_mll_hp_grad_inplace forms
+// Sigma^-1 on that factor and the MLL gradient from it. Both cases share both stages and differ in three places: the
+// matrix factorized, how the MLL is read off its factor, and the gradient inputs' rescale to absolute coordinates.
+// A caller that may want the gradient later, at the same hyperparameters, keeps the factorization in between
+// (MllOptzObjective), so the gradient costs no second factorization.
 
-// Noise-free data: Sigma = hp_sig2_k (K + eta W). hp_sig2_k is an output -- solved in closed form and
-// reported in the result -- so no variance arrives here at all. Until the rescale near the end, everything
-// read off is L_K_nugget = chol(K + eta W), which differs from L_Sigma by a factor of sqrt(hp_sig2_k).
-inline MllResult eval_mll_noise_free(
-        const kernel::KernelBase& kern_fun,
-        const arma::vec& x_center_vec,
-        const arma::mat& Basis_ntrain_nbasis_mat,
-        const TrainingData& train_data,
-        const HpVal& hp_val_struct,
-        const ModelOptions& model_opts,
-        const bool eval_grad) {
-    GPFLASH_STAGE_BEGIN();
-    KernelAssembly kern_assembly = build_kern_assembly(
-            kern_fun,
-            train_data.X_ndim_ntrain_mat,
-            x_center_vec,
-            hp_val_struct.hp_gamma_vec,
-            hp_val_struct.hp_kern_extra_vec,
-            model_opts.symmetry_spec,
-            model_opts.cond_max,
-            model_opts.kmat_eig_max_ub_method,
-            eval_grad);
-    // Training never reads the scaled points again; only a posterior build does. Freed here so they do not sit
-    // beside the gradient's own copy of X.
-    kern_assembly.Ydot_nfeature_ntrain_mat.reset();
-    GPFLASH_STAGE_MARK(kern_assembly_s);
+// What an evaluation holds after its factorization: the MLL, and, with has_grad_data, what its gradient reads.
+struct MllFactorization {
+    MllResult mll_result;  // every field but mll_hp_grad_struct, which add_mll_hp_grad_inplace fills
+    // Buffer_mat holds the factor in its lower triangle: L_K_nugget = chol(Sigma / hp_sig2_k) where hp_sig2_k is in
+    // closed form, L_Sigma otherwise. With has_grad_data, its strict upper holds c^(rdot).
+    KernelAssembly kern_assembly;
+    CholTerms chol_terms;
+    arma::vec noise_var_vec;  // diag(V)
+    bool has_noise_in_K_corr = false;
+    double hp_sig2_k = 0.0;  // closed-form or supplied, whichever the evaluation used
+    // Assembled with the extras only the gradient reads (build_kern_assembly's eval_grad), and the factor not yet
+    // consumed, so add_mll_hp_grad_inplace may run.
+    bool has_grad_data = false;
+};
 
-    // Buffer_mat: K_corr here, then K_corr + eta I, L_K_nugget, Sigma^-1. Each call names both its
-    // states, so no alias is bound before the final contents.
-    const EtaTerms& kmat_eta_terms = kern_assembly.kmat_eta_terms;
-
-    // K_corr + eta I is the whole matrix to factorize: the signal variance sits outside it.
-    const double eta = kmat_eta_terms.eta;
-    add_nugget_to_diag_inplace(kern_assembly.Buffer_mat, eta);
-    factorize_M_precon_to_L_M_inplace(kern_assembly.Buffer_mat, kmat_eta_terms.precon_scales, "eval_mll/dpotrf");
-    GPFLASH_STAGE_MARK(chol_s);
-
-    // The buffer now holds L_K_nugget, short one factor of hp_sig2_k, which the reads below correct.
-    const CholTerms chol_terms = calc_chol_terms(
-            kern_assembly.Buffer_mat,
-            train_data.f_train_vec,
-            Basis_ntrain_nbasis_mat,
-            model_opts.cond_max,
-            model_opts.mean_model_eig_max_ub_method);
-    const int n_train = static_cast<int>(train_data.f_train_vec.n_elem);
-    const double hp_sig2_k = calc_closed_form_hp_sig2_k(chol_terms, n_train);
-    // calc_trace_psi_sigma is exactly zero here: the closed-form hp_sig2_k makes r^T Sigma^-1 r = n_train.
-    const double trace_psi_sigma = 0.0;
-    GPFLASH_STAGE_MARK(lin_sol_s);
-
-    MllResult mll_result;
-    mll_result.mll = calc_mll_from_L_K_nugget(chol_terms, hp_sig2_k, n_train);
-    mll_result.hp_beta_vec = chol_terms.hp_beta_vec;
-    mll_result.hp_sig2_k_from_closed_form = true;
-    mll_result.hp_sig2_k = hp_sig2_k;  // solved here, so reported back
-
-    if (!eval_grad) {  // MLL-only fast path: Sigma^-1 is never formed
-        GPFLASH_CHECK(check_mll_result(mll_result, "eval_mll_noise_free"));
-        return mll_result;
-    }
-
-    // The gradient of the MLL is now calculated.
-    //
-    // lin_sol_sigma_residual_vec memory: IN: L_K_nugget^-1 residual, the half solve calc_chol_terms left behind,
-    // OUT: (K + eta W)^-1 residual, rescaled to Sigma^-1 residual below. Named for the OUT state, as
-    // Sigma_inv_mat_lower is.
-    arma::vec lin_sol_sigma_residual_vec = chol_terms.lin_sol_L_residual_vec;
-    solve_chol_transpose_vec_inplace(kern_assembly.Buffer_mat, lin_sol_sigma_residual_vec);
-    // Last read of L_K_nugget was the transpose solve above; dpotri overwrites it, so no read of it may follow.
-    recursive_dpotri_lower(kern_assembly.Buffer_mat.memptr(), n_train);
-
-    // Final contents, so this name cannot go stale. Lower only: the strict upper holds c^(rdot).
-    arma::mat& Sigma_inv_mat_lower = kern_assembly.Buffer_mat;
-
-    // Both came off the K + eta W factor, so both are short the hp_sig2_k it left outside the matrix: divide
-    // it out and they are the real Sigma's.
-    lin_sol_sigma_residual_vec /= hp_sig2_k;
-    scale_lower_with_diag_inplace(Sigma_inv_mat_lower, 1.0 / hp_sig2_k);
-    const kernel::HpGradInputs hp_grad_inputs = kernel::make_hp_grad_inputs(
-            train_data.X_ndim_ntrain_mat,
-            kern_assembly.Y_nfeature_ntrain_mat,
-            hp_val_struct.hp_gamma_vec,
-            hp_val_struct.hp_kern_extra_vec);
-    mll_result.mll_hp_grad_struct = calc_mll_hp_grad(
-            kern_fun,
-            hp_grad_inputs,
-            kmat_eta_terms,
-            lin_sol_sigma_residual_vec,
-            Sigma_inv_mat_lower,
-            trace_psi_sigma,
-            /*sig2_f_val=*/0.0,
-            hp_sig2_k,
-            model_opts.symmetry_spec,
-            kern_assembly.kern_common_rdot_mirror_packed_vec);
-    GPFLASH_CHECK(check_mll_result(mll_result, "eval_mll_noise_free"));
-
-    return mll_result;
-}
-
-// Noisy data: Sigma = hp_sig2_k (K + eta W) + sig2_f_val I. Both variances arrive from the caller, the factor is
-// L_Sigma, and nothing is ever rescaled: every read off it is already absolute.
-inline MllResult eval_mll_noisy(
+// The MLL at these inputs, and with keep_grad_data what its gradient reads. buffer_ptr, if set, is at least
+// n_train * n_train doubles the factor is built in rather than a buffer of its own; the result views it.
+inline MllFactorization build_mll_factorization(
         const kernel::KernelBase& kern_fun,
         const arma::vec& x_center_vec,
         const arma::mat& Basis_ntrain_nbasis_mat,
@@ -193,9 +122,17 @@ inline MllResult eval_mll_noisy(
         const HpVal& hp_val_struct,
         const EvalVariances& eval_variances,
         const ModelOptions& model_opts,
-        const bool eval_grad) {
+        const bool keep_grad_data,
+        double* const buffer_ptr = nullptr) {
     GPFLASH_STAGE_BEGIN();
-    KernelAssembly kern_assembly = build_kern_assembly(
+    MllFactorization mll_factorization;
+    const bool is_closed_form = is_hp_sig2_k_closed_form(train_data, eval_variances);
+    // Zero where hp_sig2_k is in closed form, which needs noise-free data, so K_corr then holds no noise.
+    mll_factorization.noise_var_vec = calc_noise_var_vec(train_data, eval_variances.sig2_f_val);
+    const arma::vec kern_diag_noise_vec = calc_model_kern_diag_noise_vec(
+            kern_fun, model_opts.symmetry_spec, mll_factorization.noise_var_vec, eval_variances.hp_sig2_k);
+    mll_factorization.has_noise_in_K_corr = !kern_diag_noise_vec.is_empty();
+    mll_factorization.kern_assembly = build_kern_assembly(
             kern_fun,
             train_data.X_ndim_ntrain_mat,
             x_center_vec,
@@ -204,77 +141,123 @@ inline MllResult eval_mll_noisy(
             model_opts.symmetry_spec,
             model_opts.cond_max,
             model_opts.kmat_eig_max_ub_method,
-            eval_grad);
+            /*n_post_cond_obs_max=*/0,
+            keep_grad_data,
+            kern_diag_noise_vec,
+            buffer_ptr);
+    KernelAssembly& kern_assembly = mll_factorization.kern_assembly;
     // Training never reads the scaled points again; only a posterior build does. Freed here so they do not sit
-    // beside the gradient's own copy of X.
+    // beside the MLL gradient's own copy of X.
     kern_assembly.Ydot_nfeature_ntrain_mat.reset();
     GPFLASH_STAGE_MARK(kern_assembly_s);
 
-    // Buffer_mat: K_corr here, then Sigma_corr, L_Sigma, Sigma^-1. Each call names both its states, so
-    // no alias is bound before the final contents.
+    // Buffer_mat memory: IN K_corr, OUT the factor of K_corr + eta I where hp_sig2_k is in closed form, outside the
+    // matrix, or of Sigma_corr otherwise.
     const EtaTerms& kmat_eta_terms = kern_assembly.kmat_eta_terms;
-
-    // K_corr -> Sigma_corr, both variances applied here and nowhere else.
-    const double eta = kmat_eta_terms.eta;
-    build_sigma_corr_inplace(
-            kern_assembly.Buffer_mat,
-            eta,
-            eval_variances.sig2_f_val,
-            eval_variances.hp_sig2_k,
-            kmat_eta_terms.precon_scales.inv_precon_scale_vec);
+    if (is_closed_form)
+        add_nugget_to_diag_inplace(kern_assembly.Buffer_mat, kmat_eta_terms.eta);
+    else
+        build_sigma_corr_inplace(
+                kern_assembly.Buffer_mat,
+                kmat_eta_terms.eta,
+                mll_factorization.noise_var_vec,
+                eval_variances.hp_sig2_k,
+                mll_factorization.has_noise_in_K_corr);
     factorize_M_precon_to_L_M_inplace(kern_assembly.Buffer_mat, kmat_eta_terms.precon_scales, "eval_mll/dpotrf");
     GPFLASH_STAGE_MARK(chol_s);
 
-    // The buffer now holds L_Sigma, so every quantity read off it is already absolute.
-    const CholTerms chol_terms = calc_chol_terms(
+    mll_factorization.chol_terms = calc_chol_terms(
             kern_assembly.Buffer_mat,
-            train_data.f_train_vec,
+            train_data.f_val_train_vec,
             Basis_ntrain_nbasis_mat,
             model_opts.cond_max,
             model_opts.mean_model_eig_max_ub_method);
-    const int n_train = static_cast<int>(train_data.f_train_vec.n_elem);
-    const double trace_psi_sigma = calc_trace_psi_sigma(chol_terms.lin_sol_L_residual_sq_norm, n_train);
+    const CholTerms& chol_terms = mll_factorization.chol_terms;
+    const int n_train = static_cast<int>(train_data.f_val_train_vec.n_elem);
     GPFLASH_STAGE_MARK(lin_sol_s);
 
-    MllResult mll_result;
-    mll_result.mll = calc_mll_from_L_Sigma(chol_terms, n_train);
-    mll_result.hp_beta_vec = chol_terms.hp_beta_vec;
-    mll_result.hp_sig2_k_from_closed_form = false;  // the caller supplied it, so it is not reported back
-    if (!eval_grad) {                               // MLL-only fast path: Sigma^-1 is never formed
-        GPFLASH_CHECK(check_mll_result(mll_result, "eval_mll_noisy"));
-        return mll_result;
+    MllResult& mll_result = mll_factorization.mll_result;
+    if (is_closed_form) {
+        // Off L_K_nugget: hp_sig2_k is solved here and reported back.
+        mll_factorization.hp_sig2_k = calc_closed_form_hp_sig2_k(chol_terms, n_train);
+        mll_result.ln_det_sigma = calc_ln_det_sigma_from_L_K_nugget(chol_terms, mll_factorization.hp_sig2_k, n_train);
+        mll_result.mll = calc_mll_from_L_K_nugget(mll_result.ln_det_sigma, n_train);
+        mll_result.hp_sig2_k_from_closed_form = true;
+        mll_result.hp_sig2_k = mll_factorization.hp_sig2_k;
+    } else {
+        // Off L_Sigma: every variance is inside the matrix, and hp_sig2_k is the caller's, not reported back.
+        mll_factorization.hp_sig2_k = eval_variances.hp_sig2_k;
+        mll_result.mll = calc_mll_from_L_Sigma(chol_terms, n_train);
+        mll_result.ln_det_sigma = chol_terms.ln_det;
     }
+    mll_result.hp_beta_vec = chol_terms.hp_beta_vec;
+    mll_result.kmat_eta = kmat_eta_terms.eta;
+    mll_result.mean_model_eta = chol_terms.mean_model_eta;
+    mll_factorization.has_grad_data = keep_grad_data;
+    GPFLASH_CHECK(check_mll_result(mll_result, "build_mll_factorization"));
 
-    // The gradient of the MLL is now calculated.
-    // lin_sol_sigma_residual_vec memory: IN: L_Sigma^-1 residual, OUT: Sigma^-1 residual. Named for the OUT state,
-    // as Sigma_inv_mat_lower is.
+    return mll_factorization;
+}
+
+// The MLL gradient, into mll_factorization.mll_result.mll_hp_grad_struct. Needs has_grad_data, and consumes it: the
+// factor is overwritten with Sigma^-1, so has_grad_data ends false. train_data, hp_val_struct and model_opts are the
+// ones the factorization was built from.
+inline void add_mll_hp_grad_inplace(
+        const kernel::KernelBase& kern_fun,
+        const TrainingData& train_data,
+        const HpVal& hp_val_struct,
+        const ModelOptions& model_opts,
+        MllFactorization& mll_factorization) {
+    if (!mll_factorization.has_grad_data)
+        throw ErrorInvalidInput(
+                "gpflash::add_mll_hp_grad_inplace: the factorization kept no gradient data, or a gradient already "
+                "consumed it.");
+    // The clock restarts here, as a kept factorization may have waited between the two stages.
+    GPFLASH_STAGE_BEGIN();
+    KernelAssembly& kern_assembly = mll_factorization.kern_assembly;
+    const CholTerms& chol_terms = mll_factorization.chol_terms;
+    const bool is_closed_form = mll_factorization.mll_result.hp_sig2_k_from_closed_form;
+    const double hp_sig2_k = mll_factorization.hp_sig2_k;
+    const int n_train = static_cast<int>(train_data.f_val_train_vec.n_elem);
+
+    // lin_sol_sigma_residual_vec memory: IN the half solve calc_chol_terms left behind, OUT Sigma^-1 residual. Named
+    // for the OUT state, as Sigma_inv_mat_lower is.
     arma::vec lin_sol_sigma_residual_vec = chol_terms.lin_sol_L_residual_vec;
     solve_chol_transpose_vec_inplace(kern_assembly.Buffer_mat, lin_sol_sigma_residual_vec);
-    // Last read of L_Sigma was the transpose solve above; dpotri overwrites it, so no read of it may follow.
+    // Last read of the factor was the transpose solve above; dpotri overwrites it, so no read of it may follow.
     recursive_dpotri_lower(kern_assembly.Buffer_mat.memptr(), n_train);
+    mll_factorization.has_grad_data = false;
 
     // Final contents, so this name cannot go stale. Lower only: the strict upper holds c^(rdot).
     arma::mat& Sigma_inv_mat_lower = kern_assembly.Buffer_mat;
 
+    double trace_psi_sigma = 0.0;
+    if (is_closed_form) {
+        // Both came off L_K_nugget, so both are short the hp_sig2_k it left outside the matrix. <Psi, Sigma> is
+        // exactly zero: the closed-form hp_sig2_k makes r^T Sigma^-1 r = n_train.
+        lin_sol_sigma_residual_vec /= hp_sig2_k;
+        scale_lower_with_diag_inplace(Sigma_inv_mat_lower, 1.0 / hp_sig2_k);
+    } else {
+        trace_psi_sigma = calc_trace_psi_sigma(chol_terms.lin_sol_L_residual_sq_norm, n_train);
+    }
     const kernel::HpGradInputs hp_grad_inputs = kernel::make_hp_grad_inputs(
             train_data.X_ndim_ntrain_mat,
             kern_assembly.Y_nfeature_ntrain_mat,
             hp_val_struct.hp_gamma_vec,
             hp_val_struct.hp_kern_extra_vec);
-    mll_result.mll_hp_grad_struct = calc_mll_hp_grad(
+    mll_factorization.mll_result.mll_hp_grad_struct = calc_mll_hp_grad(
             kern_fun,
             hp_grad_inputs,
-            kmat_eta_terms,
+            kern_assembly.kmat_eta_terms,
             lin_sol_sigma_residual_vec,
             Sigma_inv_mat_lower,
             trace_psi_sigma,
-            eval_variances.sig2_f_val,
-            eval_variances.hp_sig2_k,
+            mll_factorization.noise_var_vec,
+            mll_factorization.has_noise_in_K_corr,
+            hp_sig2_k,
             model_opts.symmetry_spec,
             kern_assembly.kern_common_rdot_mirror_packed_vec);
-    GPFLASH_CHECK(check_mll_result(mll_result, "eval_mll_noisy"));
-
-    return mll_result;
+    GPFLASH_CHECK(check_mll_result(mll_factorization.mll_result, "add_mll_hp_grad_inplace"));
 }
 
 // Checks nothing: the caller guarantees every input. EvalMllDispatch.hpp's eval_mll is the same evaluation
@@ -291,20 +274,18 @@ inline MllResult eval_mll_inputs_unchecked(
         const EvalVariances& eval_variances,
         const ModelOptions& model_opts,
         const bool eval_grad) {
-    if (classify_noise_request(eval_variances.sig2_f_val) == NoiseRequest::NoiseFree) {
-        return eval_mll_noise_free(
-                kern_fun, x_center_vec, Basis_ntrain_nbasis_mat, train_data, hp_val_struct, model_opts, eval_grad);
-    } else {
-        return eval_mll_noisy(
-                kern_fun,
-                x_center_vec,
-                Basis_ntrain_nbasis_mat,
-                train_data,
-                hp_val_struct,
-                eval_variances,
-                model_opts,
-                eval_grad);
-    }
+    MllFactorization mll_factorization = build_mll_factorization(
+            kern_fun,
+            x_center_vec,
+            Basis_ntrain_nbasis_mat,
+            train_data,
+            hp_val_struct,
+            eval_variances,
+            model_opts,
+            /*keep_grad_data=*/eval_grad);
+    if (eval_grad) add_mll_hp_grad_inplace(kern_fun, train_data, hp_val_struct, model_opts, mll_factorization);
+
+    return std::move(mll_factorization.mll_result);
 }
 
 }  // namespace detail

@@ -124,11 +124,11 @@ bool test_assembly_postconditions(const char* name) {
     using gpflash::detail::check_precon_scales;
 
     // Ydot is what K was built from and there is one norm per training point, so both size against the buffer.
-    gpflash::detail::KernelAssembly kernel_assembly;
-    kernel_assembly.Buffer_mat = arma::eye<arma::mat>(3, 3);
-    kernel_assembly.kmat_eta_terms = valid_eta_terms();
-    kernel_assembly.Ydot_nfeature_ntrain_mat = arma::ones<arma::mat>(2, 3);
-    kernel_assembly.ydot_train_sq_norm_vec = arma::ones<arma::vec>(3);
+    gpflash::detail::KernelAssembly kern_assembly;
+    kern_assembly.Buffer_mat = arma::eye<arma::mat>(3, 3);
+    kern_assembly.kmat_eta_terms = valid_eta_terms();
+    kern_assembly.Ydot_nfeature_ntrain_mat = arma::ones<arma::mat>(2, 3);
+    kern_assembly.ydot_train_sq_norm_vec = arma::ones<arma::vec>(3);
 
     // The lower triangle with the diagonal of the 3 by 3 buffer.
     const arma::uword n_mirror_packed_ref = 6;
@@ -137,8 +137,8 @@ bool test_assembly_postconditions(const char* name) {
         check_precon_scales(valid_precon_scales(), "test");
         check_precon_scales(gpflash::detail::PreconScales{}, "test");  // all empty is P = I
         check_eta_terms(valid_eta_terms(), "test");
-        check_kernel_assembly(kernel_assembly, "test");
-        gpflash::detail::KernelAssembly mirrored = kernel_assembly;
+        check_kernel_assembly(kern_assembly, "test");
+        gpflash::detail::KernelAssembly mirrored = kern_assembly;
         mirrored.kern_common_rdot_mirror_packed_vec = arma::ones<arma::vec>(n_mirror_packed_ref);
         check_kernel_assembly(mirrored, "test");
     });
@@ -195,7 +195,7 @@ bool test_assembly_postconditions(const char* name) {
 
     const bool assembly_case_rejected[] = {
             rejects([&] {
-                gpflash::detail::KernelAssembly broken = kernel_assembly;
+                gpflash::detail::KernelAssembly broken = kern_assembly;
                 broken.Buffer_mat =
                         arma::ones<arma::mat>(3, 4);  // later stages overwrite it in place, so it stays square
                 check_kernel_assembly(broken, "test");
@@ -203,48 +203,48 @@ bool test_assembly_postconditions(const char* name) {
             rejects([&] {
                 // Ydot's column count is sized against the buffer and fails too, so the empty check cannot be
                 // isolated.
-                gpflash::detail::KernelAssembly broken = kernel_assembly;
+                gpflash::detail::KernelAssembly broken = kern_assembly;
                 broken.Buffer_mat.reset();
                 check_kernel_assembly(broken, "test");
             }),
             rejects([&] {
                 // The composed EtaTerms check must fire through KernelAssembly.
-                gpflash::detail::KernelAssembly broken = kernel_assembly;
+                gpflash::detail::KernelAssembly broken = kern_assembly;
                 broken.kmat_eta_terms.cond_max = 1.0;
                 check_kernel_assembly(broken, "test");
             }),
             rejects([&] {
-                // One column per training point, or the gradient's map derivative reads
+                // One column per training point, or the MLL gradient's map derivative reads
                 // past the points it was built from.
-                gpflash::detail::KernelAssembly broken = kernel_assembly;
+                gpflash::detail::KernelAssembly broken = kern_assembly;
                 broken.Y_nfeature_ntrain_mat = arma::ones<arma::mat>(2, 4);
                 check_kernel_assembly(broken, "test");
             }),
             rejects([&] {
-                gpflash::detail::KernelAssembly broken = kernel_assembly;
+                gpflash::detail::KernelAssembly broken = kern_assembly;
                 broken.Ydot_nfeature_ntrain_mat = arma::ones<arma::mat>(2, 4);
                 check_kernel_assembly(broken, "test");
             }),
             rejects([&] {
                 // The posterior moves these out and stores them, so a missing Ydot is
                 // a precompute with no points to query against.
-                gpflash::detail::KernelAssembly broken = kernel_assembly;
+                gpflash::detail::KernelAssembly broken = kern_assembly;
                 broken.Ydot_nfeature_ntrain_mat.set_size(0, 3);  // one column per point, so only the emptiness is wrong
                 check_kernel_assembly(broken, "test");
             }),
             rejects([&] {
-                gpflash::detail::KernelAssembly broken = kernel_assembly;
+                gpflash::detail::KernelAssembly broken = kern_assembly;
                 broken.ydot_train_sq_norm_vec = arma::ones<arma::vec>(4);  // not n_train
                 check_kernel_assembly(broken, "test");
             }),
             rejects([&] {
                 // One entry short, which the symmetry gradient would read past.
-                gpflash::detail::KernelAssembly broken = kernel_assembly;
+                gpflash::detail::KernelAssembly broken = kern_assembly;
                 broken.kern_common_rdot_mirror_packed_vec = arma::ones<arma::vec>(n_mirror_packed_ref - 1);
                 check_kernel_assembly(broken, "test");
             }),
             rejects([&] {
-                gpflash::detail::KernelAssembly broken = kernel_assembly;
+                gpflash::detail::KernelAssembly broken = kern_assembly;
                 broken.kern_common_rdot_mirror_packed_vec = arma::ones<arma::vec>(n_mirror_packed_ref);
                 broken.kern_common_rdot_mirror_packed_vec(3) = kNan;
                 check_kernel_assembly(broken, "test");
@@ -391,7 +391,7 @@ bool test_training_postconditions(const char* name) {
             detail);
 }
 
-// ── 4) the gradient inputs and terms ─────────────────────────────────────────
+// ── 4) the MLL gradient inputs and terms ─────────────────────────────────────
 
 bool test_gradient_postconditions(const char* name) {
     using gpflash::detail::check_eta_term_hp_grad;
@@ -452,7 +452,7 @@ bool test_gradient_postconditions(const char* name) {
                 check_eta_term_hp_grad(broken, "test");
             })};
 
-    // One length scale per column of X, or the gradient loops read past a block.
+    // One length scale per column of X, or the MLL gradient loops read past a block.
     const bool inputs_case_rejected[] = {
             rejects([&] {
                 gpflash::kernel::HpGradInputs broken = hp_grad_inputs;
@@ -546,6 +546,10 @@ bool test_cache_checks(const char* name) {
         gpflash::cache::CacheInfo noise_free = valid_cache_info();  // sig2_f_val == 0 is the noise-free fit
         noise_free.post_model_info.sig2_f_val = 0.0;
         check_cache_info(noise_free, "test");
+        gpflash::cache::CacheInfo per_point = valid_cache_info();  // one noise variance per training point
+        per_point.has_sig2_f_val_vec = true;
+        per_point.post_model_info.sig2_f_val_vec = arma::vec(0.01 * arma::ones<arma::vec>(per_point.n_train));
+        check_cache_info(per_point, "test");
         // An even mirror on a kernel that admits one, with the constant mean model, so the mirror's checks pass too.
         gpflash::detail::PosteriorPrecompute mirrored = valid_precompute(n_dim);
         mirrored.symmetry_spec.mirror_sign_vec = {1.0, -1.0, 1.0};
@@ -720,6 +724,46 @@ bool test_cache_checks(const char* name) {
             rejects([&] {
                 gpflash::cache::CacheInfo broken = valid_cache_info();
                 broken.symmetry_kind = gpflash::cache::SymmetryKind::End;  // names no symmetry
+                check_cache_info(broken, "test");
+            }),
+            // The nuggets and the reserve, which a file of format 1.0 reads as 0, so only a negative one is wrong.
+            rejects([&] {
+                gpflash::cache::CacheInfo broken = valid_cache_info();
+                broken.post_model_info.kmat_eta = -1e-9;
+                check_cache_info(broken, "test");
+            }),
+            rejects([&] {
+                gpflash::cache::CacheInfo broken = valid_cache_info();
+                broken.post_model_info.mean_model_eta = -1e-9;
+                check_cache_info(broken, "test");
+            }),
+            rejects([&] {
+                gpflash::cache::CacheInfo broken = valid_cache_info();
+                broken.post_model_info.n_post_cond_obs_max = -1;
+                check_cache_info(broken, "test");
+            }),
+            // The per-point noise variances: the flag and the vector agree, one non-negative entry per training point.
+            rejects([&] {
+                gpflash::cache::CacheInfo broken = valid_cache_info();
+                broken.has_sig2_f_val_vec = true;  // flag set, vector empty
+                check_cache_info(broken, "test");
+            }),
+            rejects([&] {
+                gpflash::cache::CacheInfo broken = valid_cache_info();
+                broken.post_model_info.sig2_f_val_vec = arma::vec(0.01 * arma::ones<arma::vec>(broken.n_train));
+                check_cache_info(broken, "test");  // vector set, flag clear
+            }),
+            rejects([&] {
+                gpflash::cache::CacheInfo broken = valid_cache_info();
+                broken.has_sig2_f_val_vec = true;
+                broken.post_model_info.sig2_f_val_vec = arma::vec(0.01 * arma::ones<arma::vec>(broken.n_train));
+                broken.post_model_info.sig2_f_val_vec(1) = -0.01;
+                check_cache_info(broken, "test");
+            }),
+            rejects([&] {
+                gpflash::cache::CacheInfo broken = valid_cache_info();
+                broken.has_sig2_f_val_vec = true;
+                broken.post_model_info.sig2_f_val_vec = arma::vec(0.01 * arma::ones<arma::vec>(broken.n_train - 1));
                 check_cache_info(broken, "test");
             })};
 

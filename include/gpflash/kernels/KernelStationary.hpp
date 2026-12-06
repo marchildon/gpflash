@@ -18,9 +18,9 @@
 
 #include <armadillo>  // arma::mat, arma::vec
 
-#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD
+#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD, GPFLASH_SIMD_CLONES
 #include "gpflash/kernels/KernelBase.hpp"            // KernelBase
-#include "gpflash/linear_algebra/InnerProducts.hpp"  // fill_sq_dist_mat, clamp_sq_dist
+#include "gpflash/linear_algebra/InnerProducts.hpp"  // clamp_sq_dist
 
 namespace gpflash {
 namespace kernel {
@@ -33,21 +33,7 @@ class KernelStationary : public KernelBase {
     bool is_kern_diag_unity() const final { return true; }
 
     // ── The scalar every stationary kernel reads ──────────────────────────────
-    void fill_kern_input_post_mat(
-            const arma::mat& Ydot_nfeature_ntrain_mat,
-            const arma::vec& ydot_train_sq_norm_vec,
-            const arma::mat& Ydot_nfeature_npost_mat,
-            const arma::vec& ydot_post_sq_norm_vec,
-            arma::mat& kern_input_ntrain_npost_mat_out) const final {
-        detail::fill_sq_dist_mat(
-                Ydot_nfeature_ntrain_mat,
-                Ydot_nfeature_npost_mat,
-                ydot_train_sq_norm_vec,
-                ydot_post_sq_norm_vec,
-                kern_input_ntrain_npost_mat_out);
-    }
-
-    // The run form, for the single-query posterior path.
+    // A run of pairs sharing one point: the training points against one query.
     void calc_kern_input_inplace(
             double* kern_input_ptr,
             const int n_elem,
@@ -90,7 +76,7 @@ class KernelStationary : public KernelBase {
     // detail::clamp_sq_dist. Non-virtual, so a kernel's column inlines it.
     //
     // kern_input_ptr memory: IN: ydot_inner_prod, OUT: the scaled squared distance
-    static void calc_sq_dist_run_inplace(
+    GPFLASH_SIMD_CLONES static void calc_sq_dist_run_inplace(
             double* GPFLASH_RESTRICT kern_input_ptr,
             const int n_elem,
             const double* GPFLASH_RESTRICT sq_norm_ptr,

@@ -10,15 +10,15 @@
  */
 #pragma once
 
-#include "gpflash/core/NoiseModel.hpp"         // NoiseRequest, classify_noise_request
 #include "gpflash/inputs/HpVal.hpp"            // HpVal, check_supplied_hp_sig2_k
 #include "gpflash/inputs/ModelOptions.hpp"     // ModelOptions
+#include "gpflash/inputs/SymmetrySpec.hpp"     // check_symmetry_applies
 #include "gpflash/inputs/TrainingData.hpp"     // TrainingData, select_sig2_f_val
 #include "gpflash/kernels/KernelBase.hpp"      // kernel::KernelBase
 #include "gpflash/kernels/KernelDispatch.hpp"  // kernel_by_id
-#include "gpflash/mean/MeanModel.hpp"          // mean::MeanModel, make_mean_model, build_train_basis_mat
+#include "gpflash/mean/MeanModel.hpp"          // mean::MeanModel, make_mean_model, calc_train_basis_mat
 #include "gpflash/training/EvalMll.hpp"        // eval_mll_inputs_unchecked
-#include "gpflash/training/EvalVariances.hpp"  // EvalVariances, check_eval_variances
+#include "gpflash/training/EvalVariances.hpp"  // EvalVariances, check_eval_variances, is_hp_sig2_k_closed_form
 #include "gpflash/training/MllResult.hpp"      // MllResult
 
 namespace gpflash {
@@ -26,7 +26,7 @@ namespace detail {
 
 // ── Input validation ─────────────────────────────────────────────────────────
 
-// Every input the evaluation reads except the mean model, which make_mean_model and build_train_basis_mat check.
+// Every input the evaluation reads except the mean model, which make_mean_model and calc_train_basis_mat check.
 // Load-bearing rather than defensive: ARMA_NO_DEBUG removes Armadillo's bounds checks, so a mispacked hyperparameter
 // block reads past its allocation.
 inline void check_eval_mll_inputs(
@@ -47,9 +47,8 @@ inline void check_eval_mll_inputs(
             kern_fun.kernel_name(),
             "eval_mll");
     check_eval_variances(eval_variances, "eval_mll");
-    // The noise-free evaluation supplies hp_sig2_k in closed form; every other one reads the caller's.
-    if (classify_noise_request(eval_variances.sig2_f_val) != NoiseRequest::NoiseFree)
-        check_supplied_hp_sig2_k(hp_val_struct, "eval_mll");
+    // An evaluation that solves hp_sig2_k in closed form needs none; every other one reads the caller's.
+    if (!is_hp_sig2_k_closed_form(train_data, eval_variances)) check_supplied_hp_sig2_k(hp_val_struct, "eval_mll");
 }
 
 // ── Checked evaluation ───────────────────────────────────────────────────────
@@ -73,7 +72,7 @@ inline MllResult eval_mll(
     const int n_dim = static_cast<int>(train_data.X_ndim_ntrain_mat.n_rows);
     const mean::MeanModel mean_model = mean::make_mean_model(model_opts, n_dim, "eval_mll");
     const arma::mat Basis_ntrain_nbasis_mat =
-            mean::build_train_basis_mat(mean_model, train_data.X_ndim_ntrain_mat, "eval_mll");
+            mean::calc_train_basis_mat(mean_model, train_data.X_ndim_ntrain_mat, "eval_mll");
 
     return eval_mll_inputs_unchecked(
             kern_fun,

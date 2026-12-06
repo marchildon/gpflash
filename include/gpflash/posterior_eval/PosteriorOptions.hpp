@@ -16,9 +16,14 @@ struct PosteriorOptions {
     bool return_mean_gradient = false;
     bool return_var_gradient = false;
 
+    // Add the mean model variance, the uncertainty in the fitted mean model weights, to the variance and its gradient,
+    // as universal Kriging does (PosteriorEval.hpp). Off by default, which treats the weights as known. Costs
+    // O(n_train n_basis) per query. Refused by a conditioned posterior and one loaded from a format 1.0 cache file.
+    bool include_mean_model_var = false;
+
     // Whether to check that every query coordinate is finite, on by default. Clearing it saves a scan of n_dim values
     // per point. The row count is always checked, since a wrong one would read out of bounds.
-    bool check_query_points = true;
+    bool check_query_finite = true;
 };
 
 namespace detail {

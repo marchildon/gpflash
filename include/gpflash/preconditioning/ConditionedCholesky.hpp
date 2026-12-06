@@ -5,7 +5,8 @@
  *
  *   P          = diag(sqrt(diag(M)))
  *   M_precon   = P^-1 M P^-1
- *   eta        = eig_max_ub_M_precon / (cond_max - 1),   eig_max_ub_M_precon an upper bound on lambda_max(M_precon)
+ *   eta        = (eig_max_ub_M_precon + eig_max_ub_margin) / (cond_max - 1),   eig_max_ub_M_precon an upper bound on
+ *                lambda_max(M_precon), eig_max_ub_margin the rows to be added (EtaTerms.hpp)
  *   L_M_nugget = P chol(M_precon + eta I),      so L_M_nugget L_M_nugget^T = M + eta P P
  *
  * M_precon's unit diagonal is what makes a cheap bound on lambda_max available, and lambda_min(M_precon + eta I) >=
@@ -114,8 +115,8 @@ inline arma::vec gather_active_row_vec(const arma::mat& M_precon_mat_lower, cons
     return active_row_M_precon_vec;
 }
 
-// Fill Gershgorin's bound on lambda_max(M_precon) and the row attaining it. Read before M_precon is overwritten.
-// Fills the bound, its row index and the active row; the preconditioner and the resolved eta are filled elsewhere.
+// Gershgorin's bound on lambda_max(M_precon), its row index and, where asked, the active row, read before M_precon is
+// overwritten. build_eta_terms fills the rest.
 inline void fill_eta_bound_data(
         const arma::mat& M_precon_mat_lower, const bool want_active_row, EtaTerms& eta_terms_out) {
     const int n_row = static_cast<int>(M_precon_mat_lower.n_rows);
@@ -152,12 +153,12 @@ inline void fill_eta_bound_data(
 
     // The bound is max_i (M_ii + sum_{j != i} |M_ij|). Every M_ii of M_precon is 1, so it factors out of the
     // max and the sums above skip the diagonal.
-    constexpr double M_precon_diag = 1.0;
+    constexpr double M_PRECON_DIAG = 1.0;
     const int idx_M_precon_max_abs_row_sum = static_cast<int>(abs_row_sum_M_precon_vec.index_max());
     eta_terms_out.idx_M_precon_max_abs_row_sum = idx_M_precon_max_abs_row_sum;
-    eta_terms_out.eig_max_ub_M_precon = M_precon_diag + abs_row_sum_M_precon_vec(idx_M_precon_max_abs_row_sum);
+    eta_terms_out.eig_max_ub_M_precon = M_PRECON_DIAG + abs_row_sum_M_precon_vec(idx_M_precon_max_abs_row_sum);
 
-    // One gather, for the hyperparameter gradient alone.
+    // One gather, for the MLL gradient alone.
     if (want_active_row)
         eta_terms_out.active_row_M_precon_vec = gather_active_row_vec(M_precon_mat_lower, idx_M_precon_max_abs_row_sum);
 }
@@ -182,6 +183,7 @@ inline EtaTerms build_eta_terms(
         arma::mat& M_in_M_precon_out_mat_lower,
         const double cond_max,
         const EigMaxUbMethod eig_max_ub_method,
+        const double eig_max_ub_margin,
         const bool want_active_row) {
     // Before M is preconditioned, so a rejected method leaves it untouched.
     check_enum_val(eig_max_ub_method, "EigMaxUbMethod", "eig_max_ub_method", "build_eta_terms");
@@ -205,8 +207,11 @@ inline EtaTerms build_eta_terms(
             break;  // rejected by check_enum_val above
     }
 
+    // One row needs no nugget, so both bounds leave 0; with rows to come, its lambda_max of 1 counts.
+    if (eig_max_ub_margin > 0.0 && M_in_M_precon_out_mat_lower.n_rows == 1) eta_terms.eig_max_ub_M_precon = 1.0;
+    eta_terms.eig_max_ub_margin = eig_max_ub_margin;
     eta_terms.cond_max = cond_max;
-    eta_terms.eta = calc_eta(eta_terms.eig_max_ub_M_precon, cond_max);
+    eta_terms.eta = calc_eta(eta_terms.eig_max_ub_M_precon + eig_max_ub_margin, cond_max);
 
     GPFLASH_CHECK(check_eta_terms(eta_terms, "build_eta_terms"));
     return eta_terms;
@@ -214,10 +219,11 @@ inline EtaTerms build_eta_terms(
 
 // ── Undoing the preconditioning in the factor ───────────────────────────────
 
-// Scale row i of chol(M_precon) by diag(P)_i, turning it into chol(M). M here includes whatever the caller added after
-// preconditioning: the nugget, or Sigma's noise. An empty scale is P = I.
+// Scale row i of chol(A) by diag(P)_i, giving chol(P A P). A is M_precon as the caller left it: with the nugget on its
+// diagonal and, where hp_sig2_k is supplied, scaled by it, plus the noise V where V did not join K_corr. An empty scale
+// is P = I.
 //
-// L_M_precon_in_L_M_out_mat_lower with diag memory: IN chol(M_precon), OUT chol(M) = P chol(M_precon).
+// L_M_precon_in_L_M_out_mat_lower with diag memory: IN chol(A), OUT P chol(A).
 inline void calc_L_M_precon_to_L_M_inplace(
         arma::mat& L_M_precon_in_L_M_out_mat_lower, const arma::vec& precon_scale_vec) {
     if (precon_scale_vec.is_empty()) return;
@@ -231,7 +237,8 @@ inline void calc_L_M_precon_to_L_M_inplace(
 
 // Factorize, then undo the preconditioning the factor inherited.
 //
-// M_precon_in_L_M_out_mat_lower with diag memory: IN M_precon, its nugget included, OUT chol(M).
+// M_precon_in_L_M_out_mat_lower with diag memory: IN the matrix to factorize, in M_precon's coordinates, OUT its factor
+// scaled back by P.
 inline void factorize_M_precon_to_L_M_inplace(
         arma::mat& M_precon_in_L_M_out_mat_lower, const PreconScales& precon_scales, const char* blas_call_site) {
     factorize_chol_inplace(M_precon_in_L_M_out_mat_lower, blas_call_site);

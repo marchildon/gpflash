@@ -2,7 +2,7 @@
  * MllHpGrad.hpp -- the MLL's derivative with respect to each hyperparameter.
  *
  * One derivative per HpVal field. The posterior also reads HpVal, so the MLL-specific meaning belongs here
- * rather than on that shared input type. Populated only when a gradient was requested.
+ * rather than on that shared input type. Populated only when the MLL gradient was requested.
  */
 #pragma once
 
@@ -17,7 +17,9 @@ struct MllHpGrad {
     arma::vec d_mll_d_hp_gamma_vec;       // (n_dim), every kernel
     arma::vec d_mll_d_hp_kern_extra_vec;  // (n_hp_kern_extra) in the kernel's order, empty when it has none
 
-    // The variances. d_mll_d_hp_sig2_k is zero on noise-free data, where sigma_k^2 takes its closed form.
+    // The variances. d_mll_d_hp_sig2_k is zero where hp_sig2_k takes its closed form: noise-free data without
+    // OptzOptions::hp_sig2_k_fixed. With a known noise variance per point (TrainingData::sig2_f_val_vec),
+    // d_mll_d_hp_sig2_f_val is the derivative with respect to a uniform shift of every noise variance.
     double d_mll_d_hp_sig2_k = 0.0;
     double d_mll_d_hp_sig2_f_val = 0.0;
 };

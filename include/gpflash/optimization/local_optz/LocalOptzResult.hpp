@@ -18,7 +18,7 @@ namespace gpflash {
 namespace detail {
 
 // Objective in log-hyperparameter space. Fills *grad_vec_out when it is non-null.
-using LocalObjective = std::function<double(const arma::vec& ln_hp_vec, arma::vec* grad_vec_out)>;
+using ObjectiveFun = std::function<double(const arma::vec& ln_hp_vec, arma::vec* grad_vec_out)>;
 
 }  // namespace detail
 

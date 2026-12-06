@@ -4,6 +4,7 @@
 #pragma once
 
 #include <armadillo>
+#include <string>
 
 #include "gpflash/core/Errors.hpp"  // the field checks check_hp_val composes
 
@@ -24,24 +25,32 @@ struct HpVal {
 
 namespace detail {
 
-// The two blocks are checked separately so no split of a single combined length passes.
-inline void check_hp_val(const HpVal& hp_val_struct, const int n_dim, const int n_hp_kern_extra, const char* caller) {
+// The two blocks are checked separately so no split of a single combined length passes. field_prefix starts each field
+// name in the errors, such as "OptzOptions::hp_val_init_struct." for an HpVal held in another struct.
+inline void check_hp_val(
+        const HpVal& hp_val_struct,
+        const int n_dim,
+        const int n_hp_kern_extra,
+        const char* caller,
+        const char* field_prefix = "HpVal::") {
+    const std::string hp_gamma_field_name = std::string(field_prefix) + "hp_gamma_vec";
+    const std::string hp_kern_extra_field_name = std::string(field_prefix) + "hp_kern_extra_vec";
     check_vec_len(
             hp_val_struct.hp_gamma_vec,
             n_dim,
-            "HpVal::hp_gamma_vec",
+            hp_gamma_field_name.c_str(),
             caller,
             "An empty one usually means a default-constructed HpVal was passed.");
     check_vec_len(
             hp_val_struct.hp_kern_extra_vec,
             n_hp_kern_extra,
-            "HpVal::hp_kern_extra_vec",
+            hp_kern_extra_field_name.c_str(),
             caller,
             "The count is what this kernel declares.");
-    check_all_positive_vals(hp_val_struct.hp_gamma_vec, "HpVal::hp_gamma_vec", caller);
+    check_all_positive_vals(hp_val_struct.hp_gamma_vec, hp_gamma_field_name.c_str(), caller);
     check_all_positive_vals(
             hp_val_struct.hp_kern_extra_vec,
-            "HpVal::hp_kern_extra_vec",
+            hp_kern_extra_field_name.c_str(),
             caller,
             "Every kernel extra is a shape or amplitude, so zero usually means it was left unset.");
 }

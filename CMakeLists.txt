@@ -43,7 +43,7 @@ endif()
 # ARMA_USE_BLAS and ARMA_USE_LAPACK let Armadillo's own operations call the same library.
 # ARMA_DONT_USE_FORTRAN_HIDDEN_ARGS stays off: BlasLapack.hpp follows Armadillo's hidden-length setting, and a
 # gfortran-built LAPACK needs the lengths (GCC bug 90329).
-# ARMA_NO_DEBUG drops Armadillo's bounds checks; the library's own checks guard what reaches its loops.
+# ARMA_NO_DEBUG drops Armadillo's bounds checks; the library's own checks guard what reaches its loops. Optional, below.
 # ARMA_USE_HDF5 selects the save path posterior_cache/ needs; a consumer compiling without it would get a different
 # one that does not work.
 # ARMA_64BIT_WORD is Armadillo's default on a 64-bit target, stated because an n_train by n_train buffer passes 2^31
@@ -51,11 +51,25 @@ endif()
 # The target's INTERFACE definitions below hand every one to consumers.
 set(GPFLASH_ARMA_DEFS
     ARMA_DONT_USE_WRAPPER
-    ARMA_NO_DEBUG
     ARMA_USE_BLAS
     ARMA_USE_LAPACK
-    ARMA_USE_HDF5
     ARMA_64BIT_WORD)
+
+# OFF leaves ARMA_NO_DEBUG to the consumer, so its Debug builds can keep Armadillo's checks, at some cost in speed.
+option(GPFLASH_ARMA_NO_DEBUG "Define ARMA_NO_DEBUG for every consumer" ON)
+if(GPFLASH_ARMA_NO_DEBUG)
+    list(APPEND GPFLASH_ARMA_DEFS ARMA_NO_DEBUG)
+endif()
+
+# The posterior cache, which saves and loads a posterior, is the one part that needs HDF5. OFF leaves both out:
+# save_precompute, load_posterior and load_posterior_verified do not exist (GPFLASH_HAVE_POSTERIOR_CACHE=0). The
+# Python module needs the cache.
+option(GPFLASH_USE_HDF5 "Build the posterior cache, which needs HDF5" ON)
+if(GPFLASH_USE_HDF5)
+    list(APPEND GPFLASH_ARMA_DEFS ARMA_USE_HDF5)
+else()
+    list(APPEND GPFLASH_ARMA_DEFS GPFLASH_HAVE_POSTERIOR_CACHE=0)
+endif()
 
 # Platform.hpp's probe, decided here where the vendor is known; "All" leaves it to the header. Apple and NAS are
 # FindBLAS's names for Accelerate.
@@ -90,8 +104,10 @@ target_link_libraries(GpFlash INTERFACE
     OpenMP::OpenMP_CXX
     LAPACK::LAPACK
     BLAS::BLAS
-    GpFlash::HDF5
     GpFlash::NLopt)
+if(GPFLASH_USE_HDF5)
+    target_link_libraries(GpFlash INTERFACE GpFlash::HDF5)
+endif()
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
 install(FILES LICENSE NOTICE THIRD-PARTY-NOTICES DESTINATION ${CMAKE_INSTALL_DOCDIR})
@@ -119,6 +135,9 @@ install(FILES
 # defines SKBUILD, or on request. A C++ consumer never needs Python.
 option(GPFLASH_BUILD_PYTHON "Build the Python module gpflash._core" OFF)
 if(GPFLASH_BUILD_PYTHON OR DEFINED SKBUILD)
+    if(NOT GPFLASH_USE_HDF5)
+        message(FATAL_ERROR "GpFlash: the Python module needs the posterior cache; set GPFLASH_USE_HDF5=ON.")
+    endif()
     add_subdirectory(python)
 endif()
 

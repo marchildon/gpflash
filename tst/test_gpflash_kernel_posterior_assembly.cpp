@@ -23,7 +23,7 @@ using gpflash_test::report;
 
 namespace {
 
-// build_post_vec (one query point) and build_post_mat (many, one DGEMM) against the same brute-force
+// calc_cross_kern_vec (one query point) and calc_cross_kern_mat (many, one DGEMM) against the same brute-force
 // cross-covariance and against each other. Both polarise from a different BLAS call than the fit path, so a
 // sign or transposition error here is invisible to the kernel-matrix test.
 bool test_post_shapes(const gpflash::kernel::KernelBase& kern_fun, const char* name, const double hp_rho) {
@@ -41,6 +41,7 @@ bool test_post_shapes(const gpflash::kernel::KernelBase& kern_fun, const char* n
     const double* hp_kern_extra_ptr = (kern_fun.n_hp_kern_extra(n_dim) > 0) ? &hp_rho : nullptr;
 
     const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
+    const arma::mat Ydot_ntrain_nfeature_mat = Ydot_nfeature_ntrain_mat.t();  // as the precompute holds it
     const arma::mat Ydot_nfeature_npost_mat = X_ndim_npost_mat.each_col() % hp_gamma_vec;
     const arma::vec ydot_train_sq_norm_vec = arma::sum(arma::square(Ydot_nfeature_ntrain_mat), 0).t();
 
@@ -57,15 +58,15 @@ bool test_post_shapes(const gpflash::kernel::KernelBase& kern_fun, const char* n
             kern_common_rdot_ref_ntrain_npost_mat(i_train, i_post) = kern_common_rdot;
         }
 
-    // Shape 1: one query point at a time. build_post_vec takes both sides' squared norms, as the batch form
+    // Shape 1: one query point at a time. calc_cross_kern_vec takes both sides' squared norms, as the batch form
     // takes the training ones.
     const arma::vec ydot_post_sq_norm_vec = arma::sum(arma::square(Ydot_nfeature_npost_mat), 0).t();
     double worst_post_vec_err = 0.0, worst_post_vec_common_rdot_err = 0.0;
     for (int i_post = 0; i_post < n_post; ++i_post) {
         arma::vec kern_common_rdot_post_vec;
-        const arma::vec k_post_vec = gpflash::detail::build_post_vec(
+        const arma::vec k_post_vec = gpflash::detail::calc_cross_kern_vec(
                 kern_fun,
-                Ydot_nfeature_ntrain_mat,
+                Ydot_ntrain_nfeature_mat,
                 ydot_train_sq_norm_vec,
                 Ydot_nfeature_npost_mat.col(i_post),
                 ydot_post_sq_norm_vec(i_post),
@@ -87,7 +88,7 @@ bool test_post_shapes(const gpflash::kernel::KernelBase& kern_fun, const char* n
 
     // Shape 2: every query point at once.
     arma::mat kern_common_rdot_ntrain_npost_mat;
-    const arma::mat K_ntrain_npost_mat = gpflash::detail::build_post_mat(
+    const arma::mat K_ntrain_npost_mat = gpflash::detail::calc_cross_kern_mat(
             kern_fun,
             Ydot_nfeature_ntrain_mat,
             ydot_train_sq_norm_vec,
@@ -137,6 +138,7 @@ bool test_coincident_query_clamp(const char* name) {
     const int n_dim = 32, n_train = 8, n_post = 3;
     std::mt19937_64 rng(7);
     const arma::mat Ydot_nfeature_ntrain_mat = draw_uniform_mat(rng, n_dim, n_train, 0.0, 1.0e3);
+    const arma::mat Ydot_ntrain_nfeature_mat = Ydot_nfeature_ntrain_mat.t();  // as the precompute holds it
     const arma::mat Ydot_nfeature_npost_mat = Ydot_nfeature_ntrain_mat.cols(0, n_post - 1);
     arma::vec ydot_train_sq_norm_vec = arma::sum(arma::square(Ydot_nfeature_ntrain_mat), 0).t();
     // The norm sum and the GEMM cross term round in opposite directions, so a coincident pair can yield a
@@ -156,7 +158,7 @@ bool test_coincident_query_clamp(const char* name) {
     const bool cancellation_reached = raw_sq_dist_mat.min() < 0.0;
 
     const arma::vec ydot_post_sq_norm_vec = arma::sum(arma::square(Ydot_nfeature_npost_mat), 0).t();
-    const arma::mat K_ntrain_npost_mat = gpflash::detail::build_post_mat(
+    const arma::mat K_ntrain_npost_mat = gpflash::detail::calc_cross_kern_mat(
             kern_fun,
             Ydot_nfeature_ntrain_mat,
             ydot_train_sq_norm_vec,
@@ -167,9 +169,9 @@ bool test_coincident_query_clamp(const char* name) {
     double worst_shape_diff = 0.0, worst_coincident_err = 0.0;
     bool is_single_finite = true;
     for (int i_post = 0; i_post < n_post; ++i_post) {
-        const arma::vec k_post_vec = gpflash::detail::build_post_vec(
+        const arma::vec k_post_vec = gpflash::detail::calc_cross_kern_vec(
                 kern_fun,
-                Ydot_nfeature_ntrain_mat,
+                Ydot_ntrain_nfeature_mat,
                 ydot_train_sq_norm_vec,
                 Ydot_nfeature_npost_mat.col(i_post),
                 ydot_post_sq_norm_vec(i_post),

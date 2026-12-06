@@ -52,10 +52,10 @@ arma::mat make_grid_points(const int n_point, const int stride) {
 gpflash::TrainingData make_train_data(const arma::mat& X_ndim_ntrain_mat) {
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = X_ndim_ntrain_mat;
-    train_data.f_train_vec.set_size(X_ndim_ntrain_mat.n_cols);
+    train_data.f_val_train_vec.set_size(X_ndim_ntrain_mat.n_cols);
     for (arma::uword i_train = 0; i_train < X_ndim_ntrain_mat.n_cols; ++i_train) {
         const double x_0 = X_ndim_ntrain_mat(0, i_train), x_1 = X_ndim_ntrain_mat(1, i_train);
-        train_data.f_train_vec(i_train) = std::sin(3.0 * x_0) * (1.0 + x_1) + std::cos(2.0 * x_1);
+        train_data.f_val_train_vec(i_train) = std::sin(3.0 * x_0) * (1.0 + x_1) + std::cos(2.0 * x_1);
     }
     return train_data;
 }
@@ -171,7 +171,9 @@ arma::mat build_kmat_lower(const gpflash::kernel::KernelBase& kern_fun, const ar
             gpflash::SymmetrySpec(),
             gpflash::ModelOptions().cond_max,
             gpflash::EigMaxUbMethod::Gershgorin,
-            /*eval_grad=*/false);
+            /*n_post_cond_obs_max=*/0,
+            /*eval_grad=*/false,
+            /*kern_diag_noise_vec=*/arma::vec());
     return arma::trimatl(kern_assembly.Buffer_mat);
 }
 
@@ -296,6 +298,7 @@ bool test_offset_leaves_model_unchanged(const char* name) {
 
 // ── 4) offset_survives_cache ─────────────────────────────────────────────────
 
+#if GPFLASH_HAVE_POSTERIOR_CACHE
 bool test_offset_survives_cache(const char* name) {
     const std::string path = "test_kernel_center_cache.h5";
     const OffsetCase offset_case{KernelId::Matern52, gpflash::SymmetrySpec(), true};
@@ -325,6 +328,12 @@ bool test_offset_survives_cache(const char* name) {
     std::snprintf(detail, sizeof(detail), "loaded against built, largest change %.3g", diff_max);
     return report(name, diff_max == 0.0, detail);
 }
+#else
+bool test_offset_survives_cache(const char* name) {
+    std::printf("  %-42s SKIPPED  no posterior cache in this build\n", name);
+    return true;
+}
+#endif
 
 // ── 5) offset_leaves_fit_unchanged ───────────────────────────────────────────
 

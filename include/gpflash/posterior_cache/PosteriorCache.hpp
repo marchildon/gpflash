@@ -12,12 +12,17 @@
 #pragma once
 
 #include <armadillo>
-#include <cstdio>  // std::remove
-#include <mutex>   // std::lock_guard
+#include <cstdio>     // std::remove
+#include <exception>  // std::exception
+#include <limits>     // std::numeric_limits
+#include <mutex>      // std::lock_guard
 #include <string>
 #include <utility>  // std::move
+#include <vector>   // the open-file list
 
+#include "gpflash/assembly/SigmaMatrix.hpp"                 // calc_kern_diag_noise_vec
 #include "gpflash/kernels/KernelDispatch.hpp"               // kernel::KernelId, to_kernel_name, kernel_by_id
+#include "gpflash/mean/MeanModelWeights.hpp"                // calc_L_mean_model_gram_mat_lower
 #include "gpflash/posterior_cache/CacheInfo.hpp"            // CacheInfo
 #include "gpflash/posterior_cache/CacheLayout.hpp"          // the header packing and the named-array list
 #include "gpflash/posterior_cache/Hdf5Store.hpp"            // the file and named-array primitives, cache_error
@@ -57,6 +62,13 @@ inline void write_precompute_file(
         const std::string& note,
         const bool file_has_variance_data) {
     check_destination_replaceable(path, "save_precompute");
+    // A conditioned posterior's nugget is its build's, not the one make_posterior gives its enlarged data, so no
+    // input hash describes it.
+    if (post_precompute.n_cond_obs > 0)
+        throw cache_error(
+                "save_precompute",
+                "a posterior conditioned on observations since its build cannot be saved; save it before conditioning, "
+                "or build it again from the enlarged data");
     CacheInfo cache_info = make_cache_info(post_model_info, post_precompute, note, file_has_variance_data);
     // The check the load path makes, so a file that would not load is never written.
     check_cache_info(cache_info, "save_precompute");
@@ -64,19 +76,35 @@ inline void write_precompute_file(
     const std::string temp_path = path + ".tmp";
     std::remove(temp_path.c_str());  // a temp left by an earlier crash would otherwise be appended to
 
-    // Headers, then arrays. Armadillo closes the file after every array, so it is flushed before the rename.
-    // A throw part way through closes what this save left open and removes the scratch file, so a failed save leaves
-    // nothing behind.
+    // Headers, then arrays. Armadillo closes the file after every array but reports only the write, not the close,
+    // so a file this save left open marks a write that did not reach the disk, and is refused before the rename. A
+    // throw closes what this save left open and removes the scratch file, so a failed save leaves nothing behind.
     const std::vector<hid_t> open_before_vec = list_open_files();
     try {
         save_cache_info(temp_path, cache_info, "save_precompute");
         apply_to_named_arrays(post_precompute, [&temp_path](const char* array_name, const auto& data_array) {
             save_array(temp_path, array_name, data_array, "save_precompute");
         });
+        // The factor's lower triangle straight from its buffer, so the save holds no copy of it.
         if (file_has_variance_data) {
-            const arma::vec L_Sigma_packed_vec = to_lower_packed_vec(post_precompute.L_Sigma_mat_lower);
-            save_array(temp_path, L_Sigma_packed_name, L_Sigma_packed_vec, "save_precompute");
+            const gpflash::detail::ReservedCholFactor& L_factor = post_precompute.L_Sigma_factor;
+            save_lower_packed_from(
+                    temp_path,
+                    L_Sigma_packed_name,
+                    L_factor.buffer_mat.memptr(),
+                    L_factor.n_row,
+                    L_factor.n_capacity(),
+                    "save_precompute");
         }
+        // L_Zt is not stored: the load forms it from this and the recorded mean model nugget.
+        if (cache_info.has_mean_model_var_data)
+            save_array(
+                    temp_path,
+                    lin_sol_L_Basis_name,
+                    post_precompute.lin_sol_L_Basis_ntrain_nbasis_mat,
+                    "save_precompute");
+        if (!list_files_opened_since(open_before_vec).empty())
+            throw cache_error("save_precompute", "cannot finish writing " + temp_path);
     } catch (...) {
         close_files_opened_since(open_before_vec);
         std::remove(temp_path.c_str());
@@ -110,12 +138,29 @@ inline void save_precompute(
 
 namespace detail {
 
-// load_precompute after its header read, for a caller that already holds the validated header.
+// Whether the noise joined K_corr's diagonal, as the build decided it from the training noise the header records
+// (calc_kern_diag_noise_vec), with the header's symmetry kind standing in for the mirror the arrays hold.
+inline bool calc_has_noise_in_K_corr(const CacheInfo& cache_info) {
+    const PosteriorModelInfo& post_model_info = cache_info.post_model_info;
+    const arma::uword n_train = static_cast<arma::uword>(cache_info.n_train);
+    const arma::vec noise_var_vec = post_model_info.sig2_f_val_vec.is_empty()
+            ? arma::vec(post_model_info.sig2_f_val * arma::ones<arma::vec>(n_train))
+            : post_model_info.sig2_f_val_vec;
+    const bool is_kern_diag_unity = kernel::kernel_by_id(post_model_info.kernel_id).is_kern_diag_unity()
+            && cache_info.symmetry_kind == SymmetryKind::None;
+    return !gpflash::detail::calc_kern_diag_noise_vec(noise_var_vec, cache_info.hp_sig2_k, is_kern_diag_unity)
+                    .is_empty();
+}
+
+// load_precompute after its header read, for a caller that already holds the validated header. A non-null
+// expected_n_post_cond_obs_max_ptr refuses a file whose reserve differs from it, before the hash check, since the
+// reserve enters the hash and would otherwise be reported as an input mismatch.
 inline PosteriorContents load_precompute_after_header(
         const std::string& path,
         const CacheInfo& cache_info,
         const kernel::KernelId expected_kernel_id,
         const arma::u64* expected_input_hash_ptr,
+        const int* expected_n_post_cond_obs_max_ptr,
         const char* caller) {
     // The refusals, all off the header and before any array is read.
     if (cache_info.post_model_info.kernel_id != expected_kernel_id)
@@ -123,12 +168,30 @@ inline PosteriorContents load_precompute_after_header(
                 caller,
                 std::string("kernel mismatch (file is ") + kernel::to_kernel_name(cache_info.post_model_info.kernel_id)
                         + ", expected " + kernel::to_kernel_name(expected_kernel_id) + ")");
+    if (expected_n_post_cond_obs_max_ptr != nullptr
+        && cache_info.post_model_info.n_post_cond_obs_max != *expected_n_post_cond_obs_max_ptr)
+        throw detail::cache_error(
+                caller,
+                path + " reserves room for " + std::to_string(cache_info.post_model_info.n_post_cond_obs_max)
+                        + " observations, but PosteriorBuildOptions::n_post_cond_obs_max = "
+                        + std::to_string(*expected_n_post_cond_obs_max_ptr)
+                        + "; pass the reserve it was saved with, or build and save it again");
     if (expected_input_hash_ptr != nullptr && cache_info.post_model_info.input_hash != *expected_input_hash_ptr)
         throw detail::cache_error(caller, path + " was built from different inputs; refit and save it again");
+    // Format 1.0 kept the noise out of K_corr for every model. This build preconditions it with K where k(x, x) is not
+    // 1, which changes the posterior at the same inputs, so such a file of a noisy model would serve the old one.
+    const bool has_noise_in_K_corr = calc_has_noise_in_K_corr(cache_info);
+    if (cache_info.format_minor_version == 0 && has_noise_in_K_corr)
+        throw detail::cache_error(
+                caller,
+                path + " was written by cache format 1.0 for a model whose k(x, x) is not 1, with noise; this build "
+                        "places that noise differently, so the stored posterior is not the one it would build. Refit and "
+                        "save it again");
 
     gpflash::detail::PosteriorPrecompute post_precompute;
     post_precompute.n_dim = cache_info.n_dim;
     post_precompute.hp_sig2_k = cache_info.hp_sig2_k;
+    post_precompute.has_noise_in_K_corr = has_noise_in_K_corr;
     post_precompute.mean_model.has_constant = cache_info.has_mean_model_constant;
     // Read only where the mirror is set, which the arrays below decide.
     post_precompute.symmetry_spec.is_even_symmetry = cache_info.symmetry_kind != SymmetryKind::Odd;
@@ -146,17 +209,67 @@ inline PosteriorContents load_precompute_after_header(
 
     // The factor, at the n_train just checked, so a packed length the file disagrees with is caught before unpacking.
     if (cache_info.has_variance_data) {
-        const arma::uword n_train_uword = post_precompute.n_train;
-        // Read into the matrix's own memory and unpacked there, so the load never holds a second copy of the factor.
-        arma::mat L_Sigma_mat_lower(n_train_uword, n_train_uword, arma::fill::none);
-        detail::load_doubles_into(
-                path,
-                detail::L_Sigma_packed_name,
-                L_Sigma_mat_lower.memptr(),
-                detail::calc_n_lower_packed(n_train_uword),
-                caller);
-        detail::unpack_lower_inplace(L_Sigma_mat_lower);
-        post_precompute.L_Sigma_mat_lower = std::move(L_Sigma_mat_lower);
+        const arma::uword n_train_uword = static_cast<arma::uword>(post_precompute.n_train);
+        // Read and unpacked in the leading entries of a buffer with the build's reserve, then moved to its leading
+        // dimension, so the load holds no second copy of the factor. A corrupt reserve beyond the order BLAS can index
+        // is refused first, which also keeps n_capacity^2 inside arma::uword; one too large to allocate is refused by
+        // the allocation.
+        const arma::uword n_capacity =
+                n_train_uword + static_cast<arma::uword>(cache_info.post_model_info.n_post_cond_obs_max);
+        if (n_capacity > static_cast<arma::uword>(std::numeric_limits<arma::blas_int>::max()))
+            throw detail::cache_error(
+                    caller,
+                    path + " reserves room for " + std::to_string(cache_info.post_model_info.n_post_cond_obs_max)
+                            + " observations, beyond the largest factor BLAS can index");
+        arma::mat L_Sigma_buffer_mat;
+        try {
+            L_Sigma_buffer_mat.set_size(n_capacity, n_capacity);
+        } catch (const std::exception&) {  // std::bad_alloc, or Armadillo's refusal of the size
+            // A reserve the file states, so a refusal of this type rather than the allocation's own.
+            throw cache_error(
+                    caller,
+                    path + " reserves room for " + std::to_string(cache_info.post_model_info.n_post_cond_obs_max)
+                            + " observations, whose factor buffer of "
+                            + std::to_string(n_capacity * n_capacity * sizeof(double)) + " bytes cannot be allocated");
+        }
+        {
+            arma::mat L_Sigma_mat_lower = gpflash::detail::view_leading_entries(L_Sigma_buffer_mat, n_train_uword);
+            detail::load_doubles_into(
+                    path,
+                    detail::L_Sigma_packed_name,
+                    L_Sigma_mat_lower.memptr(),
+                    detail::calc_n_lower_packed(n_train_uword),
+                    caller);
+            detail::unpack_lower_inplace(L_Sigma_mat_lower);
+        }
+        post_precompute.L_Sigma_factor =
+                gpflash::detail::make_reserved_chol_factor_in_buffer(std::move(L_Sigma_buffer_mat), n_train_uword);
+    }
+
+    // The mean model variance's data: L_Sigma^-1 Basis as stored, and L_Zt and Sigma^-1 Basis formed from it as a
+    // build forms them.
+    if (cache_info.has_mean_model_var_data) {
+        detail::load_array(
+                path, detail::lin_sol_L_Basis_name, post_precompute.lin_sol_L_Basis_ntrain_nbasis_mat, caller);
+        const arma::mat& lin_sol_L_Basis_ntrain_nbasis_mat = post_precompute.lin_sol_L_Basis_ntrain_nbasis_mat;
+        if (lin_sol_L_Basis_ntrain_nbasis_mat.n_rows != static_cast<arma::uword>(post_precompute.n_train)
+            || lin_sol_L_Basis_ntrain_nbasis_mat.n_cols
+                    != static_cast<arma::uword>(post_precompute.mean_model.n_basis()))
+            throw detail::cache_error(
+                    caller,
+                    path + " holds a " + detail::lin_sol_L_Basis_name + " of "
+                            + std::to_string(lin_sol_L_Basis_ntrain_nbasis_mat.n_rows) + " by "
+                            + std::to_string(lin_sol_L_Basis_ntrain_nbasis_mat.n_cols) + ", not n_train by n_basis, "
+                            + std::to_string(post_precompute.n_train) + " by "
+                            + std::to_string(post_precompute.mean_model.n_basis())
+                            + "; the file's parts disagree, so it was probably truncated or hand-edited");
+        gpflash::detail::check_all_finite_vals(
+                lin_sol_L_Basis_ntrain_nbasis_mat, "PosteriorPrecompute::lin_sol_L_Basis_ntrain_nbasis_mat", caller);
+        post_precompute.L_mean_model_gram_mat_lower = mean::detail::calc_L_mean_model_gram_mat_lower(
+                lin_sol_L_Basis_ntrain_nbasis_mat, cache_info.post_model_info.mean_model_eta);
+        post_precompute.lin_sol_sigma_Basis_ntrain_nbasis_mat = lin_sol_L_Basis_ntrain_nbasis_mat;
+        gpflash::detail::solve_chol_transpose_mat_inplace(
+                post_precompute.L_Sigma_factor, post_precompute.lin_sol_sigma_Basis_ntrain_nbasis_mat);
     }
 
     // Derived rather than stored, and rebuilt because a reloaded posterior serves gradients too.
@@ -180,21 +293,28 @@ inline PosteriorContents load_precompute(
     const CacheInfo cache_info = detail::load_cache_info(path, "load_precompute");
 
     return detail::load_precompute_after_header(
-            path, cache_info, expected_kernel_id, expected_input_hash_ptr, "load_precompute");
+            path,
+            cache_info,
+            expected_kernel_id,
+            expected_input_hash_ptr,
+            /*expected_n_post_cond_obs_max_ptr=*/nullptr,
+            "load_precompute");
 }
 
-// load_precompute validates what the format can check; it cannot check the arrays against the kernel's declared
-// widths, not knowing the kernel. This does both, in that order, so a rejected file never yields a half-built
-// posterior. One form, not two: the kernel reports the id to read the file at.
+// load_precompute, then the check of the arrays against kern_fun's declared widths, which the format cannot make
+// without the kernel. Both run before anything is returned, so a rejected file never yields a half-built posterior.
+// expected_n_post_cond_obs_max_ptr, if set, is the reserve the caller asked for, refused by name where the file's
+// differs.
 inline PosteriorContents load_precompute_for_kernel(
         const kernel::KernelBase& kern_fun,
         const std::string& path,
         const char* caller,
-        const arma::u64* expected_input_hash_ptr = nullptr) {
+        const arma::u64* expected_input_hash_ptr = nullptr,
+        const int* expected_n_post_cond_obs_max_ptr = nullptr) {
     const std::lock_guard<std::mutex> cache_lock(detail::cache_mutex());
     const CacheInfo cache_info = detail::load_cache_info(path, caller);
     PosteriorContents post_contents = detail::load_precompute_after_header(
-            path, cache_info, kern_fun.kernel_id(), expected_input_hash_ptr, caller);
+            path, cache_info, kern_fun.kernel_id(), expected_input_hash_ptr, expected_n_post_cond_obs_max_ptr, caller);
     check_posterior_contents(kern_fun, post_contents, caller);
 
     return post_contents;
@@ -208,7 +328,12 @@ inline PosteriorContents load_precompute_for_file_kernel(const std::string& path
     const CacheInfo cache_info = load_cache_info(path, caller);
     const kernel::KernelBase& kern_fun = kernel::kernel_by_id(cache_info.post_model_info.kernel_id);
     PosteriorContents post_contents = load_precompute_after_header(
-            path, cache_info, kern_fun.kernel_id(), /*expected_input_hash_ptr=*/nullptr, caller);
+            path,
+            cache_info,
+            kern_fun.kernel_id(),
+            /*expected_input_hash_ptr=*/nullptr,
+            /*expected_n_post_cond_obs_max_ptr=*/nullptr,
+            caller);
     check_posterior_contents(kern_fun, post_contents, caller);
 
     return post_contents;

@@ -10,13 +10,13 @@ import gpflash
 def fit():
     rng = np.random.default_rng(0)
     X_train_mat = rng.random((30, 2))
-    f_train_vec = np.sin(3.0 * X_train_mat[:, 0]) + X_train_mat[:, 1] ** 2
+    f_val_train_vec = np.sin(3.0 * X_train_mat[:, 0]) + X_train_mat[:, 1] ** 2
     optz_opts = gpflash.OptzOptions()
     optz_opts.model_options.kernel_id = gpflash.KernelId.RatQuad
     optz_opts.use_multistart = True
     optz_opts.n_ind_optz = 3
-    gp = gpflash.GaussianProcess(optz_opts).fit(X_train_mat, f_train_vec)
-    return gp, X_train_mat, f_train_vec
+    gp = gpflash.GaussianProcess(optz_opts).fit(X_train_mat, f_val_train_vec)
+    return gp, X_train_mat, f_val_train_vec
 
 
 def test_best_local_optz_result(fit):
@@ -115,9 +115,9 @@ def test_post_model_info_matches_the_posterior_and_its_file(fit, tmp_path):
 
 
 def test_calc_default_cache_path(fit):
-    _, X_train_mat, f_train_vec = fit
+    _, X_train_mat, f_val_train_vec = fit
     train_data = gpflash.TrainingData()
     train_data.X_ndim_ntrain_mat = X_train_mat.T
-    train_data.f_train_vec = f_train_vec
+    train_data.f_val_train_vec = f_val_train_vec
     path = gpflash.calc_default_cache_path(gpflash.KernelId.RatQuad, train_data, "out")
     assert path == "out/gpflash_rat_quad_ntrain30_ndim2.h5"

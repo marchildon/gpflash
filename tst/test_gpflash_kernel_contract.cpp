@@ -8,7 +8,7 @@
 #include <string>
 
 #include "GpFlashTestSupport.hpp"
-#include "gpflash/assembly/KernelMatrix.hpp"   // build_kmat_lower_tri, for the diagonal invariant
+#include "gpflash/assembly/KernelMatrix.hpp"   // calc_kmat_lower, for the diagonal invariant
 #include "gpflash/core/Errors.hpp"             // ErrorInvalidInput, thrown by the registry
 #include "gpflash/inputs/HpVal.hpp"            // calc_hp_kern_extra_ptr
 #include "gpflash/kernels/KernelDispatch.hpp"  // kernel_by_id, to_kernel_name, parse_kernel_id
@@ -61,7 +61,7 @@ bool test_kernel_self_consistency(const KernelBase& kern_fun) {
     const arma::mat Ydot_nfeature_ntrain_mat = make_points(kNdim, kNtrain);
     const arma::vec ydot_sq_norm_vec = arma::sum(arma::square(Ydot_nfeature_ntrain_mat), 0).t();
     const arma::vec kern_diag_val_vec = kern_fun.calc_kern_diag_val_vec(ydot_sq_norm_vec, hp_kern_extra_ptr);
-    const arma::mat K_mat_lower = gpflash::detail::build_kmat_lower_tri(
+    const arma::mat K_mat_lower = gpflash::detail::calc_kmat_lower(
             kern_fun, Ydot_nfeature_ntrain_mat, hp_kern_extra_ptr, /*store_hp_grad_factors=*/false);
 
     double scalar_err = 0.0;

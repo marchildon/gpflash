@@ -1,5 +1,5 @@
 /**
- * EtaTermHpGrad.hpp -- what the nugget eta contributes to the hyperparameter gradient.
+ * EtaTermHpGrad.hpp -- what the nugget eta contributes to the MLL gradient.
  */
 #pragma once
 

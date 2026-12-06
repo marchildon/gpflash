@@ -1,6 +1,6 @@
 // Kernel-matrix assembly. What this file asserts:
 //
-//   1) K_mat_vs_brute_force   build_kmat_lower_tri's lower triangle equals a reference that scales the points,
+//   1) K_mat_vs_brute_force   calc_kmat_lower's lower triangle equals a reference that scales the points,
 //                             forms each squared distance directly, and evaluates the kernel per pair, and its
 //                             diagonal is 1
 //   2) K_mat_parallel         the same, at n_train above gpflash::PERF_OMP_MIN_N_POINT, so the OpenMP column sweep is
@@ -70,7 +70,7 @@ double max_lower_tri_err(const arma::mat& A_mat, const arma::mat& B_mat) {
     return max_err;
 }
 
-// Asserts build_kmat_lower_tri's lower triangle and unit diagonal match the reference above.
+// Asserts calc_kmat_lower's lower triangle and unit diagonal match the reference above.
 //
 // main runs this on both sides of gpflash::PERF_OMP_MIN_N_POINT, so the OpenMP column sweep is compared against the
 // serial reference rather than against itself.
@@ -85,11 +85,11 @@ bool test_kernel_matrix(
     const double* hp_kern_extra_ptr = (kern_fun.n_hp_kern_extra(n_dim) > 0) ? &hp_rho : nullptr;
 
     // The rescale every radial kernel inherits; a radial kernel reads no extras there.
-    const arma::mat Ydot_nfeature_ntrain_mat = kern_fun.calc_scaled_feature_points(
+    const arma::mat Ydot_nfeature_ntrain_mat = kern_fun.calc_scaled_feature_points_mat(
             X_ndim_ntrain_mat, arma::zeros<arma::vec>(n_dim), hp_gamma_vec, /*hp_kern_extra_vec=*/arma::vec());
     // store_hp_grad_factors = true exercises the strict-upper write, which shares a buffer with the lower
     // triangle checked below.
-    const arma::mat K_built_mat = gpflash::detail::build_kmat_lower_tri(
+    const arma::mat K_built_mat = gpflash::detail::calc_kmat_lower(
             kern_fun, Ydot_nfeature_ntrain_mat, hp_kern_extra_ptr, /*store_hp_grad_factors=*/true);
     // The scaled points must agree with a direct rescale, since everything above reads them. Written as an
     // explicit loop so the reference shares no Armadillo expression with the code under test.

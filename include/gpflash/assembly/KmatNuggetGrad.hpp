@@ -1,10 +1,11 @@
 /**
- * KmatNuggetGrad.hpp -- what the kernel matrix's nugget contributes to the hyperparameter gradient.
+ * KmatNuggetGrad.hpp -- what the kernel matrix's nugget contributes to the MLL gradient.
  *
- *   Sigma = sigma_k^2 (K + eta W) + sigma_f^2 I,   W = P P = diag(K)
+ *   Sigma = sigma_k^2 (K + eta W) + V,   W = P P: diag(K), or diag(K) + V / sigma_k^2 where K_corr holds the noise
  *
- * eta and W both depend on the kernel hyperparameters, so d(eta)/d(hp) enters the gradient weighted by tr(Psi W).
- * Neither variance hyperparameter has an eta term, P being built from diag(K) alone.
+ * eta and W both depend on the kernel hyperparameters, so d(eta)/d(hp) enters the MLL gradient weighted by tr(Psi W).
+ * Neither variance hyperparameter has an eta term where W is diag(K) alone; where K_corr holds the noise, each has one
+ * (calc_eta_term_variance_grad).
  *
  * d(diag K) arrives as an argument rather than a call back into the kernel, so the caller evaluates it once.
  */
@@ -25,10 +26,10 @@ namespace gpflash {
 namespace detail {
 
 // The d(P)/d(hp) part of d(eta)/d(hp), which exists because K_corr = P^-1 K P^-1 carries P on both sides.
-// With p_i = sqrt(K_ii) the entries of diag(P), and dln_p(i, l) the log-scale derivative held in
+// With p_i = sqrt(W_ii) the entries of diag(P), and dln_p(i, l) the log-scale derivative held in
 // d_ln_precon_scale_d_hp_ntrain_nhp_mat:
 //
-//   dln_p(i, l)          = d(ln p_i)/d(hp_l) = d(K_ii)/d(hp_l) / (2 K_ii)   <- 2 from the square root
+//   dln_p(i, l)          = d(ln p_i)/d(hp_l) = d(W_ii)/d(hp_l) / (2 W_ii)   <- 2 from the square root
 //   d(K_corr_ij)/d(hp_l) = d(K_ij)/d(hp_l) / (p_i p_j) - K_corr_ij [dln_p(i, l) + dln_p(j, l)]
 //
 // The first term is the pair contraction the caller already runs, leaving the second. Over the active row i*,
@@ -36,14 +37,16 @@ namespace detail {
 //
 //   -sum_{j != i*} |K_corr_{i* j}| dln_p(j, l) - (bound - 1) dln_p(i*, l)
 //
-// P = I (is_identity) makes the term zero: W is the identity and d(ln p)/d(hp) vanishes. An active row of -1, set
+// P = I (is_identity) makes the term zero: W is the identity and d(ln p)/d(hp) vanishes. An empty derivative makes it
+// zero too: a unit diagonal whose P holds only noise, which no kernel hyperparameter moves. An active row of -1, set
 // by a single point or by the trace bound, makes it zero too: the bound does not move, and there is no row to read.
-inline arma::vec calc_eta_precon_scale_grad(
-        const arma::mat& d_kern_diag_d_hp_ntrain_nhp_mat, const EtaTerms& kmat_eta_terms, const int n_hp) {
-    if (kmat_eta_terms.precon_scales.is_identity() || kmat_eta_terms.idx_M_precon_max_abs_row_sum < 0)
+inline arma::vec calc_eta_precon_scale_grad_vec(
+        const arma::mat& d_w_diag_d_hp_ntrain_nhp_mat, const EtaTerms& kmat_eta_terms, const int n_hp) {
+    if (kmat_eta_terms.precon_scales.is_identity() || kmat_eta_terms.idx_M_precon_max_abs_row_sum < 0
+        || d_w_diag_d_hp_ntrain_nhp_mat.is_empty())
         return arma::vec(n_hp, arma::fill::zeros);
 
-    arma::mat d_ln_precon_scale_d_hp_ntrain_nhp_mat = d_kern_diag_d_hp_ntrain_nhp_mat;
+    arma::mat d_ln_precon_scale_d_hp_ntrain_nhp_mat = d_w_diag_d_hp_ntrain_nhp_mat;
     d_ln_precon_scale_d_hp_ntrain_nhp_mat.each_col() /= 2.0 * kmat_eta_terms.precon_scales.M_diag_vec;
 
     // Already zero at the active row, where the bound's sum does not run.
@@ -56,8 +59,8 @@ inline arma::vec calc_eta_precon_scale_grad(
 }
 
 // Applicability: the d(P) term needs d(diag K) for every block it differentiates, so the check below rejects a
-// varying diagonal with extras whose derivative the caller did not supply. It throws rather than failing to
-// compile, the kernel being a value.
+// varying diagonal with extras whose derivative the caller did not supply. The check runs at run time because the
+// kernel is a run-time object, not a template parameter.
 //
 // eta sums |K_corr| over the active row, so its derivative is that row's sign-weighted entry derivatives,
 // scaled by trace_psi_w / (kmat_eta_terms.cond_max - 1). active_row_kern_common_rdot_vec is that row's c^(rdot),
@@ -80,9 +83,10 @@ inline EtaTermHpGrad calc_eta_term_hp_grad(
     const int n_hp_kern_extra = kern_fun.n_hp_kern_extra(n_dim);
     const bool has_symmetry = symmetry_spec.is_on();
     // Whether P was the identity, answered by the scales assembly produced rather than by the kernel: a symmetry
-    // sum varies the diagonal whatever its base kernel reports.
+    // sum or noise in K_corr forces a P whatever the base kernel reports.
     const bool is_precon_identity = kmat_eta_terms.precon_scales.is_identity();
-    if (!is_precon_identity && n_hp_kern_extra > 0 && d_kern_diag_d_hp_kern_extra_ntrain_nextra_mat.is_empty())
+    if (!is_precon_identity && n_hp_kern_extra > 0 && d_kern_diag_d_hp_kern_extra_ntrain_nextra_mat.is_empty()
+        && !kern_fun.is_kern_diag_unity())
         throw ErrorNotImplemented(
                 std::string("gpflash::detail::calc_eta_term_hp_grad: ") + kern_fun.kernel_name()
                 + " has a varying diagonal and extra hyperparameters, and d(diag K)/d(hp_kern_extra) is "
@@ -143,9 +147,10 @@ inline EtaTermHpGrad calc_eta_term_hp_grad(
     };
     add_eta_gradient_for_idx_b_range(0, idx_K_corr_max_abs_row_sum);
     add_eta_gradient_for_idx_b_range(idx_K_corr_max_abs_row_sum + 1, n_train);
-    d_eta_d_hp_gamma_vec += calc_eta_precon_scale_grad(d_kern_diag_d_hp_gamma_ntrain_ndim_mat, kmat_eta_terms, n_dim);
+    d_eta_d_hp_gamma_vec +=
+            calc_eta_precon_scale_grad_vec(d_kern_diag_d_hp_gamma_ntrain_ndim_mat, kmat_eta_terms, n_dim);
     if (!d_kern_diag_d_hp_kern_extra_ntrain_nextra_mat.is_empty())
-        d_eta_d_hp_kern_extra_vec += calc_eta_precon_scale_grad(
+        d_eta_d_hp_kern_extra_vec += calc_eta_precon_scale_grad_vec(
                 d_kern_diag_d_hp_kern_extra_ntrain_nextra_mat, kmat_eta_terms, n_hp_kern_extra);
 
     const double eta_grad_scale = trace_psi_w / (kmat_eta_terms.cond_max - 1.0);
@@ -154,6 +159,36 @@ inline EtaTermHpGrad calc_eta_term_hp_grad(
 
     GPFLASH_CHECK(check_eta_term_hp_grad(eta_term_hp_grad, "calc_eta_term_hp_grad"));
     return eta_term_hp_grad;
+}
+
+// The eta terms of the variances where K_corr holds the noise. K is fixed, so eta moves only through P, by the noise on
+// K's diagonal, s = V / sigma_k^2, in W = diag(K) + s:
+//
+//   d(s)/d(sigma_k^2) = -s / sigma_k^2,   d(s)/d(sigma_f^2) = 1 / sigma_k^2
+//   d(MLL)/d(alpha) gains sigma_k^2 tr(Psi W) d(eta)/d(alpha)
+struct EtaTermVarianceGrad {
+    double d_mll_d_hp_sig2_k = 0.0;
+    double d_mll_d_hp_sig2_f_val = 0.0;
+};
+
+inline EtaTermVarianceGrad calc_eta_term_variance_grad(
+        const EtaTerms& kmat_eta_terms,
+        const arma::vec& noise_var_vec,
+        const double hp_sig2_k,
+        const double trace_psi_w) {
+    arma::mat d_w_diag_d_variance_ntrain_2_mat(noise_var_vec.n_elem, 2);
+    d_w_diag_d_variance_ntrain_2_mat.col(0) = -noise_var_vec / (hp_sig2_k * hp_sig2_k);
+    d_w_diag_d_variance_ntrain_2_mat.col(1).fill(1.0 / hp_sig2_k);
+
+    const arma::vec d_eta_d_variance_vec =
+            calc_eta_precon_scale_grad_vec(d_w_diag_d_variance_ntrain_2_mat, kmat_eta_terms, 2)
+            / (kmat_eta_terms.cond_max - 1.0);
+    const double eta_grad_scale = hp_sig2_k * trace_psi_w;
+
+    EtaTermVarianceGrad eta_term_variance_grad;
+    eta_term_variance_grad.d_mll_d_hp_sig2_k = eta_grad_scale * d_eta_d_variance_vec(0);
+    eta_term_variance_grad.d_mll_d_hp_sig2_f_val = eta_grad_scale * d_eta_d_variance_vec(1);
+    return eta_term_variance_grad;
 }
 
 }  // namespace detail

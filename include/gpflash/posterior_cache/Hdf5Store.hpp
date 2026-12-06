@@ -4,7 +4,7 @@
  *
  * Armadillo does the I/O, and prints nothing on failure, so a bad file surfaces as an exception rather than an
  * HDF5 error dump. Added on top: exceptions naming the array and file, an existence probe, a read straight into
- * caller memory, an atomic replace, and strings as byte arrays.
+ * caller memory, a packed write straight from caller memory, an atomic replace, and strings as byte arrays.
  *
  * HDF5 is linked without --enable-threadsafe, so its global state makes two simultaneous calls unsafe even to
  * different files. The cache's entry points (PosteriorCache.hpp) therefore each hold cache_mutex for their whole call;
@@ -13,11 +13,9 @@
 #pragma once
 
 // Armadillo includes <hdf5.h> itself, after selecting the HDF5 API version it was written against; an earlier
-// include of <hdf5.h> would fix the version before it could. has_array and load_doubles_into call HDF5 through it.
+// include of <hdf5.h> would fix the version before it could. has_array, load_doubles_into, save_lower_packed_from and
+// the open-file helpers call HDF5 through it.
 #include <armadillo>
-#if !defined(ARMA_USE_HDF5)
-#error "The posterior cache requires ARMA_USE_HDF5 (linking GpFlash::GpFlash defines it)"
-#endif
 
 #include <algorithm>  // std::find
 #include <cstdio>     // std::rename, std::remove
@@ -27,7 +25,14 @@
 #include <vector>  // list_open_files
 
 #include "gpflash/core/Errors.hpp"    // ErrorInvalidInput, which cache_error returns
-#include "gpflash/core/Platform.hpp"  // GPFLASH_RENAME_REPLACES_EXISTING
+#include "gpflash/core/Platform.hpp"  // GPFLASH_HAVE_POSTERIOR_CACHE, GPFLASH_RENAME_REPLACES_EXISTING
+
+#if !GPFLASH_HAVE_POSTERIOR_CACHE
+#error "The posterior cache is left out of this build (GPFLASH_HAVE_POSTERIOR_CACHE is 0)"
+#endif
+#if !defined(ARMA_USE_HDF5)
+#error "The posterior cache needs ARMA_USE_HDF5, set by GpFlash::GpFlash; GPFLASH_HAVE_POSTERIOR_CACHE=0 omits it"
+#endif
 
 // A write that fails part way, as on a full disk, also fails to close, and HDF5 keeps the file open. From HDF5 1.12 a
 // second close releases it; on 1.10 that crashes, as does HDF5's own cleanup when the process exits.
@@ -86,6 +91,52 @@ template <class ArrayT>
 inline void load_array(const std::string& path, const char* array_name, ArrayT& array_out, const char* caller) {
     if (!array_out.load(arma::hdf5_name(path, array_name), arma::hdf5_binary))
         throw cache_error(caller, std::string("cannot read ") + array_name + " from " + path);
+}
+
+// The lower triangle, diagonal included, of the (n_row, n_row) leading block of a column-major buffer of n_buffer_row
+// rows, appended as one dataset packed column by column. Each column's part is written from where it lies, so
+// no packed copy is formed. The dataset is the (1, n_row (n_row + 1) / 2) one Armadillo writes for a vector, so a
+// file reads the same whichever wrote it.
+inline void save_lower_packed_from(
+        const std::string& path,
+        const char* array_name,
+        const double* src_ptr,
+        const arma::uword n_row,
+        const arma::uword n_buffer_row,
+        const char* caller) {
+    const arma::hdf5_misc::hdf5_suspend_printing_errors quiet_hdf5;
+    const hsize_t dims[2] = {1, static_cast<hsize_t>(n_row) * (n_row + 1) / 2};
+    // Each handle opens only if the one before it did, and every opened handle is closed before anything throws.
+    const hid_t file_id = H5Fopen(path.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+    const hid_t file_space_id = (file_id >= 0) ? H5Screate_simple(2, dims, nullptr) : -1;
+    const hid_t dataset_id = (file_space_id >= 0)
+            ? H5Dcreate2(file_id, array_name, H5T_NATIVE_DOUBLE, file_space_id, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT)
+            : -1;
+    bool is_written = dataset_id >= 0;
+    hsize_t i_packed = 0;  // where column i_col starts in the dataset
+    for (arma::uword i_col = 0; is_written && i_col < n_row; ++i_col) {
+        const hsize_t n_col_elem = n_row - i_col;
+        const hsize_t start[2] = {0, i_packed};
+        const hsize_t count[2] = {1, n_col_elem};
+        const hid_t mem_space_id = H5Screate_simple(1, &n_col_elem, nullptr);
+        is_written = mem_space_id >= 0
+                && H5Sselect_hyperslab(file_space_id, H5S_SELECT_SET, start, nullptr, count, nullptr) >= 0
+                && H5Dwrite(
+                           dataset_id,
+                           H5T_NATIVE_DOUBLE,
+                           mem_space_id,
+                           file_space_id,
+                           H5P_DEFAULT,
+                           src_ptr + i_col * n_buffer_row + i_col)
+                        >= 0;
+        if (mem_space_id >= 0) H5Sclose(mem_space_id);
+        i_packed += n_col_elem;
+    }
+    if (dataset_id >= 0) H5Dclose(dataset_id);
+    if (file_space_id >= 0) H5Sclose(file_space_id);
+    if (file_id >= 0) H5Fclose(file_id);
+
+    if (!is_written) throw cache_error(caller, std::string("cannot write ") + array_name + " to " + path);
 }
 
 // Armadillo offers no existence query, so this asks HDF5 directly: one file open whatever the array's size,
@@ -148,12 +199,20 @@ inline std::vector<hid_t> list_open_files() {
     return file_id_vec;
 }
 
+// The files open now that were not in open_before_vec. Armadillo closes its file after every array but ignores a failed
+// close, which leaves the file open, so a file listed here after a write means the write did not reach the disk.
+inline std::vector<hid_t> list_files_opened_since(const std::vector<hid_t>& open_before_vec) {
+    std::vector<hid_t> opened_since_vec;
+    for (const hid_t file_id : list_open_files())
+        if (std::find(open_before_vec.begin(), open_before_vec.end(), file_id) == open_before_vec.end())
+            opened_since_vec.push_back(file_id);
+    return opened_since_vec;
+}
+
 // By handle alone: asking a file left open by a failed write even for its name can crash.
 inline void close_files_opened_since(const std::vector<hid_t>& open_before_vec) {
     const arma::hdf5_misc::hdf5_suspend_printing_errors quiet_hdf5;
-    for (const hid_t file_id : list_open_files())
-        if (std::find(open_before_vec.begin(), open_before_vec.end(), file_id) == open_before_vec.end())
-            H5Fclose(file_id);
+    for (const hid_t file_id : list_files_opened_since(open_before_vec)) H5Fclose(file_id);
 }
 
 // A string, stored as bytes. Absent and empty are the same state: an empty string writes nothing, and a

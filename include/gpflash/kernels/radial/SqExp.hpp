@@ -4,8 +4,9 @@
 #include <cmath>    // std::exp
 #include <cstddef>  // std::ptrdiff_t
 
-#include "gpflash/core/Platform.hpp"                // GPFLASH_RESTRICT
+#include "gpflash/core/Platform.hpp"                // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD, GPFLASH_SIMD_CLONES
 #include "gpflash/kernels/radial/KernelRadial.hpp"  // KernelRadial
+#include "gpflash/linear_algebra/VectorMath.hpp"    // fill_exp
 
 namespace gpflash {
 namespace kernel {
@@ -21,8 +22,7 @@ class SqExp final : public KernelRadial {
             double* GPFLASH_RESTRICT rdot_sq_norm_ptr,
             const std::ptrdiff_t n_elem,
             const double* /*hp_kern_extra_ptr*/) const override {
-        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem)
-            rdot_sq_norm_ptr[i_elem] = calc_kern_common_k(rdot_sq_norm_ptr[i_elem]);
+        fill_kern_common_k(rdot_sq_norm_ptr, n_elem, rdot_sq_norm_ptr);
     }
 
     void calc_kern_val_and_common_rdot_inplace(
@@ -30,11 +30,10 @@ class SqExp final : public KernelRadial {
             const std::ptrdiff_t n_elem,
             const double* /*hp_kern_extra_ptr*/,
             double* GPFLASH_RESTRICT kern_common_rdot_ptr_out) const override {
-        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) {
-            const double kern_common_k = calc_kern_common_k(rdot_sq_norm_ptr[i_elem]);
-            rdot_sq_norm_ptr[i_elem] = kern_common_k;
-            kern_common_rdot_ptr_out[i_elem] = kern_static_rdot * kern_common_k;
-        }
+        fill_kern_common_k(rdot_sq_norm_ptr, n_elem, rdot_sq_norm_ptr);
+        GPFLASH_OMP_SIMD
+        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem)
+            kern_common_rdot_ptr_out[i_elem] = KERN_STATIC_RDOT * rdot_sq_norm_ptr[i_elem];
     }
 
     // The two functions below have no production caller; the unit tests use them to check the products above.
@@ -49,10 +48,16 @@ class SqExp final : public KernelRadial {
     }
 
    private:
-    // k = exp(-0.5 ||rdot_vec||^2), which is c^(k).
-    static double calc_kern_common_k(const double rdot_sq_norm) { return std::exp(-0.5 * rdot_sq_norm); }
+    // k = c^(k) = exp(-0.5 ||rdot_vec||^2) for n_elem entries, the exponentials as one array, in place or not.
+    GPFLASH_SIMD_CLONES static void fill_kern_common_k(
+            const double* rdot_sq_norm_ptr, const std::ptrdiff_t n_elem, double* kern_common_k_ptr) {
+        GPFLASH_OMP_SIMD
+        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem)
+            kern_common_k_ptr[i_elem] = -0.5 * rdot_sq_norm_ptr[i_elem];
+        detail::fill_exp(kern_common_k_ptr, n_elem, kern_common_k_ptr);
+    }
 
-    static constexpr double kern_static_rdot = -1.0;  // s^(rdot), the same for every pair
+    static constexpr double KERN_STATIC_RDOT = -1.0;  // s^(rdot), the same for every pair
 };
 
 }  // namespace kernel

@@ -45,8 +45,8 @@ class KernelBase {
     // constant or grows with the dimension, so n_hp_kern_extra(1) == 0 means "none at all".
     virtual int n_hp_kern_extra(int /*n_dim_input*/) const { return 0; }
 
-    // Whether k(x, x) == 1 for every point, which makes K a correlation matrix and lets assembly's Gershgorin
-    // bound hold. A varying diagonal returns false and overrides both diagonal methods below.
+    // Whether k(x, x) == 1 for every point, so K is a correlation matrix and assembly skips the scaling to a unit
+    // diagonal. A kernel returning false overrides the three diagonal-derivative defaults below.
     virtual bool is_kern_diag_unity() const = 0;
     // Whether k(x, y) depends on x - y alone, so the points can be measured from any origin.
     virtual bool is_stationary() const { return false; }
@@ -57,7 +57,7 @@ class KernelBase {
     // The input dimension behind a feature count. The identity unless the kernel maps its points.
     virtual int calc_n_dim_input(const int n_feature) const { return n_feature; }
 
-    // Where a fit of this kernel should start and sample; an unset OptzSeeding asks for the shared heuristic.
+    // Where a fit of this kernel should start and sample; an unset OptzSeeding asks for the shared default start.
     virtual OptzSeeding calc_optz_seeding(const arma::mat& /*X_ndim_ntrain_mat*/) const { return OptzSeeding(); }
 
     // ── The points the kernel is evaluated on ─────────────────────────────────
@@ -77,7 +77,7 @@ class KernelBase {
 
     // Y: the centered points in the kernel's own space, unscaled, or empty where the kernel runs no map -- which is
     // what callers test. These defaults run no map, so Ydot = Xdot = hp_gamma .* (X - x_center).
-    virtual arma::mat calc_feature_points(
+    virtual arma::mat calc_feature_points_mat(
             const arma::mat& /*X_ndim_npoint_mat*/,
             const arma::vec& /*x_center_vec*/,
             const arma::vec& /*hp_gamma_vec*/,
@@ -86,7 +86,7 @@ class KernelBase {
     }
 
     // Ydot: those points scaled by their own space's length scales, which every kernel value is computed from.
-    virtual arma::mat calc_scaled_feature_points(
+    virtual arma::mat calc_scaled_feature_points_mat(
             const arma::mat& X_ndim_npoint_mat,
             const arma::vec& x_center_vec,
             const arma::vec& hp_gamma_vec,
@@ -119,15 +119,6 @@ class KernelBase {
     // The family decides what that scalar is: the scaled squared distance for a stationary kernel, the Gram
     // cross term for a non-stationary one.
 
-    // Training against query points, an (n_train, n_post) buffer in one call. Sized here, so a caller passes an
-    // empty matrix.
-    virtual void fill_kern_input_post_mat(
-            const arma::mat& Ydot_nfeature_ntrain_mat,
-            const arma::vec& ydot_train_sq_norm_vec,
-            const arma::mat& Ydot_nfeature_npost_mat,
-            const arma::vec& ydot_post_sq_norm_vec,
-            arma::mat& kern_input_ntrain_npost_mat_out) const = 0;
-
     // A contiguous run of pairs sharing one of their two points: the training points against one query.
     // sq_norm_shared is that one point's norm, the same for every entry.
     //
@@ -136,16 +127,16 @@ class KernelBase {
             double* kern_input_ptr, int n_elem, const double* sq_norm_ptr, double sq_norm_shared) const = 0;
 
     // ── From that scalar to the kernel value ──────────────────────────────────
-    // Two methods, one per caller: an evaluation without a gradient wants the values alone and writes one array,
-    // the gradient path wants c^(rdot) with them and writes two. Both count in std::ptrdiff_t, not int: the batch
-    // posterior hands them a whole (n_train, n_post) block at once, and that product leaves int within reach.
+    // Two methods, one per caller: the values alone where no gradient follows, the values and c^(rdot) for an MLL or
+    // posterior gradient. Both count in std::ptrdiff_t, not int: the batch posterior hands them a whole
+    // (n_train, n_post) block at once, and that product can exceed int.
 
     // kern_input_ptr memory: IN: the kernel's input scalar, OUT: kernel values
     virtual void calc_kern_val_inplace(
             double* kern_input_ptr, std::ptrdiff_t n_elem, const double* hp_kern_extra_ptr) const = 0;
 
     // The same, also writing c^(rdot), the per-pair factor every derivative of k carries. It falls out of the
-    // value, so a gradient costs no second kernel evaluation.
+    // value, so an MLL or posterior gradient costs no second kernel evaluation.
     //
     // kern_input_ptr memory: IN: the kernel's input scalar, OUT: kernel values
     virtual void calc_kern_val_and_common_rdot_inplace(
@@ -173,7 +164,7 @@ class KernelBase {
     virtual arma::vec calc_kern_diag_val_vec(
             const arma::vec& ydot_sq_norm_vec, const double* hp_kern_extra_ptr) const = 0;
 
-    // ── The hyperparameter gradient ───────────────────────────────────────────
+    // ── The MLL gradient ──────────────────────────────────────────────────────
     // Accumulates sum_row_a into the running sums, for point idx_a against the contiguous range
     // [idx_b_begin, idx_b_end). A_ptr holds the caller's adjoint with c^(rdot) already folded in, entry zero at
     // idx_b_begin. d_mll_d_hp_kern_extra_ptr is null to skip the extras.
@@ -205,7 +196,7 @@ class KernelBase {
     }
 
     // The same for the kernel's own extras, whose derivative is not the family's chain rule. A kernel declaring
-    // extras and not overriding this throws on its first gradient evaluation.
+    // extras and not overriding this throws on its first MLL gradient evaluation.
     virtual void add_hp_kern_extra_gradient_contribution(
             const HpGradInputs& /*hp_grad_inputs*/,
             int /*idx_a*/,
@@ -244,20 +235,19 @@ class KernelBase {
     }
 
     // ── The posterior input-space gradient ────────────────────────────────────
-    // q^T H^(r), the factor the posterior mean and variance gradients share. The caller passes its own q, so one
-    // method serves both; the batch form also applies the model_scale it is given.
-    virtual arma::vec calc_d_kern_sum_d_x_post(
+    // q^T H^(r), the factor the posterior mean and variance gradients share (PosteriorGrad.hpp). The caller passes q_mu
+    // or q_sigma and applies the leading factor: sigma_k^2 for the mean, -2 sigma_k^4 for the variance.
+    virtual arma::vec calc_kern_q_Hr_prod_vec(
             const arma::mat& Ydot_ntrain_nfeature_mat,
             const arma::vec& ydot_post_vec,
             const arma::vec& hp_gamma_vec,
             const arma::vec& q_vec) const = 0;
 
-    virtual arma::mat calc_d_kern_sum_d_x_post_batch(
+    virtual arma::mat calc_kern_q_Hr_prod_mat(
             const arma::mat& Ydot_nfeature_npost_mat,
             const arma::mat& q_ydot_sum_nfeature_npost_mat,
             const arma::rowvec& q_sum_row,
-            const arma::vec& hp_gamma_vec,
-            double model_scale) const = 0;
+            const arma::vec& hp_gamma_vec) const = 0;
 
     // ── The prior variance term of the posterior variance gradient ────────────
     //     variance(x')       = sigma_k^2 ( k(x', x') - sigma_k^2 ||L_Sigma^-1 k_*||^2 )
@@ -265,20 +255,20 @@ class KernelBase {
     //
     // These two return d(k(x', x'))/d(x'), the first term without its sigma_k^2, empty where the diagonal is
     // constant so the caller skips it.
-    virtual arma::vec calc_d_kern_diag_val_d_x_post(
+    virtual arma::vec calc_d_kern_diag_val_d_x_post_vec(
             const arma::vec& /*ydot_post_vec*/,
             const arma::vec& /*hp_gamma_vec*/,
             const double* /*hp_kern_extra_ptr*/) const {
-        if (!is_kern_diag_unity()) throw_varying_diag_not_implemented("calc_d_kern_diag_val_d_x_post");
+        if (!is_kern_diag_unity()) throw_varying_diag_not_implemented("calc_d_kern_diag_val_d_x_post_vec");
 
         return arma::vec{};
     }
 
-    virtual arma::mat calc_d_kern_diag_val_d_x_post_batch(
+    virtual arma::mat calc_d_kern_diag_val_d_x_post_mat(
             const arma::mat& /*Ydot_nfeature_npost_mat*/,
             const arma::vec& /*hp_gamma_vec*/,
             const double* /*hp_kern_extra_ptr*/) const {
-        if (!is_kern_diag_unity()) throw_varying_diag_not_implemented("calc_d_kern_diag_val_d_x_post_batch");
+        if (!is_kern_diag_unity()) throw_varying_diag_not_implemented("calc_d_kern_diag_val_d_x_post_mat");
 
         return arma::mat{};
     }

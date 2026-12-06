@@ -11,9 +11,16 @@ a built posterior to a file so a later run can load it and skip the factorizatio
   center subtracted from them, the solved residual behind the posterior mean, and a symmetry model's mirror and
   parity;
 - optionally the lower triangle of the Cholesky factor, which the variance needs and which dominates the file's
-  size. A posterior loaded from a mean-only file serves the mean and throws if asked for a variance;
-- a record of the fit: its kernel, input hash and MLL, the noise variance, `cond_max` and both `EigMaxUbMethod`
-  choices. The record never enters a query; `print_cache_info` reports it, and a re-save keeps it;
+  size. A posterior loaded from a mean-only file serves the mean and throws if asked for a variance. With the factor
+  and mean model weights, also `L_Sigma^-1 Basis`, `n_train` by `n_basis`, which the mean model variance
+  (`PosteriorOptions::include_mean_model_var`) reads; the load forms the factor of the weights' Gram matrix from it.
+  A file of format 1.0, or one saved again from such a file, lacks it, and `CacheInfo::has_mean_model_var_data` says
+  which;
+- a record of the fit: its kernel, input hash and MLL, the noise variance (or the per-point variances, when those
+  were given), `cond_max`, both `EigMaxUbMethod` choices and the kernel and mean model nuggets they sized, and
+  `n_post_cond_obs_max`, which a file of format 1.0 lacks and reads as 0. The mean and variance never read the
+  record; the joint posterior reads `cond_max`, a load reads the noise record and the reserve, and conditioning reads
+  the kernel nugget and the noise. `print_cache_info` reports it, and a re-save keeps it;
 - an optional free-text `note`, for recording where the training data came from. The data itself is not stored.
 
 The format is HDF5: a small header and one named array per quantity. `CacheLayout.hpp` defines the names and the
@@ -24,7 +31,7 @@ names a file after the kernel and the training set's shape.
 ## Matching a file to a fit
 
 Each file carries a hash of everything the factorization depends on: the arguments of `calc_input_hash` in
-`CacheInputHash.hpp`, which the note is not among. A loader holding the fit's inputs recomputes the hash and refuses
+`CacheInputHash.hpp` and, when positive, `n_post_cond_obs_max`. The note is not among them. A loader holding the fit's inputs recomputes the hash and refuses
 the file if it differs.
 
 The hash catches accidental staleness, not a crafted collision. It is taken over in-memory bytes, so a verified load
@@ -34,8 +41,8 @@ machines.
 ## Using a cache
 
 The package `README.md` shows the calls. `load_posterior(path)` checks the file is a valid GpFlash cache.
-`load_posterior_verified(path, train_data, hp_val_struct, model_opts)` also checks it came from these inputs; prefer
-it whenever they are in hand. A prediction-only build has `load_posterior` alone. To replace a file, save over it.
+`load_posterior_verified(path, train_data, hp_val_struct, model_opts, post_build_opts)` also checks it came from these
+inputs, including a positive `n_post_cond_obs_max`; prefer it whenever they are in hand. A prediction-only build has `load_posterior` alone. To replace a file, save over it.
 The format layer itself is `save_precompute` and `load_precompute` in `PosteriorCache.hpp`.
 
 HDF5 is linked without thread safety, so the cache calls hold one process-wide lock for their whole run: two threads
@@ -47,25 +54,45 @@ the caller's own HDF5 use must not overlap them.
 Reading never creates, modifies or removes a file. A read raises `ErrorInvalidInput` when:
 
 - the file is missing or unreadable;
-- another format version, or another kernel, wrote it;
+- its format version is one this build does not read (see [Format versions](#format-versions)), or another kernel
+  wrote it;
 - a stored value is impossible, such as a non-finite likelihood or a non-positive count;
 - the stored parts disagree with one another;
-- the inputs were supplied and their hash does not match the stored one.
+- the inputs were supplied and their hash does not match the stored one, or the reserve asked for,
+  `PosteriorBuildOptions::n_post_cond_obs_max`, differs from the one the file was saved with;
+- it is of format 1.0 and its model has noise and a `k(x, x)` that is not 1 (a symmetry model, `Linear` or
+  `Quadratic`). Format 1.1 preconditions that noise with `K`, which changes the factor at the same inputs, so such a
+  file would serve another posterior than this build makes. Refit and save it again. Format 1.0 files of every other
+  model hold the factor this build makes, and load.
 
-`peek_info` reads the header alone, so it raises only for a missing or unreadable file, another format version, or
-an impossible stored value.
+`peek_info` reads the header alone, so it raises only for a missing or unreadable file, a format version it does not
+read, or an impossible stored value.
 
 A write raises `ErrorInvalidInput` when the destination holds a file that is not a GpFlash cache (checked before
 anything is written), when the header would fail a load's checks, or when a write or the final rename fails. It
 writes to a temporary beside the destination and renames it over, so a failed save leaves any previous file intact
 and removes its temporary; nothing else is ever removed.
 
-## Changing the format
+## Format versions
 
-A file records its format version, and a reader accepts only its own, so there is no compatibility in either
-direction. The version is read before anything else, so another version's file is refused by name whatever else
-changed. A refusal costs one refit, far cheaper than misreading a file.
+A file records its format version as major.minor.
 
-Bump the version for any change to what a file stores or what a stored value means, including a numerics change that
-makes the stored factor differ at the same inputs. That case is easy to miss: the file still loads, and serves wrong
-variances. When unsure, bump.
+- A build loads a file whose major version equals its own and whose minor version is no higher than its own. A header
+  slot the file does not have is read as 0.
+- It refuses any other file, naming both versions, before reading anything else. It also refuses an older file whose
+  stored factor it would not make, such as a 1.0 file of a noisy model whose `k(x, x)` is not 1. A refusal costs one
+  refit, far cheaper than misreading a file.
+
+When changing what a file stores:
+
+- **Minor version**: for an addition a file can do without. Add a slot at the end of either header, where 0 means what
+  a file without the slot means, or an array that such a slot marks as present. Then add the new header lengths to
+  `cache_header_lengths_by_minor_version` in `CacheLayout.hpp`.
+- **Major version**, resetting the minor version to 0: for any other change. A slot or array removed, renamed or
+  reordered, a stored value given a new meaning, or numerics that make the stored factor differ at the same inputs.
+  That last case is easy to miss: the file still loads, but serves wrong variances. A minor version suffices only
+  when the loader can identify and refuse the affected older files, as 1.1 does. When unsure, bump the major version.
+
+A file of format 1.0 did not record the nuggets, so its `kmat_eta` and `mean_model_eta` read as 0, and a posterior
+loaded from it and saved again writes those zeros into the new file. For `n_train > 1`, a `kmat_eta` of 0 therefore
+means the nugget was not recorded, since a fit's own is positive there.

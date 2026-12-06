@@ -1,14 +1,14 @@
 // KernelMatrixGrad.hpp on its own. What this file asserts:
 //
-//   1) kern_diag_term      calc_kern_diag_hp_grad is zero for a unit-diagonal kernel, nonzero for Quadratic
+//   1) kern_diag_term      calc_kern_diag_hp_grad_vec is zero for a unit-diagonal kernel, nonzero for Quadratic
 //   2) kern_grad_vs_fd     the pair term plus the diagonal term equal a finite difference of <Psi, K>, in hp_gamma
 //                          and in the kernel extras
 //   3) active_row_harvest  the harvested c^(rdot) matches the strict upper triangle it was read from
 //
 // Check 2 is what pins the factor of two: the pair term covers the strict lower triangle doubled and
-// calc_kern_diag_hp_grad the diagonal, so their sum is the whole d<Psi, K>/d(hp_gamma) and any missing or
+// calc_kern_diag_hp_grad_vec the diagonal, so their sum is the whole d<Psi, K>/d(hp_gamma) and any missing or
 // duplicated half shows up against the difference. Quadratic's varying diagonal is what reaches
-// calc_kern_diag_hp_grad's nonzero branch.
+// calc_kern_diag_hp_grad_vec's nonzero branch.
 #include <armadillo>
 #include <cmath>
 #include <cstdio>
@@ -34,7 +34,7 @@ using gpflash_test::report;
 
 namespace {
 
-// The buffer the gradient reads, in the layout the pipeline hands it over in, plus the symmetric matrix its
+// The buffer the MLL gradient reads, in the layout the pipeline hands it over in, plus the symmetric matrix its
 // lower triangle stands for.
 struct GradFixture {
     arma::mat Sigma_inv_mat_lower;  // lower with diag Sigma^-1, strict upper c^(rdot)
@@ -52,7 +52,7 @@ GradFixture make_grad_fixture(
     const int n_train = static_cast<int>(X_ndim_ntrain_mat.n_cols);
     const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
     GradFixture grad_fixture;
-    grad_fixture.Sigma_inv_mat_lower = gpflash::detail::build_kmat_lower_tri(
+    grad_fixture.Sigma_inv_mat_lower = gpflash::detail::calc_kmat_lower(
             kern_fun,
             Ydot_nfeature_ntrain_mat,
             gpflash::detail::calc_hp_kern_extra_ptr(hp_kern_extra_vec),
@@ -66,7 +66,7 @@ GradFixture make_grad_fixture(
     return grad_fixture;
 }
 
-// Asserts calc_kern_diag_hp_grad returns zero for a unit-diagonal kernel and something nonzero for a
+// Asserts calc_kern_diag_hp_grad_vec returns zero for a unit-diagonal kernel and something nonzero for a
 // varying-diagonal one, at the right length either way.
 bool test_kern_diag_term(
         const gpflash::kernel::KernelBase& kern_fun, const char* name, const bool expect_contribution) {
@@ -83,7 +83,7 @@ bool test_kern_diag_term(
     const arma::vec psi_diag_vec =
             gpflash::detail::calc_psi_diag_vec(make_points(n_train, 1), grad_fixture.Sigma_inv_mat_lower);
 
-    const arma::vec kern_diag_grad_vec = gpflash::detail::calc_kern_diag_hp_grad(
+    const arma::vec kern_diag_grad_vec = gpflash::detail::calc_kern_diag_hp_grad_vec(
             kern_fun.calc_d_kern_diag_d_hp_gamma_mat(hp_grad_inputs), psi_diag_vec, n_dim);
 
     const bool contributed = arma::any(kern_diag_grad_vec != 0.0);
@@ -127,7 +127,7 @@ bool test_kern_grad_vs_fd(const gpflash::kernel::KernelBase& kern_fun, const cha
     // Every kernel with extras here has a unit diagonal, so the pair term is the whole extras gradient.
     const arma::vec& d_mll_d_hp_kern_extra_vec = kern_term_hp_grad.d_mll_d_hp_kern_extra_vec;
     arma::vec d_mll_d_hp_gamma_vec = kern_term_hp_grad.d_mll_d_hp_gamma_vec;
-    d_mll_d_hp_gamma_vec += gpflash::detail::calc_kern_diag_hp_grad(
+    d_mll_d_hp_gamma_vec += gpflash::detail::calc_kern_diag_hp_grad_vec(
             kern_fun.calc_d_kern_diag_d_hp_gamma_mat(hp_grad_inputs),
             gpflash::detail::calc_psi_diag_vec(lin_sol_vec, grad_fixture.Sigma_inv_mat_lower),
             n_dim);
@@ -135,7 +135,7 @@ bool test_kern_grad_vs_fd(const gpflash::kernel::KernelBase& kern_fun, const cha
     // <Psi, K> at shifted hyperparameters, with Psi held fixed.
     const auto calc_psi_dot_kmat = [&](const arma::vec& hp_gamma_at, const arma::vec& hp_kern_extra_at) {
         const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_at;
-        const arma::mat K_mat = gpflash::detail::build_kmat_lower_tri(
+        const arma::mat K_mat = gpflash::detail::calc_kmat_lower(
                 kern_fun,
                 Ydot_nfeature_ntrain_mat,
                 gpflash::detail::calc_hp_kern_extra_ptr(hp_kern_extra_at),

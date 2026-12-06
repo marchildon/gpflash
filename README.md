@@ -5,8 +5,8 @@
 [![Wheels](https://github.com/marchildon/gpflash/actions/workflows/wheels.yml/badge.svg)](https://github.com/marchildon/gpflash/actions/workflows/wheels.yml)
 [![arXiv](https://img.shields.io/badge/arXiv-2610.16861-b31b1b)](https://arxiv.org/abs/2610.16861)
 
-Header-only C++ Gaussian process library: marginal log-likelihood (MLL) with analytic
-hyperparameter gradients, posterior mean and variance, and hyperparameter fitting. Dense and
+Header-only C++ Gaussian process library: marginal log-likelihood (MLL) and its analytic
+gradient, posterior mean and variance, and hyperparameter fitting. Dense and
 exact — see [Assumptions and limitations](#assumptions-and-limitations).
 
 The algorithms are those of **"GpFlash: Maximizing Speed and Minimizing Memory for
@@ -26,12 +26,12 @@ n_dim = 2
 n_train = 50
 n_post = 100
 
-# Training data: n_train points, one per row, and the function's values there.
+# Training data: n_train points, one per row, and the target function's values there.
 rng = np.random.default_rng(0)
 X_train_mat = rng.random((n_train, n_dim))
-f_train_vec = np.sin(3 * X_train_mat[:, 0]) + X_train_mat[:, 1] ** 2
+f_val_train_vec = np.sin(3 * X_train_mat[:, 0]) + X_train_mat[:, 1] ** 2
 
-gp = gpflash.GaussianProcess().fit(X_train_mat, f_train_vec)  # the Matern 5/2 kernel and a constant mean
+gp = gpflash.GaussianProcess().fit(X_train_mat, f_val_train_vec)  # the Matern 5/2 kernel and a constant mean
 
 # The posterior mean and variance at n_post new points.
 X_post_mat = rng.random((n_post, n_dim))
@@ -45,7 +45,7 @@ var_post_vec = posterior_prediction.var_post_vec  # (n_post)
 ## Requirements
 
 C++14, Armadillo 9.870 or later, a BLAS/LAPACK with the standard 32-bit integer interface (Accelerate on macOS and
-OpenBLAS elsewhere by default; not an ILP64 build such as openblas64), OpenMP, HDF5 for the
+OpenBLAS elsewhere by default; not an ILP64 build such as openblas64), OpenMP, HDF5 for the optional
 [posterior cache](#posterior-caching), and [NLopt](https://github.com/stevengj/nlopt), which only the optimizer calls
 ([Two build configurations](#two-build-configurations)). Building the tests needs CMake 3.22 or later.
 [Building](#building) shows how a consumer's CMake project links the headers.
@@ -72,20 +72,20 @@ Radial kernels are functions of the scaled distance alone. An inner-product kern
 varies with the point. Adding a kernel means one header under `kernels/`, one entry in
 `GPFLASH_KERNEL_LIST` (`inputs/KernelId.hpp`), and its include in `kernels/KernelDispatch.hpp`.
 
-## Naming convention
+## Naming conventions
 
-- `n_` prefix for a count (`n_train`, `n_dim`, `n_hp`), `_vec` for a vector, `_mat` for a matrix.
-- `hp_` abbreviates hyperparameter, and marks one the fit selects by maximizing the MLL.
-- `_train` for training points and the values observed there: `X_ndim_ntrain_mat`, `f_train_vec`.
-- `_post` for posterior evaluation points and outputs: `X_ndim_npost_mat`, `mean_post_vec`.
-- A matrix's name carries its shape: `X_ndim_ntrain_mat` is `(n_dim, n_train)`, one point per column.
-- Derivatives are `d_<numerator>_d_<denominator>`: `d_mll_d_hp_gamma_vec`.
+Names say what a value is and its shape: `_vec` and `_mat` suffixes, the shape in a matrix's name
+(`X_ndim_ntrain_mat` is `(n_dim, n_train)`), `hp_` for a hyperparameter, `sig2_` for a variance, and `f_val` for
+the values of the target function. The full list is in [`NAMING_CONVENTIONS.md`](NAMING_CONVENTIONS.md).
 
 ## Model conventions
 
 ```
-Sigma = hp_sig2_k (K + eta W) + sig2_f_val I,   W = diag(K), which is I when K has a unit diagonal
+Sigma = hp_sig2_k (K + eta W) + V
 ```
+
+`W = diag(K)`, which is `I` when `K` has a unit diagonal. Where `K`'s diagonal varies or the noise differs by point,
+the noise is preconditioned with `K`: `W = diag(K) + V / hp_sig2_k`, so the nugget scales the noise too.
 
 - The prior mean is `basis(x)^T hp_beta_vec`. `ModelOptions::has_mean_model_constant` and
   `mean_model_degree_vec` choose the mean model basis `basis(x)`, defined in `mean/MeanModel.hpp`;
@@ -93,6 +93,7 @@ Sigma = hp_sig2_k (K + eta W) + sig2_f_val I,   W = diag(K), which is I when K h
   form.
 - `hp_sig2_k` is the signal variance, `sig2_f_val` the noise variance on the function
   evaluations, and `hp_sig2_f_val` the fit's estimate of `sig2_f_val` for when it is unknown.
+- `V` is the noise covariance: `sig2_f_val I`, or `diag(sig2_f_val_vec)` for noise variances known per point.
 
 The sign of `sig2_f_val` decides which variances a fit searches; every gradient is analytic:
 
@@ -104,17 +105,17 @@ The sign of `sig2_f_val` decides which variances a fit searches; every gradient 
 
 ### Addressing the ill-conditioning problem
 
-A nugget `eta` on the kernel diagonal guarantees `kappa(K + eta I) <= cond_max` (default `1e10`)
-for a unit-diagonal `K`, and so `kappa(Sigma) <= cond_max`, rather than merely improving the
-conditioning. `ModelOptions::kmat_eig_max_ub_method` picks the bound on `lambda_max` it is sized
-from. The default, Gershgorin's, reads the entries of `K`, so `eta` depends on the
-hyperparameters, and its derivative is in the gradient. The trace bound, `n_train`, is constant
-and never tighter.
+A nugget `eta` on the diagonal of `K` guarantees that the matrix factorized has a condition number of at most
+`cond_max` (default `1e10`), for every kernel, rather than merely improving the conditioning:
+`eta = eig_max_ub / (cond_max - 1)`, where `eig_max_ub` bounds the largest eigenvalue of `K` scaled to a unit
+diagonal and `ModelOptions::kmat_eig_max_ub_method` picks the bound. The default, Gershgorin's, reads the entries of
+`K`, so `eta` depends on the hyperparameters, and its derivative is in the MLL gradient. The trace bound, `n_train`,
+is constant and never tighter.
 
 This is the method of
 [Marchildon & Zingg, *Int. J. Numer. Methods Eng.* (2024), doi:10.1002/nme.7498](https://onlinelibrary.wiley.com/doi/10.1002/nme.7498)
 ([preprint](https://arxiv.org/abs/2307.05855)). A stationary `K` already has a unit diagonal;
-for a kernel whose diagonal varies, `K` is first scaled to a unit diagonal, the nugget is added
+otherwise, or where the noise differs by point, the matrix is first scaled to a unit diagonal, the nugget is added
 there, and the factor is scaled back (`preconditioning/ConditionedCholesky.hpp`).
 
 ## Usage
@@ -132,7 +133,7 @@ const int n_dim = 2, n_train = 50;
 
 gpflash::TrainingData train_data;
 train_data.X_ndim_ntrain_mat = arma::randu<arma::mat>(n_dim, n_train);  // one training point per column
-train_data.f_train_vec = arma::randu<arma::vec>(n_train);               // evaluations at those points
+train_data.f_val_train_vec = arma::randu<arma::vec>(n_train);           // values of the target function there
 train_data.sig2_f_val = 0.0;                                            // noise variance; 0 = noise-free
 ```
 
@@ -155,8 +156,15 @@ mll_result = gpflash::eval_mll(train_data, hp_val_struct, model_opts);
 ### 2. Fit the hyperparameters
 
 `select_hp_with_max_mll` maximizes the MLL with the analytic gradient, in log space, within
-box bounds. It runs one optimization by default; `OptzOptions::use_multistart` adds
-Latin-hypercube starts up to `n_ind_optz` and keeps the best.
+box bounds, in one optimization by default. `OptzOptions` also sets:
+
+- Priors: log-normal, gamma, half-Cauchy or normal, on the length scales and the variances (`hp_gamma_prior` and the
+  others). The fit then maximizes the MLL plus the log prior.
+- The start: `hp_val_init_struct` gives it, such as a previous fit's; `n_sampled_start_candidate` takes the best of
+  that many points sampled from the bounds; `use_multistart` instead runs an optimization from each of `n_ind_optz`
+  Latin-hypercube starts and keeps the best.
+- Fixed hyperparameters: `hp_sig2_k_fixed`, `hp_gamma_fixed_vec` and `hp_kern_extra_fixed_vec`.
+
 [`optimization/README.md`](include/gpflash/optimization/README.md) covers the fit in detail.
 
 ```cpp
@@ -168,12 +176,13 @@ gpflash::MllOptzResult mll_optz_result = gpflash::select_hp_with_max_mll(train_d
 
 **Noise.** `TrainingData::sig2_f_val` is read by sign, as [Model conventions](#model-conventions)
 tabulates. A negative value asks the fit to estimate the noise, returned in
-`mll_optz_result.hp_val_struct.hp_sig2_f_val`.
+`mll_optz_result.hp_val_struct.hp_sig2_f_val`. For noise variances known per point, set
+`TrainingData::sig2_f_val_vec`, one entry per training point, and leave `sig2_f_val` at 0.
 
 ### 3. Evaluate the posterior
 
 ```cpp
-// The fit's own options, so the posterior's kernel and nugget match the fit's.
+// The fit's own options, so the posterior's kernel and nuggets match the fit's.
 gpflash::GpPosterior posterior = gpflash::make_posterior_from_fit(train_data, mll_optz_result);
 
 arma::mat X_ndim_npost_mat = arma::randu<arma::mat>(n_dim, 100);  // one query point per column
@@ -183,6 +192,17 @@ gpflash::PosteriorResult posterior_result = posterior.eval(X_ndim_npost_mat);
 
 `make_posterior(train_data, hp_val_struct, model_opts)` builds one from hyperparameters held
 directly, and `fit_and_make_posterior(train_data, optz_opts)` fits and builds in one call.
+
+The posterior also offers:
+
+- `eval_joint_post(X_ndim_njoint_ngroup_cube)`, the joint posterior of each group of points, and through
+  `JointPosteriorEval::calc_d_obj_d_x_post` the gradient of a scalar function of it. Points shared by every group are
+  passed once and evaluated once.
+- `calc_sample_post_mat(X_ndim_npost_mat, n_sample, seed)`, joint samples of the target function. The same seed
+  gives the same standard normals on every platform, so the samples agree up to rounding.
+- `condition_on_observations(obs_data)`, the posterior given `m` more observations at the same hyperparameters,
+  which extends the factor in `O(n_train^2 m)` rather than factorizing again.
+  `PosteriorBuildOptions::n_post_cond_obs_max` reserves room for them.
 
 ## Posterior caching
 
@@ -202,6 +222,9 @@ auto posterior_checked = gpflash::load_posterior_verified(  // the fit's own inp
 [`posterior_cache/README.md`](include/gpflash/posterior_cache/README.md) covers what a file
 holds, what each load checks, and when a load raises.
 
+The cache is the only part that needs HDF5. A build can leave both out with CMake's `GPFLASH_USE_HDF5=OFF`, or
+`GPFLASH_HAVE_POSTERIOR_CACHE=0` without CMake.
+
 ## Assumptions and limitations
 
 Deliberate restrictions, not defects, collected here because most are invisible from the
@@ -212,7 +235,8 @@ signatures.
 - `K` positive semi-definite. Load-bearing: the conditioning guarantee rests on
   `lambda_min(K) >= 0`. Any genuine kernel satisfies it; a hand-built combination need not.
 - A positive diagonal, since the preconditioner divides by it. A kernel declaring a unit
-  diagonal (`is_kern_diag_unity`) skips the preconditioner unless a symmetry model is on;
+  diagonal (`is_kern_diag_unity`) skips the preconditioner unless a symmetry model is on or the
+  noise differs by point;
   `test_gpflash_kernel_contract` checks every kernel's declaration against its assembled diagonal.
 - A kernel with a varying diagonal and extra hyperparameters cannot be fitted: d(diag K)/d(extras)
   is implemented only for symmetry models, so its gradient raises `ErrorNotImplemented`. No current
@@ -220,22 +244,22 @@ signatures.
 
 **Model.**
 
-- The posterior variance treats `hp_beta_vec` as known, so it understates the uncertainty, more so
-  with more mean model basis functions.
+- By default the posterior variance treats `hp_beta_vec` as known, so it understates the uncertainty, more so
+  with more mean model basis functions and farther from the data. `PosteriorOptions::include_mean_model_var` adds
+  the weights' uncertainty, as universal Kriging does.
 - A mean model degree above `MEAN_MODEL_DEGREE_MAX` (`inputs/ModelOptions.hpp`), a mean model
   basis with more functions than training points, or one with a function that is zero at every
   training point, is rejected. So is a mean model basis column whose parity about the mirror plane
   differs from a symmetry model's.
-- A mean model with more than one weight is solved with the mean model nugget, sized by
+- A mean model with more than one weight is solved with a nugget on the diagonal of the weights' Gram matrix, sized by
   `cond_max` from the bound `ModelOptions::mean_model_eig_max_ub_method` picks: the trace by
   default, or Gershgorin's. Where the basis is dependent or nearly dependent at the training
   points, as when a dimension's column takes one value beside the constant, the nugget splits the
   undetermined part of the weights between the dependent functions.
 - Single scalar output.
-- Repeated training points are accepted; the nugget keeps `K` factorizable.
-- **Homoscedastic noise.** `sig2_f_val` is one scalar for every point, so genuinely varying
-  uncertainty (mixed CFD and wind-tunnel data, differing sample counts) mis-weights the fit. A
-  known per-point vector is a contained change; per-point *estimated* noise is not identifiable.
+- Repeated training points are accepted; the kernel nugget keeps `K` factorizable.
+- **An estimated noise variance is one value for every point.** Noise variances can be given per point, but
+  estimating one per point is not identifiable.
 
 **Numerics.**
 
@@ -244,14 +268,14 @@ signatures.
 - Under the Gershgorin bound, `eta` follows the row of `K` with the largest off-diagonal sum,
   so its derivative changes where that row changes. That derivative carries the factor
   `1 / (cond_max - 1)`, so at the default `cond_max` the MLL is smooth in practice.
-- With more than one mean model weight, the gradient neglects one small term. It is nonzero only
+- With more than one mean model weight, the MLL gradient neglects one small term. It is nonzero only
   because of the mean model nugget, which keeps the weights' linear system well conditioned. It
-  scales as `1 / (cond_max - 1)`, about `1e-10` of the gradient at the default `cond_max` of
+  scales as `1 / (cond_max - 1)`, about `1e-10` of the MLL gradient at the default `cond_max` of
   `1e10`, and is larger only where the mean model basis is nearly dependent at the training points.
 - One length scale per dimension is the only per-coordinate treatment; inputs are not standardized. A stationary
   kernel centers them on the training points' per-dimension median, so an offset shared by all the data costs no
   accuracy.
-- `cond_max` must lie in `(1, COND_MAX_LIMIT]` (`1e13`, `inputs/ModelOptions.hpp`); above that the nugget
+- `cond_max` must lie in `(1, COND_MAX_LIMIT]` (`1e13`, `inputs/ModelOptions.hpp`); above that the nuggets
   would change the model rather than regularize it.
 
 ## Two build configurations
@@ -318,6 +342,13 @@ target_link_libraries(app PRIVATE GpFlash::GpFlash)
 A parent project can instead `add_subdirectory` the package, which builds no tests, and link the same target.
 [Compiling the headers](#compiling-the-headers) is for a build that does not use CMake.
 
+Two options change what the target hands its consumers:
+
+| Option | Default | Off |
+|---|---|---|
+| `GPFLASH_USE_HDF5` | `ON` | leaves out the [posterior cache](#posterior-caching) and HDF5; the Python module needs it on |
+| `GPFLASH_ARMA_NO_DEBUG` | `ON` | leaves `ARMA_NO_DEBUG` to the consumer, so a Debug build keeps Armadillo's bounds checks |
+
 ## Compiling the headers
 
 Without the CMake target `GpFlash::GpFlash` ([Building](#building)), a build defines and links the following by hand.
@@ -328,10 +359,13 @@ Define, for every translation unit that includes a GpFlash header:
 |---|---|
 | `ARMA_DONT_USE_WRAPPER` | GpFlash declares the BLAS/LAPACK symbols itself and binds them to the linked library |
 | `ARMA_USE_BLAS`, `ARMA_USE_LAPACK` | Armadillo's own operations call the same library |
-| `ARMA_USE_HDF5` | selects the save path the posterior cache needs |
+| `ARMA_USE_HDF5` | the posterior cache's save path; `GPFLASH_HAVE_POSTERIOR_CACHE=0` leaves the cache out |
 | `ARMA_64BIT_WORD` | an `n_train` by `n_train` buffer passes 2^31 elements at `n_train` ~ 46,000 |
 | `ARMA_NO_DEBUG` | drops Armadillo's bounds checks; GpFlash's own checks guard what reaches its loops |
 | `GPFLASH_BLAS_SKINNY_GEMV_IS_SLOW=1` | with Accelerate only; `core/Platform.hpp` lists every probe and its default |
+
+Every translation unit of a program must define these alike: a class defined two ways in one program, such as
+`GpPosterior` with and without the cache, is undefined behavior.
 
 Leave Armadillo's hidden-argument and `noexcept` options at their defaults. The headers reject a missing define from
 the first three rows, or an Armadillo configured otherwise, at compile time (`linear_algebra/BlasLapack.hpp`,
@@ -345,10 +379,14 @@ Compile as C++14 or later with OpenMP enabled, and add:
   any file that includes a GpFlash header. The vectorized functions can differ from the scalar ones in the last bits;
   define `GPFLASH_NO_VECTOR_MATH` to keep the scalar ones everywhere.
 
+With GCC on x86-64 Linux, the kernel loops, which fits and queries both use, are compiled for x86-64, AVX2 and
+AVX-512, and the widest the CPU has is chosen when the program loads, so they need no `-march`. Define
+`GPFLASH_NO_SIMD_CLONES` for one version.
+
 Do not use `-ffast-math` or `-Ofast`: they fold `std::isfinite` to true, which disables the input validation, and
 `core/Platform.hpp` rejects them.
 
-Link BLAS, LAPACK and HDF5's C library, and NLopt when `optimization/` is included.
+Link BLAS, LAPACK, HDF5's C library when the posterior cache is built, and NLopt when `optimization/` is included.
 
 ## License
 

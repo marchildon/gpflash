@@ -1,12 +1,12 @@
 /**
- * The points and hyperparameters a hyperparameter-gradient evaluation reads, and the one function that
+ * HpGradInputs.hpp -- the points and hyperparameters an MLL gradient evaluation reads, and the one function that
  * builds them.
  *
- * Built once per gradient evaluation, then read unmodified by every thread, so every member is owned by
- * value. One definition for every kernel; a field a given kernel does not use stays empty. Read on the
- * marginal-likelihood gradient path only, never by the posterior.
+ * Built once per MLL gradient evaluation, then read unmodified by every thread. It owns every member but
+ * X_ndim_ntrain_mat_ptr, which points at the caller's training points. One definition for every kernel; a field a
+ * given kernel does not use stays empty. Read on the MLL gradient path only, never by the posterior.
  *
- * Internal. It holds derived quantities in the layout the gradient loops want, not a supported API.
+ * Internal. It holds derived quantities in the layout the MLL gradient loops want, not a supported API.
  */
 #pragma once
 
@@ -40,8 +40,7 @@ inline void check_hp_grad_inputs(const HpGradInputs& hp_grad_inputs, const char*
             "HpGradInputs::hp_gamma_vec",
             caller,
             "One hp_gamma per column of X_ntrain_ndim_mat.");
-    if (hp_grad_inputs.X_ndim_ntrain_mat_ptr == nullptr)
-        throw ErrorInvalidInput(detail::error_prefix(caller, "HpGradInputs::X_ndim_ntrain_mat_ptr") + " is null.");
+    detail::check_ptr_not_null(hp_grad_inputs.X_ndim_ntrain_mat_ptr, "HpGradInputs::X_ndim_ntrain_mat_ptr", caller);
     detail::check_mat_n_cols(
             *hp_grad_inputs.X_ndim_ntrain_mat_ptr,
             hp_grad_inputs.X_ntrain_ndim_mat.n_rows,
@@ -58,10 +57,10 @@ inline void check_hp_grad_inputs(const HpGradInputs& hp_grad_inputs, const char*
     detail::check_all_finite_vals(hp_grad_inputs.Y_ntrain_nfeature_mat, "HpGradInputs::Y_ntrain_nfeature_mat", caller);
 }
 
-// Holds X_train in both layouts, the caller's and a transpose, so a gradient loop can run over points or over
+// Holds X_train in both layouts, the caller's and a transpose, so an MLL gradient loop can run over points or over
 // dimensions at unit stride, and transposes Y_train so each feature becomes a unit-stride column. Y_train is carried
-// only where the kernel mapped its points, which calc_feature_points signals by returning empty. Nothing here depends
-// on the kernel.
+// only where the kernel mapped its points, which calc_feature_points_mat signals by returning empty. Nothing here
+// depends on the kernel.
 inline HpGradInputs make_hp_grad_inputs(
         const arma::mat& X_ndim_ntrain_mat,
         const arma::mat& Y_nfeature_ntrain_mat,

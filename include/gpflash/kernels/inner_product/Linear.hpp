@@ -1,8 +1,8 @@
 /**
  * Linear.hpp -- the inhomogeneous ARD linear kernel.
  *
- *   k_lin(x_i_vec, x_j_vec) = xdot_inner_prod + XDOT_INNER_PROD_OFFSET,   xdot_inner_prod = sum_d hp_gamma_d^2 x_id
- * x_jd
+ *   k_lin(x_i_vec, x_j_vec) = xdot_inner_prod + XDOT_INNER_PROD_OFFSET
+ *   xdot_inner_prod = sum_d hp_gamma_d^2 x_id x_jd
  *
  * so dk/d(xdot_inner_prod) is 1. KernelInnerProduct derives every gradient from those two facts. The offset gives
  * the prior line a random intercept of variance hp_sig2_k XDOT_INNER_PROD_OFFSET alongside a slope of variance

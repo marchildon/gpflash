@@ -29,11 +29,10 @@
 #include <armadillo>  // arma::mat, arma::vec, arma::rowvec
 #include <cstddef>    // std::ptrdiff_t
 
-#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD_REDUCTION
-#include "gpflash/inputs/HpVal.hpp"                  // calc_hp_kern_extra_ptr
-#include "gpflash/kernels/HpGradInputs.hpp"          // HpGradInputs
-#include "gpflash/kernels/KernelBase.hpp"            // KernelBase
-#include "gpflash/linear_algebra/InnerProducts.hpp"  // fill_inner_prod_mat
+#include "gpflash/core/Platform.hpp"         // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD_REDUCTION
+#include "gpflash/inputs/HpVal.hpp"          // calc_hp_kern_extra_ptr
+#include "gpflash/kernels/HpGradInputs.hpp"  // HpGradInputs
+#include "gpflash/kernels/KernelBase.hpp"    // KernelBase
 
 namespace gpflash {
 namespace kernel {
@@ -41,22 +40,7 @@ namespace kernel {
 class KernelInnerProduct : public KernelBase {
    public:
     // ── The scalar every inner-product kernel reads ───────────────────────────
-    // The Gram cross term dot(ydot_train_i, ydot_post_j) for every train/post pair; the norm arguments a
-    // stationary kernel needs are unused.
-    void fill_kern_input_post_mat(
-            const arma::mat& Ydot_nfeature_ntrain_mat,
-            const arma::vec& /*ydot_train_sq_norm_vec*/,
-            const arma::mat& Ydot_nfeature_npost_mat,
-            const arma::vec& /*ydot_post_sq_norm_vec*/,
-            arma::mat& kern_input_ntrain_npost_mat_out) const final {
-        detail::fill_inner_prod_mat(
-                Ydot_nfeature_ntrain_mat,
-                Ydot_nfeature_npost_mat,
-                /*scale_factor=*/1.0,
-                kern_input_ntrain_npost_mat_out);
-    }
-
-    // The single-query run form, a no-op: the input is already the inner product.
+    // A no-op: the kernel's input is the inner product itself.
     void calc_kern_input_inplace(
             double* /*kern_input_ptr*/,
             const int /*n_elem*/,
@@ -79,7 +63,7 @@ class KernelInnerProduct : public KernelBase {
             calc_kern_val_inplace(ydot_inner_prod_col_ptr, n_below, hp_kern_extra_ptr);
     }
 
-    // ── The hyperparameter gradient ───────────────────────────────────────────
+    // ── The MLL gradient ──────────────────────────────────────────────────────
     // Accumulates sum_b A_ab h^(gamma,l)_ab into d_mll_d_hp_gamma_ptr over [idx_b_begin, idx_b_end), with A_ptr
     // already carrying c^(rdot) and the inner-product h term
     //
@@ -107,7 +91,7 @@ class KernelInnerProduct : public KernelBase {
             d_mll_d_hp_gamma_ptr[i_dim] += 2.0 * hp_grad_inputs.hp_gamma_vec(i_dim) * x_dim_ptr[idx_a] * a_x_sum;
         }
 
-        // Reached only by a kernel that has hp_kern_extra, and only when the caller asks for its gradient. The
+        // Reached only by a kernel that has hp_kern_extra, and only when the caller asks for its MLL gradient. The
         // KernelBase default throws for a kernel that declares extras without defining it.
         if (d_mll_d_hp_kern_extra_ptr)
             add_hp_kern_extra_gradient_contribution(
@@ -135,7 +119,7 @@ class KernelInnerProduct : public KernelBase {
     // ── The prior variance term of the posterior variance gradient ────────────
     // d(k(x', x'))/d(x'_l) = dk/d(xdot_inner_prod) 2 hp_gamma_l xdot'_l, needed because k(x', x') moves with the
     // query point, unlike a stationary kernel's constant diagonal.
-    arma::vec calc_d_kern_diag_val_d_x_post(
+    arma::vec calc_d_kern_diag_val_d_x_post_vec(
             const arma::vec& xdot_post_vec,
             const arma::vec& hp_gamma_vec,
             const double* hp_kern_extra_ptr) const final {
@@ -146,7 +130,7 @@ class KernelInnerProduct : public KernelBase {
     }
 
     // The same for a batch of query points, (n_dim, n_post).
-    arma::mat calc_d_kern_diag_val_d_x_post_batch(
+    arma::mat calc_d_kern_diag_val_d_x_post_mat(
             const arma::mat& Xdot_ndim_npost_mat,
             const arma::vec& hp_gamma_vec,
             const double* hp_kern_extra_ptr) const final {
@@ -162,10 +146,13 @@ class KernelInnerProduct : public KernelBase {
     }
 
     // ── The posterior input-space gradient ────────────────────────────────────
-    // out[l] = d/d(x'_l) sum_i v_i k(x', x_i) = sum_i v_i dk/d(xdot_inner_prod) hp_gamma_l xdot_il. The caller folds
-    // dk/d(xdot_inner_prod) into q_i, so the sum over i is one matrix-vector product; the query point does not enter,
-    // g being linear in it.
-    arma::vec calc_d_kern_sum_d_x_post(
+    // q^T H^(r), as for a radial kernel (KernelRadial.hpp), with this family's h^(r,l):
+    //
+    //     (q^T H^(r))_l = sum_i q_i h^(r,l)_i,   h^(r,l)_i = hp_gamma_l xdot_il
+    //
+    // with c^(rdot) = dk/d(xdot_inner_prod) already folded into q, so the sum over i is one matrix-vector product. The
+    // query point does not enter, the inner product being linear in it.
+    arma::vec calc_kern_q_Hr_prod_vec(
             const arma::mat& Xdot_ntrain_ndim_mat,
             const arma::vec& /*xdot_post_vec*/,
             const arma::vec& hp_gamma_vec,
@@ -174,17 +161,15 @@ class KernelInnerProduct : public KernelBase {
     }
 
     // The same for a batch, (n_dim, n_post). Only q_xdot_sum_ndim_npost_mat = Xdot_train Q is read.
-    arma::mat calc_d_kern_sum_d_x_post_batch(
+    arma::mat calc_kern_q_Hr_prod_mat(
             const arma::mat& /*Xdot_ndim_npost_mat*/,
             const arma::mat& q_xdot_sum_ndim_npost_mat,
             const arma::rowvec& /*q_sum_row*/,
-            const arma::vec& hp_gamma_vec,
-            const double model_scale) const final {
-        arma::mat d_kern_sum_d_x_post_ndim_npost_mat = q_xdot_sum_ndim_npost_mat;
-        d_kern_sum_d_x_post_ndim_npost_mat.each_col() %= hp_gamma_vec;
-        d_kern_sum_d_x_post_ndim_npost_mat *= model_scale;
+            const arma::vec& hp_gamma_vec) const final {
+        arma::mat q_Hr_prod_ndim_npost_mat = q_xdot_sum_ndim_npost_mat;
+        q_Hr_prod_ndim_npost_mat.each_col() %= hp_gamma_vec;
 
-        return d_kern_sum_d_x_post_ndim_npost_mat;
+        return q_Hr_prod_ndim_npost_mat;
     }
 
    protected:

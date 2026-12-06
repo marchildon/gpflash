@@ -1,7 +1,7 @@
 /**
  * OptzSeeding.hpp -- where a kernel wants its hyperparameter fit to start and sample, in natural space.
  *
- * Every field unset (the default) means the shared heuristic start and the whole constraint region.
+ * Every field unset (the default) means the shared default start and the whole constraint region.
  * build_optz_region clamps whatever a kernel supplies into the constraint region.
  */
 #pragma once

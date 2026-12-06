@@ -7,6 +7,9 @@ Two layers:
   (``TrainingData``, ``select_hp_with_max_mll``, ``GpPosterior``, ...), where points are
   columns: ``X_ndim_ntrain_mat`` is (n_dim, n_train).
 
+``gpflash.torch`` adds the posterior and the MLL as torch tensors with gradients; it is not imported here, so
+``import gpflash`` never imports torch.
+
 Fits and queries release the GIL. The cache calls (``peek_info``, ``peek_kernel_id``, ``load_posterior``,
 ``load_posterior_verified``, ``GpPosterior.save_precompute`` and the ``GaussianProcess`` methods that call them) read
 and write HDF5, which is not built thread-safe, so GpFlash runs them one at a time: a second cache call waits for the
@@ -21,8 +24,14 @@ from ._core import (
     EigMaxUbMethod,
     GpPosterior,
     HpAtBound,
+    HpPrior,
+    HpPriorKind,
     HpVal,
     InvalidInputError,
+    JointPosteriorEval,
+    JointPosteriorGrad,
+    JointPosteriorOptions,
+    JointPosteriorResult,
     KernelId,
     LocalOptzResult,
     MllHpGrad,
@@ -34,9 +43,11 @@ from ._core import (
     NumericalOptzAlgorithm,
     OptzOptions,
     OptzStopReason,
+    PosteriorBuildOptions,
     PosteriorModelInfo,
     PosteriorOptions,
     PosteriorResult,
+    PosteriorSampleOptions,
     SymmetryKind,
     SymmetrySpec,
     TrainingData,
@@ -70,8 +81,14 @@ __all__ = [
     "GaussianProcess",
     "GpPosterior",
     "HpAtBound",
+    "HpPrior",
+    "HpPriorKind",
     "HpVal",
     "InvalidInputError",
+    "JointPosteriorEval",
+    "JointPosteriorGrad",
+    "JointPosteriorOptions",
+    "JointPosteriorResult",
     "KernelId",
     "LocalOptzResult",
     "MllHpGrad",
@@ -83,10 +100,12 @@ __all__ = [
     "NumericalOptzAlgorithm",
     "OptzOptions",
     "OptzStopReason",
+    "PosteriorBuildOptions",
     "PosteriorModelInfo",
     "PosteriorOptions",
     "PosteriorPrediction",
     "PosteriorResult",
+    "PosteriorSampleOptions",
     "SymmetryKind",
     "SymmetrySpec",
     "TrainingData",

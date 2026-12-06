@@ -3,14 +3,16 @@
 //   1) quadratic_vs_dense    Quadratic's mean and variance match a dense reference built from the definition
 //   2) quadratic_grad_vs_fd  both Quadratic posterior gradients match finite differences
 //   3) periodic_grad_vs_fd   both Periodic posterior gradients match finite differences, in raw input space
-//   4) batch_matches_single  the batch path agrees with the single-query path at every column, for both kernels
-//   5) load_posterior        the runtime factory reloads a saved fit and reproduces its predictions
+//   4) batch_matches_single  the batch path agrees with the single-query path at every column, for both kernels, and
+//                            for a radial kernel on a batch large enough for the cross-covariance to run threaded
+//   5) blocked_batch         a batch without the variance, taken in blocks, matches the full request, for two
+//                            radial and both non-radial kernels
 //
 // test_gpflash_posterior.cpp sweeps the four radial kernels against a dense reference whose diagonal is 1 and
 // whose points are raw, so neither kernel here fits it: Quadratic's k(x, x) varies with the point, and
 // Periodic is evaluated on mapped features. The gradients are the reason the file exists:
 //
-//   - Quadratic reaches calc_d_kern_diag_val_d_x_post with a dk/d(inner_prod) that varies with the query
+//   - Quadratic reaches calc_d_kern_diag_val_d_x_post_vec with a dk/d(inner_prod) that varies with the query
 //     point, which Linear's constant 1 cannot exercise (test_gpflash_linear.cpp covers Linear);
 //   - Periodic folds its feature-space sums back onto a raw query point, the one gradient in the package
 //     whose inputs and outputs live in different coordinate systems. A mistake there leaves the kernel
@@ -20,9 +22,9 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
-#include <string>
 
 #include "GpFlashTestSupport.hpp"
+#include "gpflash/core/Platform.hpp"           // PERF_OMP_MIN_N_POST_ELEM
 #include "gpflash/kernels/KernelDispatch.hpp"  // kernel_by_id
 #include "gpflash/posterior_build/PosteriorBuild.hpp"
 #include "gpflash/posterior_eval/GpPosterior.hpp"  // GpPosterior
@@ -58,7 +60,7 @@ PostCase make_post_case(
     PostCase test_case;
     test_case.train_data.X_ndim_ntrain_mat = make_points(n_dim, n_train);
     std::mt19937_64 rng(19);
-    test_case.train_data.f_train_vec = draw_uniform_vec(rng, n_train, 1.5, 2.5);
+    test_case.train_data.f_val_train_vec = draw_uniform_vec(rng, n_train, 1.5, 2.5);
     test_case.train_data.sig2_f_val = 0.017;
 
     test_case.hp_val_struct.hp_gamma_vec.set_size(n_dim);
@@ -90,7 +92,8 @@ bool test_quadratic_vs_dense(const char* name) {
             make_post_case(gpflash::kernel::KernelId::Quadratic, n_dim, n_train, /*has_hp_amplitude=*/false);
     const auto posterior = gpflash::make_posterior(test_case.train_data, test_case.hp_val_struct, test_case.model_opts);
 
-    // Reference: K from the definition (g + 1)^2, then Sigma = hp_sig2_k (K + eta P P) + sigma_f^2 I.
+    // Reference: K from the definition (g + 1)^2, then Sigma = hp_sig2_k (K + V / hp_sig2_k + eta P P), with
+    // P P = diag(K) + V / hp_sig2_k: a varying diagonal is preconditioned with its noise.
     const arma::vec& hp_gamma_vec = test_case.hp_val_struct.hp_gamma_vec;
     const double hp_sig2_k = test_case.hp_val_struct.hp_sig2_k;
     const arma::mat Xdot_ndim_ntrain_mat = test_case.train_data.X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
@@ -98,6 +101,7 @@ bool test_quadratic_vs_dense(const char* name) {
     const arma::mat K_full_mat = arma::square(gram_mat + 1.0);
 
     arma::mat K_corr_mat_lower = arma::trimatl(K_full_mat);
+    K_corr_mat_lower.diag() += test_case.train_data.sig2_f_val / hp_sig2_k;
     const arma::vec precon_scale_vec = gpflash::detail::calc_precon_scale_vec(K_corr_mat_lower, "test");
     gpflash::detail::scale_to_unit_diag_inplace(K_corr_mat_lower, 1.0 / precon_scale_vec);
     gpflash::detail::EtaTerms kmat_eta_terms;
@@ -112,9 +116,9 @@ bool test_quadratic_vs_dense(const char* name) {
     const double tol_post = std::max(1.0e-10, 1.0e2 * arma::cond(Sigma_mat) * arma::datum::eps);
 
     const arma::vec ones_vec(n_train, arma::fill::ones);
-    const double hp_beta = arma::dot(ones_vec, Sigma_inv_mat * test_case.train_data.f_train_vec)
+    const double hp_beta = arma::dot(ones_vec, Sigma_inv_mat * test_case.train_data.f_val_train_vec)
             / arma::dot(ones_vec, Sigma_inv_mat * ones_vec);
-    const arma::vec lin_sol_vec = Sigma_inv_mat * (test_case.train_data.f_train_vec - hp_beta * ones_vec);
+    const arma::vec lin_sol_vec = Sigma_inv_mat * (test_case.train_data.f_val_train_vec - hp_beta * ones_vec);
 
     const arma::vec xdot_post_vec = hp_gamma_vec % test_case.x_post_vec;
     arma::vec k_post_vec(n_train);
@@ -142,10 +146,13 @@ bool test_quadratic_vs_dense(const char* name) {
 
 // Asserts both posterior gradients match central finite differences of the library's own mean and variance.
 //
-// Differencing the library's own values rather than a reference isolates the gradient code: the values are
-// already checked elsewhere, so any disagreement here is in the gradient path alone. For Periodic this is the
+// Differencing the library's own values rather than a reference isolates the posterior gradient code: the values are
+// already checked elsewhere, so any disagreement here is in the posterior gradient path alone. For Periodic this is the
 // only check that the feature-space sums fold back onto the raw query point correctly.
-bool test_posterior_grad_vs_fd(const char* name, const PostCase& test_case) {
+//
+// Quadratic's posterior is low-degree in x and its kernel values are large, so rounding, not truncation, limits its
+// differences: ten times the kernel step brings its error from within 10x of kTolFd to near 2e-9.
+bool test_posterior_grad_vs_fd(const char* name, const PostCase& test_case, const double fd_step) {
     const int n_dim = static_cast<int>(test_case.x_post_vec.n_elem);
     const auto posterior = gpflash::make_posterior(test_case.train_data, test_case.hp_val_struct, test_case.model_opts);
     const gpflash::PosteriorResult grad_result = posterior.eval(test_case.x_post_vec, kOptsAll);
@@ -153,15 +160,14 @@ bool test_posterior_grad_vs_fd(const char* name, const PostCase& test_case) {
     double worst_mean = 0.0, worst_var = 0.0;
     for (int i_dim = 0; i_dim < n_dim; ++i_dim) {
         arma::vec x_post_plus_vec = test_case.x_post_vec, x_post_minus_vec = test_case.x_post_vec;
-        x_post_plus_vec(i_dim) += kFdStepKern;
-        x_post_minus_vec(i_dim) -= kFdStepKern;
+        x_post_plus_vec(i_dim) += fd_step;
+        x_post_minus_vec(i_dim) -= fd_step;
         const gpflash::PosteriorResult post_result_plus = posterior.eval(x_post_plus_vec, kOptsMeanVar);
         const gpflash::PosteriorResult post_result_minus = posterior.eval(x_post_minus_vec, kOptsMeanVar);
 
         const double fd_mean =
-                (post_result_plus.mean_post_vec(0) - post_result_minus.mean_post_vec(0)) / (2.0 * kFdStepKern);
-        const double fd_var =
-                (post_result_plus.var_post_vec(0) - post_result_minus.var_post_vec(0)) / (2.0 * kFdStepKern);
+                (post_result_plus.mean_post_vec(0) - post_result_minus.mean_post_vec(0)) / (2.0 * fd_step);
+        const double fd_var = (post_result_plus.var_post_vec(0) - post_result_minus.var_post_vec(0)) / (2.0 * fd_step);
         worst_mean = std::max(
                 worst_mean,
                 std::fabs(grad_result.d_mean_post_d_x_post_ndim_npost_mat(i_dim, 0) - fd_mean)
@@ -185,9 +191,9 @@ bool test_posterior_grad_vs_fd(const char* name, const PostCase& test_case) {
 // Asserts the batch path agrees with the single-query path it duplicates, values and gradients, at every column.
 //
 // The two reach the same answer through different BLAS levels, so this is where a transposition, a stride, or a
-// per-column scaling error in the batch path shows up.
-bool test_batch_matches_single(const char* name, const PostCase& test_case) {
-    const int n_dim = static_cast<int>(test_case.x_post_vec.n_elem), n_post = 4;
+// per-column scaling error in the batch path shows up. The single-query path runs on one thread.
+bool test_batch_matches_single(const char* name, const PostCase& test_case, const int n_post = 4) {
+    const int n_dim = static_cast<int>(test_case.x_post_vec.n_elem);
     const auto posterior = gpflash::make_posterior(test_case.train_data, test_case.hp_val_struct, test_case.model_opts);
 
     // Column 0 is the case's own query point; the rest are distinct, so a column mix-up changes the answer.
@@ -228,42 +234,37 @@ bool test_batch_matches_single(const char* name, const PostCase& test_case) {
     return report(name, shape_ok && worst < kTolAltPath, detail);
 }
 
-// Asserts load_posterior reloads a saved fit and reproduces its predictions.
-//
-// This is the one-call path a caller uses when the kernel is not known at compile time: the id comes from the
-// file's own header, so nothing in the call names the kernel. Run on Periodic because a reloaded periodic
-// model must still map its query points, which needs the stored hyperparameters rather than just L.
-bool test_load_posterior(const char* name) {
-    const int n_dim = 2, n_train = 12;
-    const PostCase test_case =
-            make_post_case(gpflash::kernel::KernelId::Periodic, n_dim, n_train, /*has_hp_amplitude=*/true);
-    const std::string path = "test_posterior_nonradial_load.bin";
+// Asserts a batch asking for the mean and/or its gradient, without the variance, matches the full request at every
+// column. It is taken in blocks of at most 64, fewer when threads share it, so 150 queries span several blocks and a
+// block offset or stale scratch shows past the first.
+bool test_blocked_batch_matches_full(const char* name, const PostCase& test_case) {
+    const int n_dim = static_cast<int>(test_case.x_post_vec.n_elem), n_post = 150;
+    const auto posterior = gpflash::make_posterior(test_case.train_data, test_case.hp_val_struct, test_case.model_opts);
 
-    const auto saved = gpflash::make_posterior(test_case.train_data, test_case.hp_val_struct, test_case.model_opts);
-    saved.save_precompute(path);
-    const auto loaded = gpflash::load_posterior(path);
-    std::remove(path.c_str());
+    arma::mat X_ndim_npost_mat(n_dim, n_post);
+    for (int i_post = 0; i_post < n_post; ++i_post)
+        for (int i_dim = 0; i_dim < n_dim; ++i_dim)
+            X_ndim_npost_mat(i_dim, i_post) = 0.4 * std::cos(0.37 * i_post + 0.7 * i_dim);
+    const gpflash::PosteriorResult full = posterior.eval(X_ndim_npost_mat, kOptsAll);
+    const gpflash::PosteriorResult mean_only = posterior.eval(X_ndim_npost_mat, {true, false, false, false});
+    const gpflash::PosteriorResult mean_grad = posterior.eval(X_ndim_npost_mat, {true, false, true, false});
+    const gpflash::PosteriorResult grad_only = posterior.eval(X_ndim_npost_mat, {false, false, true, false});
 
-    const gpflash::PosteriorResult post_result_saved = saved.eval(test_case.x_post_vec, kOptsAll);
-    const gpflash::PosteriorResult post_result_loaded = loaded.eval(test_case.x_post_vec, kOptsAll);
-
+    const double mean_scale = arma::abs(full.mean_post_vec).max();
+    const double grad_scale = arma::abs(full.d_mean_post_d_x_post_ndim_npost_mat).max();
     const double worst = std::max(
-            {std::fabs(post_result_loaded.mean_post_vec(0) - post_result_saved.mean_post_vec(0)),
-             std::fabs(post_result_loaded.var_post_vec(0) - post_result_saved.var_post_vec(0)),
-             arma::abs(
-                     post_result_loaded.d_mean_post_d_x_post_ndim_npost_mat
-                     - post_result_saved.d_mean_post_d_x_post_ndim_npost_mat)
-                     .max(),
-             arma::abs(
-                     post_result_loaded.d_var_post_d_x_post_ndim_npost_mat
-                     - post_result_saved.d_var_post_d_x_post_ndim_npost_mat)
-                     .max()});
-    const bool dims_ok = loaded.n_train() == saved.n_train() && loaded.n_dim() == n_dim;
+            {arma::abs(mean_only.mean_post_vec - full.mean_post_vec).max() / mean_scale,
+             arma::abs(mean_grad.mean_post_vec - full.mean_post_vec).max() / mean_scale,
+             arma::abs(mean_grad.d_mean_post_d_x_post_ndim_npost_mat - full.d_mean_post_d_x_post_ndim_npost_mat).max()
+                     / grad_scale,
+             arma::abs(grad_only.d_mean_post_d_x_post_ndim_npost_mat - full.d_mean_post_d_x_post_ndim_npost_mat).max()
+                     / grad_scale});
+    const bool shape_ok = mean_only.d_mean_post_d_x_post_ndim_npost_mat.is_empty() && mean_only.var_post_vec.is_empty()
+            && grad_only.mean_post_vec.is_empty() && grad_only.d_mean_post_d_x_post_ndim_npost_mat.n_cols == 150u;
 
     char detail[kDetailLen];
-    std::snprintf(detail, sizeof(detail), "worst abs %.2e  dims %d", worst, dims_ok ? 1 : 0);
-
-    return report(name, dims_ok && worst < kTolAltPath, detail);
+    std::snprintf(detail, sizeof(detail), "worst rel %.2e  shape %d", worst, shape_ok ? 1 : 0);
+    return report(name, shape_ok && worst < kTolAltPath, detail);
 }
 
 }  // namespace
@@ -277,11 +278,27 @@ int main() {
             make_post_case(gpflash::kernel::KernelId::Periodic, /*n_dim=*/3, /*n_train=*/16, /*has_hp_amplitude=*/true);
 
     ok &= test_quadratic_vs_dense("quadratic_vs_dense");
-    ok &= test_posterior_grad_vs_fd("grad_vs_fd/Quadratic", quadratic_case);
-    ok &= test_posterior_grad_vs_fd("grad_vs_fd/Periodic", periodic_case);
+    ok &= test_posterior_grad_vs_fd("grad_vs_fd/Quadratic", quadratic_case, 10.0 * kFdStepKern);
+    ok &= test_posterior_grad_vs_fd("grad_vs_fd/Periodic", periodic_case, kFdStepKern);
     ok &= test_batch_matches_single("batch_matches_single/Quadratic", quadratic_case);
     ok &= test_batch_matches_single("batch_matches_single/Periodic", periodic_case);
-    ok &= test_load_posterior("load_posterior");
+    {
+        // Past PERF_OMP_MIN_N_POST_ELEM entries, so the batch's cross-covariance runs threaded.
+        const int n_train = 120;
+        const PostCase radial_case = make_post_case(gpflash::kernel::KernelId::Matern52, 4, n_train, false);
+        ok &= test_batch_matches_single(
+                "batch_matches_single/Matern52, threaded",
+                radial_case,
+                /*n_post=*/gpflash::PERF_OMP_MIN_N_POST_ELEM / n_train + 1);
+    }
+    for (const auto kernel_id : {gpflash::kernel::KernelId::SqExp, gpflash::kernel::KernelId::Matern52}) {
+        const PostCase radial_case = make_post_case(kernel_id, 4, 120, /*has_hp_amplitude=*/false);
+        ok &= test_blocked_batch_matches_full(
+                kernel_id == gpflash::kernel::KernelId::SqExp ? "blocked_batch/SqExp" : "blocked_batch/Matern52",
+                radial_case);
+    }
+    ok &= test_blocked_batch_matches_full("blocked_batch/Quadratic", quadratic_case);
+    ok &= test_blocked_batch_matches_full("blocked_batch/Periodic", periodic_case);
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
 
     return ok ? 0 : 1;

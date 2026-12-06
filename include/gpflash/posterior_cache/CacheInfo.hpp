@@ -24,14 +24,21 @@ enum class SymmetryKind { None, Even, Odd, End };
 
 // A reader overwrites every field, so the initializers below show only on a default-constructed instance.
 struct CacheInfo {
-    // Which model produced the file. All of its fields are header slots, so it is stored whole rather than
-    // copied field by field.
+    // Which model produced the file. Its scalars are header slots and sig2_f_val_vec an array of its own, so it is
+    // stored whole rather than copied field by field.
     PosteriorModelInfo post_model_info;
 
-    // What the file is, and what it can serve.
+    // What the file is, and what it can serve. The format version is major.minor (CacheLayout.hpp).
     int format_version = 0;
+    int format_minor_version = 0;
+    // Whether the noise variances were given per point, so the file holds post_model_info.sig2_f_val_vec.
+    bool has_sig2_f_val_vec = false;
     // False for a mean-only cache file.
     bool has_variance_data = false;
+    // Whether the file holds L_Sigma^-1 Basis, which the mean model variance reads. False for a file without the
+    // variance data or without mean model weights, and for one of format 1.0 or saved again from one. It says what
+    // the file holds: GpPosterior::has_mean_model_var_data() is true with no weights, which leave that variance zero.
+    bool has_mean_model_var_data = false;
 
     // The model's size, so the cost of a refit is readable without loading the arrays.
     int n_train = 0;
@@ -60,7 +67,24 @@ inline void check_cache_info(const CacheInfo& cache_info, const char* caller) {
     check_posterior_model_info(cache_info.post_model_info, caller);
 
     gpflash::detail::check_positive_count(cache_info.format_version, "CacheInfo::format_version", caller);
+    gpflash::detail::check_non_negative_count(
+            cache_info.format_minor_version, "CacheInfo::format_minor_version", caller);
     gpflash::detail::check_positive_count(cache_info.n_train, "CacheInfo::n_train", caller);
+    if (cache_info.has_mean_model_var_data && !cache_info.has_variance_data)
+        throw ErrorInvalidInput(
+                gpflash::detail::error_prefix(caller, "CacheInfo::has_mean_model_var_data")
+                + " is set on a file without the variance data, which the mean model variance needs.");
+    // The flag and the vector agree, and the vector has one variance per training point.
+    if (cache_info.has_sig2_f_val_vec != !cache_info.post_model_info.sig2_f_val_vec.is_empty())
+        throw ErrorInvalidInput(
+                gpflash::detail::error_prefix(caller, "CacheInfo::has_sig2_f_val_vec")
+                + " disagrees with whether PosteriorModelInfo::sig2_f_val_vec is set.");
+    if (cache_info.has_sig2_f_val_vec)
+        gpflash::detail::check_vec_len(
+                cache_info.post_model_info.sig2_f_val_vec,
+                static_cast<arma::uword>(cache_info.n_train),
+                "PosteriorModelInfo::sig2_f_val_vec",
+                caller);
     gpflash::detail::check_positive_count(cache_info.n_dim, "CacheInfo::n_dim", caller);
     gpflash::detail::check_positive_count(cache_info.n_feature, "CacheInfo::n_feature", caller);
 
@@ -127,20 +151,25 @@ inline const char* to_symmetry_name(const SymmetryKind symmetry_kind) {
 inline std::string to_summary_string(const CacheInfo& cache_info, const std::string& label = "") {
     const std::string utc_time_str = detail::to_utc_time_string(cache_info.saved_unix_time_s);
     const std::string body_str = gpflash::detail::to_formatted_string(
+            "  cache format        %d.%d\n"
             "  training points     %d\n"
             "  input dimension     %d\n"
             "  feature dimension   %d\n"
             "  variance data       %s\n"
+            "  mean model var data %s\n"
             "  mean model constant %s\n"
             "  symmetry            %s\n"
             "  signal variance     %.6g\n"
             "  written by GpFlash  %d.%d.%d\n"
             "  written at          %s\n"
             "  note                %s\n",
+            cache_info.format_version,
+            cache_info.format_minor_version,
             cache_info.n_train,
             cache_info.n_dim,
             cache_info.n_feature,
             cache_info.has_variance_data ? "yes (mean, variance, both gradients)" : "no (mean and its gradient only)",
+            cache_info.has_mean_model_var_data ? "yes" : "no",
             cache_info.has_mean_model_constant ? "yes" : "no",
             detail::to_symmetry_name(cache_info.symmetry_kind),
             cache_info.hp_sig2_k,

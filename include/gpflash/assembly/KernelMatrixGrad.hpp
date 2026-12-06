@@ -1,5 +1,5 @@
 /**
- * KernelMatrixGrad.hpp -- the gradient counterpart of KernelMatrix.hpp:
+ * KernelMatrixGrad.hpp -- the MLL gradient counterpart of KernelMatrix.hpp:
  *
  *   <Psi, d(K)/d(gamma_l)> = 2 sum_{i>j} Psi_ij d(K_ij)/d(gamma_l) + sum_i Psi_ii d(K_ii)/d(gamma_l)
  *
@@ -27,7 +27,7 @@ namespace detail {
 //
 // An empty d_kern_diag_d_hp_gamma_ntrain_ndim_mat is a constant diagonal, whose derivative is zero; the caller gets a
 // zero vector of the length it asked for, so it can add the result unconditionally.
-inline arma::vec calc_kern_diag_hp_grad(
+inline arma::vec calc_kern_diag_hp_grad_vec(
         const arma::mat& d_kern_diag_d_hp_gamma_ntrain_ndim_mat, const arma::vec& psi_diag_vec, const int n_dim) {
     if (d_kern_diag_d_hp_gamma_ntrain_ndim_mat.is_empty())
         return arma::vec(n_dim, arma::fill::zeros);
@@ -109,12 +109,12 @@ inline KernTermHpGrad calc_kern_term_hp_grad(
                     for (int i_row = i_col + 1; i_row < n_train; ++i_row)
                         active_row_kern_common_rdot_ptr[i_row] = kern_common_rdot_col_ptr[i_row - i_col - 1];
             }
-            // A_ij = Psi_ij c^(rdot)_ij, as the GpFlash paper writes it. Psi is the two terms' shared weight, so
-            // a symmetry model forms both adjoints from one pass over it, and parity_sign is folded into the mirrored
+            // A_ij = Psi_ij c^(rdot)_ij, as the GpFlash paper writes it. Psi is what the two terms share, so a
+            // symmetry model forms both adjoints from one pass over it, and parity_sign is folded into the mirrored
             // one so both terms accumulate into the same running sum.
             //
             // Two loops rather than one with a test inside: the condition is invariant over the sweep, and this
-            // is the gradient's hottest loop.
+            // is the MLL gradient's hottest loop.
             if (has_symmetry) {
                 const double* GPFLASH_RESTRICT kern_common_rdot_mirror_col_ptr =
                         kern_common_rdot_mirror_packed_ptr + calc_packed_lower_offset(i_col, n_train) + 1;

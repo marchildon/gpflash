@@ -18,11 +18,14 @@ set(BLA_SIZEOF_INTEGER 4)
 gpflash_find_dependency(BLAS)
 gpflash_find_dependency(LAPACK)
 
-# The cache format's storage, through the C API. Where HDF5's own package config is found, its target is linked:
-# FindHDF5's hdf5::hdf5 then drops the H5_BUILT_AS_DYNAMIC_LIB define that target carries, without which a Windows
-# build cannot link a shared HDF5's data symbols (H5T_NATIVE_DOUBLE_g ...). Otherwise hdf5::hdf5.
-gpflash_find_dependency(HDF5 COMPONENTS C)
-if(NOT TARGET GpFlash::HDF5)
+# The cache format's storage, through the C API, unless GPFLASH_USE_HDF5 leaves the cache out. Where HDF5's own package
+# config is found, its target is linked: FindHDF5's hdf5::hdf5 then drops the H5_BUILT_AS_DYNAMIC_LIB define that target
+# carries, without which a Windows build cannot link a shared HDF5's data symbols (H5T_NATIVE_DOUBLE_g ...). Otherwise
+# hdf5::hdf5.
+if(GPFLASH_USE_HDF5)
+    gpflash_find_dependency(HDF5 COMPONENTS C)
+endif()
+if(GPFLASH_USE_HDF5 AND NOT TARGET GpFlash::HDF5)
     if(HDF5_C_LIBRARIES AND TARGET "${HDF5_C_LIBRARIES}")
         set(_gpflash_hdf5_target "${HDF5_C_LIBRARIES}")
     else()

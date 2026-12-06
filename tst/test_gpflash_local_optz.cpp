@@ -37,7 +37,7 @@ constexpr double kMinRawGradNorm = 1.0;
 static bool run_backend_case() {
     using namespace gpflash::detail;
 
-    auto make_quadratic = [](const arma::vec& center_vec) -> LocalObjective {
+    auto make_quadratic = [](const arma::vec& center_vec) -> ObjectiveFun {
         return [center_vec](const arma::vec& x_vec, arma::vec* grad_vec_out) -> double {
             if (grad_vec_out) *grad_vec_out = 2.0 * (x_vec - center_vec);
             return arma::dot(x_vec - center_vec, x_vec - center_vec);

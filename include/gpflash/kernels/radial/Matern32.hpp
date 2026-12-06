@@ -23,10 +23,13 @@ class Matern32 final : public KernelRadial {
             double* GPFLASH_RESTRICT rdot_sq_norm_ptr,
             const std::ptrdiff_t n_elem,
             const double* /*hp_kern_extra_ptr*/) const override {
-        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) {
-            const double scaled_rdot_norm = calc_scaled_rdot_norm(rdot_sq_norm_ptr[i_elem]);
-            rdot_sq_norm_ptr[i_elem] = calc_kern_static_k(scaled_rdot_norm) * calc_kern_common_k(scaled_rdot_norm);
-        }
+        apply_in_exp_chunks(
+                rdot_sq_norm_ptr,
+                n_elem,
+                RDOT_SQ_NORM_FACTOR,
+                [&](const std::ptrdiff_t i_elem, const double scaled_rdot_norm, const double kern_common_k) {
+                    rdot_sq_norm_ptr[i_elem] = calc_kern_static_k(scaled_rdot_norm) * kern_common_k;
+                });
     }
 
     void calc_kern_val_and_common_rdot_inplace(
@@ -34,12 +37,14 @@ class Matern32 final : public KernelRadial {
             const std::ptrdiff_t n_elem,
             const double* /*hp_kern_extra_ptr*/,
             double* GPFLASH_RESTRICT kern_common_rdot_ptr_out) const override {
-        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) {
-            const double scaled_rdot_norm = calc_scaled_rdot_norm(rdot_sq_norm_ptr[i_elem]);
-            const double kern_common_k = calc_kern_common_k(scaled_rdot_norm);
-            rdot_sq_norm_ptr[i_elem] = calc_kern_static_k(scaled_rdot_norm) * kern_common_k;
-            kern_common_rdot_ptr_out[i_elem] = kern_static_rdot * kern_common_k;
-        }
+        apply_in_exp_chunks(
+                rdot_sq_norm_ptr,
+                n_elem,
+                RDOT_SQ_NORM_FACTOR,
+                [&](const std::ptrdiff_t i_elem, const double scaled_rdot_norm, const double kern_common_k) {
+                    rdot_sq_norm_ptr[i_elem] = calc_kern_static_k(scaled_rdot_norm) * kern_common_k;
+                    kern_common_rdot_ptr_out[i_elem] = KERN_STATIC_RDOT * kern_common_k;
+                });
     }
 
     // The two functions below have no production caller; the unit tests use them to check the products above.
@@ -55,15 +60,12 @@ class Matern32 final : public KernelRadial {
     }
 
    private:
-    // k = (1 + sqrt(3) ||rdot_vec||) exp(-sqrt(3) ||rdot_vec||), as the three factors the loops above read. The
-    // first is the scaled distance the other two are written in terms of, so a loop forms it once per pair.
-    static double calc_scaled_rdot_norm(const double rdot_sq_norm) { return std::sqrt(3.0 * rdot_sq_norm); }
-
-    static double calc_kern_common_k(const double scaled_rdot_norm) { return std::exp(-scaled_rdot_norm); }
+    // k = (1 + s) exp(-s), s = sqrt(3) ||rdot_vec||. apply_in_exp_chunks supplies s and c^(k) = exp(-s).
+    static constexpr double RDOT_SQ_NORM_FACTOR = 3.0;
 
     static double calc_kern_static_k(const double scaled_rdot_norm) { return 1.0 + scaled_rdot_norm; }
 
-    static constexpr double kern_static_rdot = -3.0;  // s^(rdot), the same for every pair
+    static constexpr double KERN_STATIC_RDOT = -3.0;  // s^(rdot), the same for every pair
 };
 
 }  // namespace kernel
