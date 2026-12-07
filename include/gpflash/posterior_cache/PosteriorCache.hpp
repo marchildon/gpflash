@@ -11,6 +11,7 @@
  */
 #pragma once
 
+#include <algorithm>  // std::max
 #include <armadillo>
 #include <cstdio>     // std::remove
 #include <exception>  // std::exception
@@ -45,16 +46,19 @@ inline kernel::KernelId peek_kernel_id(const std::string& path) { return peek_in
 
 namespace detail {
 
-// The gate on the file a save would replace: one that is not a GpFlash cache makes the save throw with nothing
-// touched, so a mistyped path cannot destroy unrelated data.
+// The gate on the file a save would replace: one that is not a GpFlash cache, or cannot be read to tell, makes the
+// save throw with nothing touched, so a mistyped path cannot destroy unrelated data.
 inline void check_destination_replaceable(const std::string& dest_path, const char* caller) {
     if (has_file(dest_path) && !is_gpflash_cache_file(dest_path))
-        throw cache_error(caller, "refusing to replace " + dest_path + ": it exists but is not a GpFlash cache file");
+        throw cache_error(
+                caller,
+                "refusing to replace " + dest_path + ": it exists but is not a GpFlash cache file, or cannot be read");
 }
 
 // file_has_variance_data sets both the stored flag and whether the packed L_Sigma is written, so a file cannot
-// claim the factor without holding it. Written to a sibling temporary and renamed over the destination, so an
-// interrupted save leaves the previous file intact -- a sibling because rename is atomic only within a filesystem.
+// claim the factor without holding it. Written to a sibling scratch file of its own and renamed over the destination,
+// so an interrupted save leaves the previous file intact -- a sibling because rename is atomic only within a
+// filesystem.
 inline void write_precompute_file(
         const std::string& path,
         const PosteriorModelInfo& post_model_info,
@@ -73,8 +77,7 @@ inline void write_precompute_file(
     // The check the load path makes, so a file that would not load is never written.
     check_cache_info(cache_info, "save_precompute");
 
-    const std::string temp_path = path + ".tmp";
-    std::remove(temp_path.c_str());  // a temp left by an earlier crash would otherwise be appended to
+    const std::string temp_path = make_scratch_path(path);
 
     // Headers, then arrays. Armadillo closes the file after every array but reports only the write, not the close,
     // so a file this save left open marks a write that did not reach the disk, and is refused before the rename. A
@@ -120,7 +123,7 @@ inline void write_precompute_file(
 }  // namespace detail
 
 // Writes one file at path, carrying L_Sigma only when include_variance_data is set and the precompute holds the
-// factor. Removes nothing but the sibling .tmp scratch file.
+// factor. Removes nothing but the sibling scratch file it creates.
 inline void save_precompute(
         const std::string& path,
         const PosteriorModelInfo& post_model_info,
@@ -150,6 +153,43 @@ inline bool calc_has_noise_in_K_corr(const CacheInfo& cache_info) {
             && cache_info.symmetry_kind == SymmetryKind::None;
     return !gpflash::detail::calc_kern_diag_noise_vec(noise_var_vec, cache_info.hp_sig2_k, is_kern_diag_unity)
                     .is_empty();
+}
+
+// The values a file's arrays hold, which the shape checks leave alone: each finite, the length scales positive, and the
+// squared norms those of the stored points, so a file edited or corrupted in place is refused rather than served.
+inline void check_loaded_array_values(
+        const gpflash::detail::PosteriorPrecompute& post_precompute, const std::string& path, const char* caller) {
+    using gpflash::detail::check_all_finite_vals;
+    check_all_finite_vals(
+            post_precompute.Ydot_nfeature_ntrain_mat, "PosteriorPrecompute::Ydot_nfeature_ntrain_mat", caller);
+    check_all_finite_vals(
+            post_precompute.ydot_train_sq_norm_vec, "PosteriorPrecompute::ydot_train_sq_norm_vec", caller);
+    check_all_finite_vals(
+            post_precompute.lin_sol_sigma_residual_vec, "PosteriorPrecompute::lin_sol_sigma_residual_vec", caller);
+    gpflash::detail::check_all_positive_vals(post_precompute.hp_gamma_vec, "PosteriorPrecompute::hp_gamma_vec", caller);
+    gpflash::detail::check_all_positive_vals(
+            post_precompute.hp_kern_extra_vec, "PosteriorPrecompute::hp_kern_extra_vec", caller);
+
+    // Recomputed in another order than the build's, so equal to rounding, far inside this tolerance; a changed norm is
+    // off by its own size.
+    constexpr double sq_norm_rel_tol = 1e-10;
+    const arma::vec sq_norm_vec = arma::sum(arma::square(post_precompute.Ydot_nfeature_ntrain_mat), 0).t();
+    const double sq_norm_scale = sq_norm_vec.is_empty() ? 0.0 : std::max(sq_norm_vec.max(), 1.0);
+    if (arma::any(arma::abs(post_precompute.ydot_train_sq_norm_vec - sq_norm_vec) > sq_norm_rel_tol * sq_norm_scale))
+        throw cache_error(
+                caller,
+                path + " holds squared norms that are not those of its points; it was probably corrupted or "
+                       "hand-edited");
+
+    const gpflash::detail::ReservedCholFactor& L_factor = post_precompute.L_Sigma_factor;
+    for (arma::uword i_col = 0; i_col < L_factor.n_row; ++i_col) {
+        const double* col_ptr = L_factor.buffer_mat.colptr(i_col) + i_col;
+        if (!(col_ptr[0] > 0.0) || !gpflash::detail::is_all_finite(col_ptr, L_factor.n_row - i_col))
+            throw cache_error(
+                    caller,
+                    path + " holds a Cholesky factor with a non-finite entry or a diagonal entry that is not positive; "
+                           "it was probably corrupted or hand-edited");
+    }
 }
 
 // load_precompute after its header read, for a caller that already holds the validated header. A non-null
@@ -245,6 +285,9 @@ inline PosteriorContents load_precompute_after_header(
         post_precompute.L_Sigma_factor =
                 gpflash::detail::make_reserved_chol_factor_in_buffer(std::move(L_Sigma_buffer_mat), n_train_uword);
     }
+
+    // Before the mean model variance's data, which is solved against the factor.
+    check_loaded_array_values(post_precompute, path, caller);
 
     // The mean model variance's data: L_Sigma^-1 Basis as stored, and L_Zt and Sigma^-1 Basis formed from it as a
     // build forms them.

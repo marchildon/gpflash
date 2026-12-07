@@ -6,6 +6,7 @@
 #include <cstddef>    // std::ptrdiff_t, std::size_t
 
 #include "gpflash/core/Platform.hpp"                // GPFLASH_RESTRICT
+#include "gpflash/core/RandomDraw.hpp"              // draw_gamma_val
 #include "gpflash/kernels/HpGradInputs.hpp"         // HpGradInputs
 #include "gpflash/kernels/radial/KernelRadial.hpp"  // KernelRadial
 
@@ -83,6 +84,12 @@ class RatQuad final : public KernelRadial {
                 A_ptr,
                 mirror_sign_vec.memptr(),
                 d_mll_d_hp_kern_extra_ptr);
+    }
+
+    // (1 + ||rdot_vec||^2 / (2 rho))^-rho is the mixture over lambda = g / rho, g ~ Gamma(rho, 1).
+    double draw_spectral_var(std::mt19937_64& rng, const double* hp_kern_extra_ptr) const override {
+        const double hp_rho = hp_kern_extra_ptr[0];
+        return detail::draw_gamma_val(rng, hp_rho) / hp_rho;
     }
 
     // The two functions below have no production caller; the unit tests use them to check the products above.

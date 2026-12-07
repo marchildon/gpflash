@@ -82,8 +82,9 @@ __attribute__((__simd__("notinbranch"))) double cos(double) noexcept;
 // A build for baseline x86-64, such as a manylinux wheel or one without -march, runs its loops two doubles wide. A
 // function marked GPFLASH_SIMD_CLONES is compiled for x86-64, AVX2 and AVX-512, and the widest the CPU has is chosen
 // once, at load time; with the vector math above, its exponentials widen too. Results may then differ in the last bits
-// between CPUs. GPFLASH_NO_SIMD_CLONES keeps the one version.
-#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__GLIBC__) \
+// between CPUs. GPFLASH_NO_SIMD_CLONES keeps the one version. GCC 12 is the first to build these clones: GCC 7 refuses
+// the x86-64-v3 and v4 names, and GCC 11 accepts them but finds no dispatcher.
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12 && defined(__x86_64__) && defined(__GLIBC__) \
         && !defined(GPFLASH_NO_SIMD_CLONES)
 #define GPFLASH_SIMD_CLONES __attribute__((target_clones("default", "arch=x86-64-v3", "arch=x86-64-v4")))
 #else

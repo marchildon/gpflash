@@ -97,7 +97,7 @@ inline void check_mll_optz_result(const MllOptzResult& mll_optz_result, const ch
     if (!mll_optz_result.has_hp_prior() && mll_optz_result.ln_prior_val != 0.0)
         throw ErrorInvalidInput(
                 error_prefix(caller, "MllOptzResult::ln_prior_val") + " must be 0 for a fit without a prior (got "
-                + std::to_string(mll_optz_result.ln_prior_val) + ").");
+                + to_val_string(mll_optz_result.ln_prior_val) + ").");
     check_hp_val(
             mll_optz_result.hp_val_struct,
             mll_optz_result.hp_optz_layout().n_dim,

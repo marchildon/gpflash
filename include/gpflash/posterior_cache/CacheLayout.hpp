@@ -343,7 +343,7 @@ inline void unpack_lower_inplace(arma::mat& mat_lower) {
 // ── Cross-checks ─────────────────────────────────────────────────────────────
 
 // The arrays load one at a time, so these confirm they describe one model: a file whose parts disagree would
-// otherwise index out of bounds under ARMA_NO_DEBUG. One check per rule, so a failure names what is wrong.
+// otherwise index out of bounds with Armadillo's checks off. One check per rule, so a failure names what is wrong.
 inline void check_loaded_array_shapes(
         const gpflash::detail::PosteriorPrecompute& post_precompute,
         const int n_train_stored,

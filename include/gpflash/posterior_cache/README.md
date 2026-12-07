@@ -68,10 +68,11 @@ Reading never creates, modifies or removes a file. A read raises `ErrorInvalidIn
 `peek_info` reads the header alone, so it raises only for a missing or unreadable file, a format version it does not
 read, or an impossible stored value.
 
-A write raises `ErrorInvalidInput` when the destination holds a file that is not a GpFlash cache (checked before
-anything is written), when the header would fail a load's checks, or when a write or the final rename fails. It
-writes to a temporary beside the destination and renames it over, so a failed save leaves any previous file intact
-and removes its temporary; nothing else is ever removed.
+A write raises `ErrorInvalidInput` when the destination holds a file that is not a GpFlash cache or cannot be read
+(checked before anything is written), when the header would fail a load's checks, or when a write or the final rename
+fails. It writes to a temporary with a random suffix beside the destination and renames it over, so a failed save
+leaves any previous file intact and removes its temporary; nothing else is ever removed. After a save fails part way,
+as on a full disk, HDF5 may print "infinite loop closing library" at exit; this is harmless.
 
 ## Format versions
 

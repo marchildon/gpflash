@@ -86,8 +86,8 @@ inline double calc_objective_for_nlopt(const unsigned n, const double* x, double
         if (grad) {
             arma::vec grad_vec;
             const double objective_val = (*payload.objective_fun)(x_vec, &grad_vec);
-            // The objective fills this, so an under-filled vector would be read past its allocation: ARMA_NO_DEBUG
-            // removes the bounds check that would otherwise catch it.
+            // The objective fills this, so an under-filled vector would be read past its allocation where Armadillo's
+            // bounds checks are off.
             check_vec_len(grad_vec, n, "grad_vec", "calc_objective_for_nlopt", "The objective must fill every entry.");
             std::copy(grad_vec.memptr(), grad_vec.memptr() + n, grad);
 
@@ -105,27 +105,42 @@ inline double calc_objective_for_nlopt(const unsigned n, const double* x, double
 // Minimize `objective_fun` from `ln_hp_init_vec` inside [lb_vec, ub_vec], which NLopt enforces as native bound
 // constraints, reading +/-inf as "no bound". Convergence is by relative step and relative objective change.
 //
+// ln_hp_unit_vec, where not empty, is the logarithm of the unit each entry is measured in (OptzRegion::ln_hp_unit_vec):
+// NLopt then searches x + ln_hp_unit_vec, so its relative step tolerance does not depend on the inputs' units, and the
+// point and every value given or returned here stay in natural log space.
+//
 // Fills every LocalOptzResult field, so its postcondition runs here.
 inline LocalOptzResult run_local_optz(
         const ObjectiveFun& objective_fun,
         const arma::vec& ln_hp_init_vec,
         const arma::vec& lb_vec,
         const arma::vec& ub_vec,
-        const OptzOptions& optz_opts) {
+        const OptzOptions& optz_opts,
+        const arma::vec& ln_hp_unit_vec = arma::vec()) {
     // At least one: check_optz_options refuses a fit with nothing to search.
     const unsigned n_hp_optz = static_cast<unsigned>(ln_hp_init_vec.n_elem);
     LocalOptzResult local_optz_result;
 
+    // The search's coordinates are x + ln_hp_unit_vec; the bounds shift with it, and +/-inf stays inf.
+    const bool is_shifted = !ln_hp_unit_vec.is_empty();
+    const ObjectiveFun shifted_objective_fun = [&objective_fun, &ln_hp_unit_vec](
+                                                       const arma::vec& ln_hp_shifted_vec, arma::vec* grad_vec_out) {
+        return objective_fun(ln_hp_shifted_vec - ln_hp_unit_vec, grad_vec_out);
+    };
+    const arma::vec lb_search_vec = is_shifted ? arma::vec(lb_vec + ln_hp_unit_vec) : lb_vec;
+    const arma::vec ub_search_vec = is_shifted ? arma::vec(ub_vec + ln_hp_unit_vec) : ub_vec;
+    const arma::vec ln_hp_search_init_vec = is_shifted ? arma::vec(ln_hp_init_vec + ln_hp_unit_vec) : ln_hp_init_vec;
+
     nlopt::opt opt(to_nlopt_algorithm(optz_opts.numerical_optz_algorithm), n_hp_optz);
-    NloptCallbackPayload payload{&objective_fun, nullptr};
+    NloptCallbackPayload payload{is_shifted ? &shifted_objective_fun : &objective_fun, nullptr};
     opt.set_min_objective(&calc_objective_for_nlopt, &payload);
-    opt.set_lower_bounds(std::vector<double>(lb_vec.begin(), lb_vec.end()));
-    opt.set_upper_bounds(std::vector<double>(ub_vec.begin(), ub_vec.end()));
+    opt.set_lower_bounds(std::vector<double>(lb_search_vec.begin(), lb_search_vec.end()));
+    opt.set_upper_bounds(std::vector<double>(ub_search_vec.begin(), ub_search_vec.end()));
     opt.set_xtol_rel(optz_opts.rel_step_tol);
     opt.set_ftol_rel(optz_opts.rel_obj_tol);
     opt.set_maxeval(optz_opts.max_evals);
 
-    std::vector<double> ln_hp_nlopt_vec(ln_hp_init_vec.begin(), ln_hp_init_vec.end());
+    std::vector<double> ln_hp_nlopt_vec(ln_hp_search_init_vec.begin(), ln_hp_search_init_vec.end());
     double objective_val_nlopt = std::numeric_limits<double>::infinity();
     nlopt::result nlopt_result = nlopt::FAILURE;
     bool is_roundoff_limited = false;
@@ -152,6 +167,10 @@ inline LocalOptzResult run_local_optz(
     }
 
     local_optz_result.ln_hp_vec = arma::vec(ln_hp_nlopt_vec.data(), n_hp_optz);  // copy out of the std::vector
+    // Back to natural log space, clamped since the shift back can round a bound's point just outside it.
+    if (is_shifted)
+        local_optz_result.ln_hp_vec =
+                arma::min(arma::max(arma::vec(local_optz_result.ln_hp_vec - ln_hp_unit_vec), lb_vec), ub_vec);
     // Taken from the search rather than re-evaluated, which would cost a factorization. Valid on the
     // roundoff-limited path too, since NLopt assigns before it throws.
     local_optz_result.objective_val = objective_val_nlopt;

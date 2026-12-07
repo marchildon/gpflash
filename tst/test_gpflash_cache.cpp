@@ -18,15 +18,16 @@
 //  11) mean_only_roundtrip          a file saved without variance data reproduces the mean and its gradient
 //  12) mean_only_refuses_variance   both variance quantities and the joint posterior are refused, the mean is not
 //  13) load_mean_only_file         a load serves a file saved without variance data, refusing the variance
-//  14) save_refuses_foreign_destination  a non-cache file at the destination survives; the save throws
+//  14) save_refuses_foreign_destination  a non-cache or unreadable file at the destination survives; the save
+//                                  throws. A file at <path>.tmp survives a save
 //  15) verified_raises_on_stale_file  a file built from other inputs is reported, left intact, replaceable
 //  16) model_info_survives_resave  a loaded posterior re-saves with the original fit's identity, not zeros
 //  17) bound_method_round_trip     non-default eig_max bound methods survive a save and a resave
 //  18) summary_reports_mean_model_constant  to_summary_string puts every field on its own line, the mean model
 //                                  constant, the variance data and the symmetry kind in each state
 //  19) failed_save_removes_scratch_file  a save that fails part way through, in a write or only in a close, raises,
-//                                  leaves neither the .tmp nor the destination behind, and closes its own files but
-//                                  not the caller's
+//                                  leaves neither its scratch file nor the destination behind, and closes its own files
+//                                  but not the caller's
 //  20) default_cache_path_names_kernel_and_shape  the default file name, bare and after a directory either way
 //  21) header_slot_layout_is_pinned  every slot sits at its literal position, a header written slot by slot reads
 //                                  back with every field in its own slot, and every declared slot is visited
@@ -39,7 +40,8 @@
 //                                  it, also from a buffer with room for more rows
 //  25) disagreeing_parts_are_rejected  a mirror and the header's symmetry, the header's counts and the arrays', or a
 //                                  per-point vector or the packed factor and n_train, that disagree are refused, as
-//                                  is a packed factor the header promises and the file lacks
+//                                  is a packed factor the header promises and the file lacks, a value no fit writes,
+//                                  and a GpPosterior from load_precompute whose widths are not its kernel's
 //  26) lower_minor_version_loads   a file of minor version 0, its headers shorter, loads, the slots it lacks
 //                                  reading as 0; a header whose length is not its minor version's is refused
 //  27) minor_version_0_noise_placement  a file of minor version 0 for a noisy model whose k(x, x) is not 1, a symmetry
@@ -70,7 +72,10 @@ int main() {
 #include <thread>
 #include <vector>
 #if !defined(_WIN32)
+#include <dirent.h>        // opendir, to find a save's scratch files whatever their suffix
 #include <sys/resource.h>  // setrlimit, the file-size limit that fails a save part way through
+#include <sys/stat.h>      // chmod, for an unreadable destination
+#include <unistd.h>        // geteuid: root reads a file of any mode
 #include <csignal>         // SIGXFSZ, which the limit would otherwise raise
 #endif
 
@@ -106,6 +111,19 @@ inline void resize_file(const std::string& path, std::streamsize n_bytes) {
     std::ofstream output_stream(path, std::ios::binary | std::ios::trunc);
     output_stream.write(head.data(), n_bytes);
 }
+
+#if !defined(_WIN32)
+// How many files in the working directory have names starting with prefix.
+inline int count_with_prefix(const std::string& prefix) {
+    int n_found = 0;
+    if (DIR* dir = opendir(".")) {
+        while (const dirent* entry = readdir(dir))
+            if (std::string(entry->d_name).compare(0, prefix.size(), prefix) == 0) ++n_found;
+        closedir(dir);
+    }
+    return n_found;
+}
+#endif
 
 }  // namespace gpf_fs
 
@@ -356,9 +374,9 @@ void write_hand_made_file(const std::string& path, Tamper&& tamper, const bool i
     precompute.hp_gamma_vec = arma::ones<arma::vec>(n_dim);
     precompute.mean_model.degree_vec = arma::zeros<arma::uvec>(n_dim);
     precompute.hp_beta_vec = arma::ones<arma::vec>(1);
-    precompute.ydot_train_sq_norm_vec = arma::ones<arma::vec>(n_train);
-    precompute.lin_sol_sigma_residual_vec = arma::ones<arma::vec>(n_train);
     precompute.Ydot_nfeature_ntrain_mat = arma::ones<arma::mat>(n_dim, n_train);
+    precompute.ydot_train_sq_norm_vec = static_cast<double>(n_dim) * arma::ones<arma::vec>(n_train);  // the load checks
+    precompute.lin_sol_sigma_residual_vec = arma::ones<arma::vec>(n_train);
     arma::vec L_Sigma_packed_vec = cd::to_lower_packed_vec(arma::eye<arma::mat>(n_train, n_train));
 
     tamper(cache_info, precompute, L_Sigma_packed_vec);
@@ -900,21 +918,52 @@ bool test_save_refuses_foreign_destination() {
     const bool refused = throws_naming("save_precompute", [&] { posterior.save_precompute(path); })
             && throws_naming("save_precompute",
                              [&] { posterior.save_precompute(path, "", /*include_variance_data=*/false); });
-    std::ifstream in(path, std::ios::binary);
-    const std::string read_back{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-    const bool intact = read_back == foreign_content;
+    const auto read_file = [](const std::string& file_path) {
+        std::ifstream in(file_path, std::ios::binary);
+        return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    };
+    const bool intact = read_file(path) == foreign_content;
+
+    // A file the save cannot read is no less foreign. Root reads it whatever its mode, so the case needs another user.
+    bool unreadable_refused = true;
+#if !defined(_WIN32)
+    if (geteuid() != 0) {
+        chmod(path.c_str(), 0);
+        unreadable_refused = throws_naming("save_precompute", [&] { posterior.save_precompute(path); });
+        chmod(path.c_str(), S_IRUSR | S_IWUSR);
+        unreadable_refused = unreadable_refused && read_file(path) == foreign_content;
+    }
+#endif
     gpf_fs::remove(path);
 
-    const bool pass = refused && intact;
+    // A file beside the destination named as a scratch file might be is the caller's, and a save leaves it alone.
+    const std::string sibling_path = path + ".tmp";
+    {
+        std::ofstream out(sibling_path, std::ios::binary | std::ios::trunc);
+        out << foreign_content;
+    }
+    posterior.save_precompute(path);
+    const bool sibling_kept = read_file(sibling_path) == foreign_content;
+    gpf_fs::remove(sibling_path);
+    gpf_fs::remove(path);
+
+    const bool pass = refused && intact && unreadable_refused && sibling_kept;
     char detail[gpflash_test::kDetailLen];
-    std::snprintf(detail, sizeof(detail), "refused %d  intact %d", refused ? 1 : 0, intact ? 1 : 0);
+    std::snprintf(
+            detail,
+            sizeof(detail),
+            "refused %d  intact %d  unreadable_refused %d  sibling_kept %d",
+            refused ? 1 : 0,
+            intact ? 1 : 0,
+            unreadable_refused ? 1 : 0,
+            sibling_kept ? 1 : 0);
     report("save_refuses_foreign_destination", pass, detail);
 
     return pass;
 }
 
 // -----------------------------------------------------------------------
-// Test 19: a save whose writes fail part way through must raise, remove its .tmp scratch file and leave none of its
+// Test 19: a save whose writes fail part way through must raise, remove its scratch file and leave none of its
 // own files open, while a file the caller held open before the save stays open. A file-size limit of half the full
 // file lets the header arrays through and fails a later array's write; one just short of the full file lets every
 // write through and fails only a close, which Armadillo does not report. Skipped on Windows, which has no such limit,
@@ -923,7 +972,7 @@ bool test_save_refuses_foreign_destination() {
 bool test_failed_save_removes_scratch_file() {
     const GpPosterior posterior = make_fitted_posterior();
     const std::string path = "test_cache_failed_save.h5";
-    const std::string temp_path = path + ".tmp";
+    const std::string temp_prefix = path + ".tmp";  // the scratch file's name, before its random suffix
     gpf_fs::remove(path);
     posterior.save_precompute(path);
     const std::streamsize full_file_size = gpf_fs::file_size(path);
@@ -945,7 +994,7 @@ bool test_failed_save_removes_scratch_file() {
         setrlimit(RLIMIT_FSIZE, &short_file_limit);
         raised = raised && throws_naming("save_precompute", [&] { posterior.save_precompute(path); });
         setrlimit(RLIMIT_FSIZE, &original_limit);
-        scratch_removed = scratch_removed && !std::ifstream(temp_path).good();
+        scratch_removed = scratch_removed && gpf_fs::count_with_prefix(temp_prefix) == 0;
         destination_absent = destination_absent && !std::ifstream(path).good();
     }
     std::signal(SIGXFSZ, previous_handler);
@@ -954,7 +1003,6 @@ bool test_failed_save_removes_scratch_file() {
     const bool files_closed = H5Fget_obj_count(H5F_OBJ_ALL, H5F_OBJ_FILE) == 1;  // the caller's alone
     if (caller_file_kept) H5Fclose(caller_file_id);
     gpf_fs::remove(caller_path);
-    gpf_fs::remove(temp_path);
     gpf_fs::remove(path);
 
     const bool pass = raised && scratch_removed && destination_absent && files_closed && caller_file_kept;
@@ -1538,6 +1586,30 @@ bool test_disagreeing_parts_are_rejected() {
     const bool residual_short_refused = is_refused([](cache::CacheInfo&, PosteriorPrecompute& precompute, arma::vec&) {
         precompute.lin_sol_sigma_residual_vec = arma::ones<arma::vec>(4);
     });
+    // Values no fit writes, at the right lengths: a NaN point, a length scale that is not positive, squared norms that
+    // are not the points', a NaN residual, and a factor whose diagonal is not positive.
+    const bool values_refused = is_refused([](cache::CacheInfo&, PosteriorPrecompute& precompute, arma::vec&) {
+                                    precompute.Ydot_nfeature_ntrain_mat(1, 2) = arma::datum::nan;
+                                })
+            && is_refused([](cache::CacheInfo&, PosteriorPrecompute& precompute, arma::vec&) {
+                                    precompute.hp_gamma_vec(0) = -1.0;
+                                })
+            && is_refused([](cache::CacheInfo&, PosteriorPrecompute& precompute, arma::vec&) {
+                                    precompute.ydot_train_sq_norm_vec *= 2.0;
+                                })
+            && is_refused([](cache::CacheInfo&, PosteriorPrecompute& precompute, arma::vec&) {
+                                    precompute.lin_sol_sigma_residual_vec(0) = arma::datum::nan;
+                                })
+            && is_refused([](cache::CacheInfo&, PosteriorPrecompute&, arma::vec& L_Sigma_packed_vec) {
+                                    L_Sigma_packed_vec(0) = 0.0;
+                                });
+    // load_precompute, the format layer, does not know a kernel's widths, so it returns a file whose kernel extras
+    // SqExp does not declare; a GpPosterior refuses to adopt it.
+    write_hand_made_file(path, [](cache::CacheInfo&, PosteriorPrecompute& precompute, arma::vec&) {
+        precompute.hp_kern_extra_vec = {1.0};
+    });
+    const bool adopt_refused = gpflash_test::rejects(
+            [&path] { GpPosterior(cache::load_precompute(path, gpflash::kernel::KernelId::SqExp)); });
     // Refused by load_doubles_into's "cannot read", not its length-mismatch message; its no-dataset and failed-read
     // branches share that wording, so this pins the function, not the branch.
     write_hand_made_file(
@@ -1549,12 +1621,13 @@ bool test_disagreeing_parts_are_rejected() {
 
     const bool pass = plain_loads && mirrored_loads && symmetry_without_mirror_refused
             && mirror_without_symmetry_refused && mirror_short_refused && packed_short_refused && packed_missing_refused
-            && stored_n_train_refused && stored_n_feature_refused && sq_norm_short_refused && residual_short_refused;
+            && stored_n_train_refused && stored_n_feature_refused && sq_norm_short_refused && residual_short_refused
+            && values_refused && adopt_refused;
     char detail[gpflash_test::kDetailLen];
     std::snprintf(
             detail,
             sizeof(detail),
-            "loads %d %d  refused %d %d %d %d %d  counts %d %d  per_point %d %d",
+            "loads %d %d  refused %d %d %d %d %d  counts %d %d  per_point %d %d  values %d  adopt %d",
             plain_loads ? 1 : 0,
             mirrored_loads ? 1 : 0,
             symmetry_without_mirror_refused ? 1 : 0,
@@ -1565,7 +1638,9 @@ bool test_disagreeing_parts_are_rejected() {
             stored_n_train_refused ? 1 : 0,
             stored_n_feature_refused ? 1 : 0,
             sq_norm_short_refused ? 1 : 0,
-            residual_short_refused ? 1 : 0);
+            residual_short_refused ? 1 : 0,
+            values_refused ? 1 : 0,
+            adopt_refused ? 1 : 0);
     report("disagreeing_parts_are_rejected", pass, detail);
     return pass;
 }

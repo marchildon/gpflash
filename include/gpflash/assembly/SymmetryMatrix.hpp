@@ -51,6 +51,15 @@ inline std::ptrdiff_t calc_packed_lower_offset(const int i_col, const int n_trai
     return static_cast<std::ptrdiff_t>(i_col) * n_train - static_cast<std::ptrdiff_t>(i_col) * (i_col - 1) / 2;
 }
 
+// The mirrored diagonal's squared distance ||ydot - S ydot||^2, four times the squared norm over the flipped features,
+// clamped as every other squared distance is, so a far point whose norm overflows gives the kernel's far value, not
+// NaN.
+inline arma::vec calc_mirror_diag_sq_dist_vec(const arma::vec& ydot_flipped_sq_norm_vec) {
+    arma::vec sq_dist_vec = 4.0 * ydot_flipped_sq_norm_vec;
+    sq_dist_vec.transform([](const double sq_dist) { return clamp_sq_dist(sq_dist); });
+    return sq_dist_vec;
+}
+
 // ── The mirrored cross term, a column at a time ────────────────────────────
 
 // One column of the mirrored Gram half: entries [i_col + 1, n_train) of column i_col, over the flipped
@@ -114,7 +123,7 @@ inline void calc_gram_preserved_to_kmat_inplace(
     // S x_i differs from x_i in the flipped dimensions alone, so the mirrored diagonal's squared distance is
     // four times their squared norm. One call over the whole diagonal, outside the column loop, which writes
     // off-diagonal entries only.
-    arma::vec kern_mirror_diag_vec = 4.0 * ydot_flipped_sq_norm_vec;
+    arma::vec kern_mirror_diag_vec = calc_mirror_diag_sq_dist_vec(ydot_flipped_sq_norm_vec);
     arma::vec kern_common_rdot_mirror_diag_vec;
     if (store_hp_grad_factors) {
         kern_common_rdot_mirror_diag_vec.set_size(n_train);
@@ -303,8 +312,8 @@ inline arma::vec calc_symmetry_kern_mirror_diag_val_vec(
         const double* hp_kern_extra_ptr) {
     const arma::vec feature_mirror_sign_vec = kern_fun.calc_feature_mirror_sign_vec(symmetry_spec.mirror_sign_vec);
     const arma::uvec idx_flipped_vec = arma::find(feature_mirror_sign_vec < 0.0);
-    arma::vec kern_mirror_diag_vec =
-            4.0 * arma::sum(arma::square(Ydot_nfeature_npoint_mat.rows(idx_flipped_vec)), 0).t();
+    arma::vec kern_mirror_diag_vec = calc_mirror_diag_sq_dist_vec(
+            arma::sum(arma::square(Ydot_nfeature_npoint_mat.rows(idx_flipped_vec)), 0).t());
     kern_fun.calc_kern_val_inplace(
             kern_mirror_diag_vec.memptr(), static_cast<std::ptrdiff_t>(kern_mirror_diag_vec.n_elem), hp_kern_extra_ptr);
 
@@ -324,6 +333,28 @@ inline arma::vec calc_symmetry_kern_diag_val_vec(
                       kern_fun, Ydot_nfeature_npoint_mat, symmetry_spec, hp_kern_extra_ptr);
 }
 
+// The first point where an odd model is zero by construction, or -1 for none. k_sym(x, x) = k(x, x) - k(x, S x)
+// vanishes on the mirror plane, and for a kernel such as Periodic also wherever S x is a period away; within rounding
+// of k(x, x) it is taken as zero. The test reads the kernel at the model's hyperparameters, so the build and
+// conditioning refuse the same points.
+inline arma::sword find_point_on_mirror_plane(
+        const kernel::KernelBase& kern_fun,
+        const arma::mat& Ydot_nfeature_npoint_mat,
+        const arma::vec& ydot_sq_norm_vec,
+        const SymmetrySpec& symmetry_spec,
+        const double* hp_kern_extra_ptr) {
+    if (!symmetry_spec.is_odd_symmetry()) return -1;
+    // k(x, x) - k(x, S x) carries a rounding error of a few eps times k(x, x).
+    const double mirror_plane_rel_tol = 16.0 * arma::datum::eps;
+    const arma::vec kern_diag_vec = kern_fun.calc_kern_diag_val_vec(ydot_sq_norm_vec, hp_kern_extra_ptr);
+    const arma::vec kern_sym_diag_vec = calc_symmetry_kern_diag_val_vec(
+            kern_fun, Ydot_nfeature_npoint_mat, ydot_sq_norm_vec, symmetry_spec, hp_kern_extra_ptr);
+    for (arma::uword i_point = 0; i_point < kern_sym_diag_vec.n_elem; ++i_point)
+        if (!(kern_sym_diag_vec(i_point) > mirror_plane_rel_tol * kern_diag_vec(i_point)))
+            return static_cast<arma::sword>(i_point);
+    return -1;
+}
+
 // d(k_sym(x', x'))/d(x'), (n_dim, n_post), where k_sym(x', x') = k(x', x') + parity_sign k(x', S x'). Only the
 // mirrored term moves with the query, and the base kernel is stationary, so k(x', S x') is a function of x' - S x'
 // and its total derivative is (I - S) times the derivative in its first point alone: twice that in a flipped
@@ -341,7 +372,7 @@ inline arma::mat calc_symmetry_d_kern_diag_val_d_x_post_mat(
 
     // The mirrored diagonal's own c^(rdot). Its value comes back in the input buffer and is not wanted here.
     arma::vec kern_mirror_diag_vec =
-            4.0 * arma::sum(arma::square(Ydot_nfeature_npost_mat.rows(idx_flipped_vec)), 0).t();
+            calc_mirror_diag_sq_dist_vec(arma::sum(arma::square(Ydot_nfeature_npost_mat.rows(idx_flipped_vec)), 0).t());
     arma::vec kern_common_rdot_mirror_diag_vec(n_post);
     kern_fun.calc_kern_val_and_common_rdot_inplace(
             kern_mirror_diag_vec.memptr(),

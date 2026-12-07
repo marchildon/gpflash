@@ -65,6 +65,12 @@ function Build-Source($Name, $SourceDir, $CmakeArgs) {
 # the optimized kernels, which cl cannot. C_LAPACK is OpenBLAS's C translation of LAPACK, so no Fortran. Its own
 # threads rather than OpenMP, which with clang-cl would mean a second OpenMP runtime beside the module's vcomp140.
 $OpenBlasDir = Get-Source "openblas" "https://github.com/OpenMathLib/OpenBLAS/releases/download/v$OpenBlasVersion/OpenBLAS-$OpenBlasVersion.tar.gz" $OpenBlasSha256 "OpenBLAS-$OpenBlasVersion"
+# Upstream fixes made after 0.3.34, without which DGEMM overflows a kernel's stack buffer on AVX-512 CPUs (AMD Zen 4
+# and 5, Intel Ice Lake) and crashes; each file names its pull request.
+foreach ($Patch in Get-ChildItem (Join-Path $PSScriptRoot "openblas_patches") -Filter *.diff | Sort-Object Name) {
+    git -C $OpenBlasDir apply $Patch.FullName
+    if ($LASTEXITCODE -ne 0) { throw "OpenBLAS patch $($Patch.Name) failed" }
+}
 Build-Source "openblas" $OpenBlasDir @(
     "-DCMAKE_C_COMPILER=clang-cl",
     "-DCMAKE_MT=mt",

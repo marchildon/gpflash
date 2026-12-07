@@ -7,7 +7,8 @@ Two layers:
   (``TrainingData``, ``select_hp_with_max_mll``, ``GpPosterior``, ...), where points are
   columns: ``X_ndim_ntrain_mat`` is (n_dim, n_train).
 
-``gpflash.torch`` adds the posterior and the MLL as torch tensors with gradients; it is not imported here, so
+``gpflash.botorch`` (``pip install gpflash[botorch]``) adds GpFlash as a BoTorch model, and
+``gpflash.torch`` the posterior and the MLL as torch tensors with gradients; neither is imported here, so
 ``import gpflash`` never imports torch.
 
 Fits and queries release the GIL. The cache calls (``peek_info``, ``peek_kernel_id``, ``load_posterior``,
@@ -33,6 +34,7 @@ from ._core import (
     JointPosteriorOptions,
     JointPosteriorResult,
     KernelId,
+    LeaveOneOutResult,
     LocalOptzResult,
     MllHpGrad,
     MllOptzResult,
@@ -48,9 +50,14 @@ from ._core import (
     PosteriorOptions,
     PosteriorResult,
     PosteriorSampleOptions,
+    PosteriorSamplePaths,
+    PriorResult,
+    SamplePathOptions,
+    SamplePathResult,
     SymmetryKind,
     SymmetrySpec,
     TrainingData,
+    XSpreadMethod,
     __version__,
     calc_default_cache_path,
     eval_mll,
@@ -70,7 +77,7 @@ from ._core import (
     select_hp_with_max_mll,
     to_multistart_report_string,
 )
-from ._gp import GaussianProcess, PosteriorPrediction
+from ._gp import GaussianProcess, PosteriorPrediction, SamplePathPrediction, SamplePaths
 
 __all__ = [
     "COND_MAX_DEFAULT",
@@ -90,6 +97,7 @@ __all__ = [
     "JointPosteriorOptions",
     "JointPosteriorResult",
     "KernelId",
+    "LeaveOneOutResult",
     "LocalOptzResult",
     "MllHpGrad",
     "MllOptzResult",
@@ -106,9 +114,16 @@ __all__ = [
     "PosteriorPrediction",
     "PosteriorResult",
     "PosteriorSampleOptions",
+    "PosteriorSamplePaths",
+    "PriorResult",
+    "SamplePathOptions",
+    "SamplePathPrediction",
+    "SamplePathResult",
+    "SamplePaths",
     "SymmetryKind",
     "SymmetrySpec",
     "TrainingData",
+    "XSpreadMethod",
     "__version__",
     "calc_default_cache_path",
     "eval_mll",

@@ -18,16 +18,19 @@
 #include <utility>  // std::move
 
 #include "gpflash/core/Platform.hpp"                        // GPFLASH_HAVE_POSTERIOR_CACHE
+#include "gpflash/inputs/ModelOptions.hpp"                  // ModelOptions
 #include "gpflash/kernels/KernelDispatch.hpp"               // kernel_by_id
 #include "gpflash/posterior_cache/PosteriorContents.hpp"    // cache::PosteriorContents
 #include "gpflash/posterior_cache/PosteriorModelInfo.hpp"   // cache::PosteriorModelInfo
 #include "gpflash/posterior_cache/PosteriorPrecompute.hpp"  // PosteriorPrecompute
 #include "gpflash/posterior_eval/JointPosterior.hpp"        // JointPosteriorEval
 #include "gpflash/posterior_eval/PosteriorCondition.hpp"    // condition_precompute_inplace
+#include "gpflash/posterior_eval/PosteriorLeaveOneOut.hpp"  // LeaveOneOutResult, PriorResult
 #include "gpflash/posterior_eval/PosteriorOptions.hpp"      // PosteriorOptions
 #include "gpflash/posterior_eval/PosteriorQuery.hpp"        // detail::eval_precompute
 #include "gpflash/posterior_eval/PosteriorResult.hpp"       // PosteriorResult
 #include "gpflash/posterior_eval/PosteriorSample.hpp"       // PosteriorSampleOptions, calc_sample_post_cube
+#include "gpflash/posterior_eval/PosteriorSamplePaths.hpp"  // PosteriorSamplePaths, SamplePathOptions
 #if GPFLASH_HAVE_POSTERIOR_CACHE
 #include "gpflash/posterior_cache/PosteriorCache.hpp"  // cache::save_precompute, load_precompute_for_file_kernel
 #endif
@@ -37,10 +40,16 @@ namespace gpflash {
 class GpPosterior {
    public:
     // Adopt a precompute that already exists, whether it came off a file or out of a build. Its model info
-    // travels with it so a later save_precompute records what produced it.
+    // travels with it so a later save_precompute records what produced it. Checked against its kernel's declared
+    // widths first, as contents from cache::load_precompute, the format layer, have not been, and a query would read
+    // past an array of the wrong length.
     explicit GpPosterior(gpflash::cache::PosteriorContents post_contents)
             : post_precompute_(std::move(post_contents.post_precompute)),
-              post_model_info_(std::move(post_contents.post_model_info)) {}
+              post_model_info_(std::move(post_contents.post_model_info)) {
+        // The model info first, which refuses a kernel id kern_fun() cannot look up.
+        cache::check_posterior_model_info(post_model_info_, "GpPosterior");
+        gpflash::detail::check_posterior_precompute(kern_fun(), post_precompute_, "GpPosterior");
+    }
 
     // ── Queries ──────────────────────────────────────────────────────────────
     // One kernel lookup per call, outside the per-point loops.
@@ -160,6 +169,29 @@ class GpPosterior {
                 .slice(0);
     }
 
+    // ── Sample paths ─────────────────────────────────────────────────────────
+    // n_path functions drawn from the posterior, each evaluable anywhere with its gradient (PosteriorSamplePaths.hpp).
+    // The same seed gives the same paths on every platform, up to rounding. For a kernel with a spectral draw
+    // (KernelBase::draw_spectral_var): the squared exponential, Matern and rational quadratic kernels.
+    PosteriorSamplePaths make_sample_paths(
+            const int n_path,
+            const arma::u64 seed = 0,
+            const SamplePathOptions& sample_path_opts = SamplePathOptions()) const {
+        return PosteriorSamplePaths(kern_fun(), post_precompute_, n_path, seed, sample_path_opts);
+    }
+
+    // ── Leave-one-out and the prior ──────────────────────────────────────────
+    // At every row, training point or conditioned observation: the residual and variance the other rows give there, at
+    // the same hyperparameters and mean model weights, from one O(n_train^3) inverse (PosteriorLeaveOneOut.hpp).
+    LeaveOneOutResult calc_leave_one_out() const {
+        return gpflash::detail::calc_leave_one_out_precompute(kern_fun(), post_precompute_);
+    }
+
+    // The prior at (n_dim, n_post) points: the mean model, and the covariance sigma_k^2 k, without the nugget or noise.
+    PriorResult eval_prior(const arma::mat& X_ndim_npost_mat) const {
+        return gpflash::detail::eval_prior_precompute(kern_fun(), post_precompute_, X_ndim_npost_mat);
+    }
+
     // ── Conditioning on more observations ────────────────────────────────────
     // Conditions this posterior on obs_data, with its known noise, at the same hyperparameters, nugget and mean model
     // weights: the factor gains their rows, O(n_train^2 m) (PosteriorCondition.hpp). post_model_info()'s mll and
@@ -172,7 +204,7 @@ class GpPosterior {
     // posterior plus one copy.
     GpPosterior condition_on_observations(const TrainingData& obs_data) const {
         gpflash::detail::check_conditioning_inputs(
-                post_precompute_, post_model_info_, obs_data, "GpPosterior::condition_on_observations");
+                kern_fun(), post_precompute_, post_model_info_, obs_data, "GpPosterior::condition_on_observations");
         const arma::uword n_capacity_min =
                 static_cast<arma::uword>(post_precompute_.n_train) + obs_data.X_ndim_ntrain_mat.n_cols;
         GpPosterior cond_posterior(gpflash::cache::PosteriorContents{
@@ -229,6 +261,23 @@ class GpPosterior {
 
     // The kernel the fit used, and the one every query above evaluates.
     kernel::KernelId kernel_id() const { return post_model_info_.kernel_id; }
+
+    // The model options the fit used, as far as the posterior records them: the kernel, the mean model, the symmetry,
+    // cond_max and both eigenvalue bounds. A field the record leaves unset, as a file of format 1.0 may, keeps its
+    // default.
+    ModelOptions model_options() const {
+        ModelOptions model_opts;
+        model_opts.kernel_id = post_model_info_.kernel_id;
+        model_opts.has_mean_model_constant = post_precompute_.mean_model.has_constant;
+        model_opts.mean_model_degree_vec = post_precompute_.mean_model.degree_vec;
+        model_opts.symmetry_spec = post_precompute_.symmetry_spec;
+        if (post_model_info_.cond_max > 0.0) model_opts.cond_max = post_model_info_.cond_max;
+        if (post_model_info_.kmat_eig_max_ub_method != EigMaxUbMethod::End)
+            model_opts.kmat_eig_max_ub_method = post_model_info_.kmat_eig_max_ub_method;
+        if (post_model_info_.mean_model_eig_max_ub_method != EigMaxUbMethod::End)
+            model_opts.mean_model_eig_max_ub_method = post_model_info_.mean_model_eig_max_ub_method;
+        return model_opts;
+    }
 
     // The hash of the inputs this was built from, or the one recorded in the file it was loaded from.
     arma::u64 input_hash() const { return post_model_info_.input_hash; }

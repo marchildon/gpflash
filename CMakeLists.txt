@@ -43,7 +43,9 @@ endif()
 # ARMA_USE_BLAS and ARMA_USE_LAPACK let Armadillo's own operations call the same library.
 # ARMA_DONT_USE_FORTRAN_HIDDEN_ARGS stays off: BlasLapack.hpp follows Armadillo's hidden-length setting, and a
 # gfortran-built LAPACK needs the lengths (GCC bug 90329).
-# ARMA_NO_DEBUG drops Armadillo's bounds checks; the library's own checks guard what reaches its loops. Optional, below.
+# ARMA_NO_DEBUG drops Armadillo's debug mode, and its bounds checks only in releases before 14; later releases drop
+# them only with ARMA_DONT_CHECK_CONFORMANCE. The library's own checks guard what reaches its loops either way.
+# Optional, below.
 # ARMA_USE_HDF5 selects the save path posterior_cache/ needs; a consumer compiling without it would get a different
 # one that does not work.
 # ARMA_64BIT_WORD is Armadillo's default on a 64-bit target, stated because an n_train by n_train buffer passes 2^31

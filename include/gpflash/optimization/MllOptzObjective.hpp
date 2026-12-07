@@ -24,6 +24,7 @@
 #include "gpflash/optimization/search_space/HpOptzLayout.hpp"   // HpOptzLayout, build_hp_optz_layout, the codec
 #include "gpflash/optimization/search_space/HpPrior.hpp"        // HpPriorByBlock, calc_ln_prior_sum
 #include "gpflash/optimization/search_space/OptzOptions.hpp"    // OptzOptions, to_hp_prior_by_block
+#include "gpflash/optimization/search_space/XSpread.hpp"        // calc_x_spread_vec, calc_ln_hp_unit_vec
 #include "gpflash/training/EvalMll.hpp"                         // build_mll_factorization, add_mll_hp_grad_inplace
 #include "gpflash/training/EvalVariances.hpp"                   // EvalVariances
 #include "gpflash/training/MllHpGrad.hpp"                       // MllHpGrad, read off ObjectiveEval's mll_result
@@ -44,6 +45,7 @@ class MllOptzObjective {
             : kern_fun_(kernel::kernel_by_id(optz_opts.model_options.kernel_id)),
               x_center_vec_(
                       kern_fun_.calc_x_center_vec(train_data.X_ndim_ntrain_mat, optz_opts.model_options.symmetry_spec)),
+              x_spread_vec_(calc_x_spread_vec(train_data.X_ndim_ntrain_mat, x_center_vec_, optz_opts, caller)),
               Basis_ntrain_nbasis_mat_(mean::calc_train_basis_mat(
                       mean::make_mean_model(
                               optz_opts.model_options, static_cast<int>(train_data.X_ndim_ntrain_mat.n_rows), caller),
@@ -68,6 +70,7 @@ class MllOptzObjective {
                               "OptzOptions::hp_kern_extra_fixed_vec",
                               caller),
                       caller)),
+              ln_hp_unit_vec_(calc_ln_hp_unit_vec(hp_optz_layout_, x_spread_vec_)),
               hp_prior_by_block_(to_hp_prior_by_block(optz_opts)),
               has_hp_prior_(has_read_hp_prior(hp_optz_layout_, hp_prior_by_block_)),
               // Only SLSQP asks for a gradient where it just evaluated the value; CCSAQ asks for both at once.
@@ -81,6 +84,8 @@ class MllOptzObjective {
 
     const arma::mat& Basis_ntrain_nbasis_mat() const { return Basis_ntrain_nbasis_mat_; }
     const arma::vec& x_center_vec() const { return x_center_vec_; }
+    // The spread hp_gamma is searched relative to, empty for the inputs' units (OptzOptions::x_spread_method).
+    const arma::vec& x_spread_vec() const { return x_spread_vec_; }
 
     // The priors every evaluation runs with, and whether any is read, which adds the log prior to the objective.
     const HpPriorByBlock& hp_prior_by_block() const { return hp_prior_by_block_; }
@@ -171,10 +176,15 @@ class MllOptzObjective {
 
         // Skipped without a prior, so that objective is exactly -MLL.
         objective_eval.objective_val = objective_eval.neg_mll;
+        // With a spread, hp_gamma's prior reads gamma_d * s_d, so ln(s_d) is added; the gradient in log space is the
+        // same.
         if (has_hp_prior_) {
             arma::vec d_ln_prior_d_ln_hp_vec;
             objective_eval.ln_prior_val = calc_ln_prior_sum(
-                    hp_optz_layout_, hp_prior_by_block_, ln_hp_optz_vec, eval_grad ? &d_ln_prior_d_ln_hp_vec : nullptr);
+                    hp_optz_layout_,
+                    hp_prior_by_block_,
+                    ln_hp_unit_vec_.is_empty() ? ln_hp_optz_vec : arma::vec(ln_hp_optz_vec + ln_hp_unit_vec_),
+                    eval_grad ? &d_ln_prior_d_ln_hp_vec : nullptr);
             objective_eval.objective_val -= objective_eval.ln_prior_val;
             if (eval_grad) objective_eval.grad_vec -= d_ln_prior_d_ln_hp_vec;
         }
@@ -186,6 +196,8 @@ class MllOptzObjective {
     const kernel::KernelBase& kern_fun_;
     // The point the kernel measures the training points from, fixed through a fit.
     const arma::vec x_center_vec_;
+    // The spread s_d of the inputs hp_gamma is searched relative to, empty for none; declared after x_center_vec_.
+    const arma::vec x_spread_vec_;
     // The mean model basis at the training points, fixed through a fit.
     const arma::mat Basis_ntrain_nbasis_mat_;
     const TrainingData& train_data_;
@@ -193,6 +205,8 @@ class MllOptzObjective {
     // OptzOptions::hp_sig2_k_fixed, read only where the layout says hp_sig2_k is fixed.
     const double hp_sig2_k_fixed_;
     const HpOptzLayout hp_optz_layout_;
+    // ln(s_d) at each searched hp_gamma component, 0 elsewhere; empty without a spread. After the layout.
+    const arma::vec ln_hp_unit_vec_;
     const HpPriorByBlock hp_prior_by_block_;
     const bool has_hp_prior_;  // declared after the two members it is built from
     // Whether a value-only evaluation keeps the gradient's extras, so its factorization can serve a gradient after it.

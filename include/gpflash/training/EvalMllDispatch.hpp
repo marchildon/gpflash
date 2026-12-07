@@ -26,9 +26,9 @@ namespace detail {
 
 // ── Input validation ─────────────────────────────────────────────────────────
 
-// Every input the evaluation reads except the mean model, which make_mean_model and calc_train_basis_mat check.
-// Load-bearing rather than defensive: ARMA_NO_DEBUG removes Armadillo's bounds checks, so a mispacked hyperparameter
-// block reads past its allocation.
+// Every input the evaluation reads except the mean model, which make_mean_model and calc_train_basis_mat check, and
+// the training data, which eval_mll checks first. Load-bearing rather than defensive: with Armadillo's bounds checks
+// off, a mispacked hyperparameter block reads past its allocation.
 inline void check_eval_mll_inputs(
         const kernel::KernelBase& kern_fun,
         const TrainingData& train_data,
@@ -37,7 +37,6 @@ inline void check_eval_mll_inputs(
         const EvalVariances& eval_variances) {
     const int n_dim = static_cast<int>(train_data.X_ndim_ntrain_mat.n_rows);
 
-    check_training_data(train_data, "eval_mll");
     check_hp_val(hp_val_struct, n_dim, kern_fun.n_hp_kern_extra(n_dim), "eval_mll");
     check_model_options(model_opts, "eval_mll");
     check_symmetry_applies(
@@ -61,6 +60,8 @@ inline MllResult eval_mll(
         const HpVal& hp_val_struct,
         const ModelOptions& model_opts,
         const bool eval_grad) {
+    // The training data first, so a fault in it is named as that rather than as a noise that cannot be resolved.
+    check_training_data(train_data, "eval_mll");
     EvalVariances eval_variances;
     eval_variances.sig2_f_val = select_sig2_f_val(train_data, hp_val_struct.hp_sig2_f_val, "eval_mll");
     eval_variances.hp_sig2_k = hp_val_struct.hp_sig2_k;

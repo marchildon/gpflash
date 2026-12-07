@@ -32,9 +32,8 @@ namespace detail {
 // ── Splitting the independent optimizations over processes ───────────────────
 
 // Two counts, which are not the same: how many processes the fit is spread over, which is the context's, and how
-// many of them optimize, which is this one. max_parallel_ind_optz bounds memory -- each concurrent solve holds its
-// own (n_train, n_train) factorization -- so it caps the workers only: every process still reaches every
-// collective, the ones past the cap with zeros to contribute.
+// many of them optimize, which is this one. max_parallel_ind_optz caps the workers only: every process still reaches
+// every collective, the ones past the cap with zeros to contribute, and holds its own (n_train, n_train) buffer.
 inline int calc_n_optz_process(
         const OptzOptions& optz_opts, const ParallelContext& parallel_context, const int n_ind_optz) {
     return std::min(std::min(parallel_context.n_process(), optz_opts.max_parallel_ind_optz), n_ind_optz);
@@ -179,7 +178,12 @@ inline void run_ind_optz_inplace(
 
     // The backend enforces the bounds natively; the point comes back feasible.
     ind_optz_outcome_out.local_optz_result = run_local_optz(
-            counted_objective, ln_hp_init_vec, optz_region.constraint_lb_vec, optz_region.constraint_ub_vec, optz_opts);
+            counted_objective,
+            ln_hp_init_vec,
+            optz_region.constraint_lb_vec,
+            optz_region.constraint_ub_vec,
+            optz_opts,
+            optz_region.ln_hp_unit_vec);
 }
 
 // ── The search ───────────────────────────────────────────────────────────────

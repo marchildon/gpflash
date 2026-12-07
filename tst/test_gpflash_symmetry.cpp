@@ -147,16 +147,15 @@ double calc_mirrored_sq_dist(
 // The packed factor is the memory the mirrored term exists for: the base term's c^(rdot) lives in the strict
 // upper triangle, which the mirrored term cannot share. For this kernel c^(rdot) = -k, so a packed entry that
 // does not equal minus the mirrored value is either mispacked or captured from the wrong distance.
-bool test_kmat_vs_closed_form(const char* name, const bool is_even_symmetry, const int n_train) {
+bool test_kmat_vs_closed_form(
+        const char* name, const bool is_even_symmetry, const int n_train, const arma::vec& mirror_sign_vec) {
     const int n_dim = 3;
     const arma::mat X_ndim_ntrain_mat = make_points(n_dim, n_train);
     const arma::vec hp_gamma_vec = make_hp_gamma_vec(n_dim);
     const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
 
-    // A mirror that flips one of three dimensions, so the preserved and flipped halves are both non-empty
-    // and the two Gram halves differ.
     gpflash::SymmetrySpec symmetry_spec;
-    symmetry_spec.mirror_sign_vec = arma::vec{1.0, -1.0, 1.0};
+    symmetry_spec.mirror_sign_vec = mirror_sign_vec;
     symmetry_spec.is_even_symmetry = is_even_symmetry;
     // Spelled out rather than taken from the spec, so the reference does not read its weight through the code
     // under test.
@@ -220,6 +219,20 @@ bool test_kmat_vs_closed_form(const char* name, const bool is_even_symmetry, con
             worst_pair < kTolExact && worst_diag < kTolExact && worst_packed < kTolExact && packed_len_ok
                     && diag_varies,
             detail);
+}
+
+// Products over matrices with no rows, as a mirror that flips every feature gives the preserved half: zero, whatever
+// the output held. BLAS refuses a leading dimension of 0 and writes nothing, so the outputs start as NaN.
+bool test_products_over_no_rows(const char* name) {
+    const arma::mat lhs_mat(0, 4), rhs_mat(0, 3);
+    arma::mat self_mat(4, 4), cross_mat(4, 3);
+    self_mat.fill(arma::datum::nan);
+    cross_mat.fill(arma::datum::nan);
+    gpflash::detail::fill_inner_prod_self_lower_tri(lhs_mat, self_mat);
+    gpflash::detail::fill_inner_prod_mat(lhs_mat, rhs_mat, 1.0, cross_mat);
+    return report(
+            name,
+            arma::all(arma::vectorise(arma::trimatl(self_mat)) == 0.0) && arma::all(arma::vectorise(cross_mat) == 0.0));
 }
 
 // A query's k_* is built against the squared norms assembly returns, so they must be the norms of the scaled points
@@ -850,7 +863,8 @@ bool test_rejects_unsupported_base_kernel(const char* name) {
 }
 
 // Asserts an odd model rejects a training point on, or within rounding of, the mirror plane, where it is zero by
-// construction, and accepts one just outside that tolerance. An even model has no such point.
+// construction, and accepts one just outside that tolerance; the build and conditioning refuse the same points. An even
+// model has no such point.
 bool test_rejects_training_point_on_mirror_plane(const char* name) {
     const int n_dim = 2;
     const arma::mat X_ndim_ntrain_mat = make_points(n_dim, 7);
@@ -859,11 +873,12 @@ bool test_rejects_training_point_on_mirror_plane(const char* name) {
         X_moved_ndim_ntrain_mat(1, 3) = x_flipped;
         return X_moved_ndim_ntrain_mat;
     };
-    // Relative to the flipped dimension's largest |x|, which make_points keeps near 1: the rejected offset sits
-    // below sqrt(eps) of it and the accepted one well above.
+    // At hp_gamma 1, k_sym(x, x) / k(x, x) is about (2 x_flipped)^2 / 2 for SqExp: about 2e-20 at the near offset,
+    // below the rounding level, and 2e-12 at the off one, far above it.
+    const double x_near = 1e-10, x_off = 1e-6;
     const arma::mat X_on_plane_mat = with_flipped_coord(0.0);
-    const arma::mat X_near_plane_mat = with_flipped_coord(1e-10);
-    const arma::mat X_off_plane_mat = with_flipped_coord(1e-6);
+    const arma::mat X_near_plane_mat = with_flipped_coord(x_near);
+    const arma::mat X_off_plane_mat = with_flipped_coord(x_off);
 
     gpflash::SymmetrySpec odd_spec;
     odd_spec.mirror_sign_vec = arma::vec{1.0, -1.0};
@@ -876,12 +891,12 @@ bool test_rejects_training_point_on_mirror_plane(const char* name) {
                 symmetry_spec, X_moved_ndim_ntrain_mat, /*is_symmetrizable=*/true, "sq_exp", "test");
     };
 
-    const bool rejects_on = gpflash_test::rejects([&] { check_applies(odd_spec, X_on_plane_mat); });
-    const bool rejects_near = gpflash_test::rejects([&] { check_applies(odd_spec, X_near_plane_mat); });
-    const bool accepts_off = gpflash_test::accepts([&] { check_applies(odd_spec, X_off_plane_mat); });
-    const bool even_accepts_on = gpflash_test::accepts([&] { check_applies(even_spec, X_on_plane_mat); });
+    // The data screen refuses only a point exactly on the plane, which no hyperparameter moves off it.
+    const bool screen_ok = gpflash_test::rejects([&] { check_applies(odd_spec, X_on_plane_mat); })
+            && gpflash_test::accepts([&] { check_applies(odd_spec, X_near_plane_mat); })
+            && gpflash_test::accepts([&] { check_applies(even_spec, X_on_plane_mat); });
 
-    // The fit reaches the same check.
+    // The fit reaches the screen.
     const gpflash::TrainingData train_data{X_on_plane_mat, arma::vec(X_on_plane_mat.n_cols, arma::fill::ones), 0.0};
     gpflash::OptzOptions optz_opts;
     optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::SqExp;
@@ -889,17 +904,46 @@ bool test_rejects_training_point_on_mirror_plane(const char* name) {
     optz_opts.model_options.has_mean_model_constant = false;
     const bool fit_rejects_on = gpflash_test::rejects([&] { gpflash::select_hp_with_max_mll(train_data, optz_opts); });
 
+    // The build and conditioning refuse the same points at the same model: a training point and an observation near
+    // the plane, and for Periodic one where the mirrored point is a period away, hp_gamma x_flipped = 1 / 2.
+    const auto build_and_condition_agree =
+            [&](const gpflash::kernel::KernelId kernel_id, const double x_refused, const double x_accepted) {
+                gpflash::ModelOptions model_opts;
+                model_opts.kernel_id = kernel_id;
+                model_opts.symmetry_spec = odd_spec;
+                model_opts.has_mean_model_constant = false;
+                gpflash::HpVal hp_val_struct;
+                hp_val_struct.hp_gamma_vec = arma::ones<arma::vec>(n_dim);
+                hp_val_struct.hp_kern_extra_vec =
+                        arma::ones<arma::vec>(gpflash::kernel::kernel_by_id(kernel_id).n_hp_kern_extra(n_dim));
+                hp_val_struct.hp_sig2_k = 1.0;
+                const auto make_at = [&](const arma::mat& X_moved_ndim_ntrain_mat) {
+                    const gpflash::TrainingData moved_data{
+                            X_moved_ndim_ntrain_mat, arma::vec(X_moved_ndim_ntrain_mat.n_cols, arma::fill::ones), 0.01};
+                    return gpflash::make_posterior(moved_data, hp_val_struct, model_opts);
+                };
+                const auto condition_at = [&](const double x_flipped) {
+                    const gpflash::TrainingData obs_data{arma::mat(arma::vec{0.3, x_flipped}), arma::vec{1.0}, 0.01};
+                    make_at(X_ndim_ntrain_mat).condition_on_observations(obs_data);
+                };
+                return gpflash_test::rejects([&] { make_at(with_flipped_coord(x_refused)); })
+                        && gpflash_test::accepts([&] { make_at(with_flipped_coord(x_accepted)); })
+                        && gpflash_test::rejects([&] { condition_at(x_refused); })
+                        && gpflash_test::accepts([&] { condition_at(x_accepted); });
+            };
+    const bool sq_exp_agrees = build_and_condition_agree(gpflash::kernel::KernelId::SqExp, x_near, x_off);
+    const bool periodic_agrees = build_and_condition_agree(gpflash::kernel::KernelId::Periodic, 0.5, 0.25);
+
     char detail[kDetailLen];
     std::snprintf(
             detail,
             sizeof(detail),
-            "on %d  near %d  off %d  even %d  fit %d",
-            static_cast<int>(rejects_on),
-            static_cast<int>(rejects_near),
-            static_cast<int>(accepts_off),
-            static_cast<int>(even_accepts_on),
-            static_cast<int>(fit_rejects_on));
-    return report(name, rejects_on && rejects_near && accepts_off && even_accepts_on && fit_rejects_on, detail);
+            "screen %d  fit %d  sq_exp %d  periodic %d",
+            static_cast<int>(screen_ok),
+            static_cast<int>(fit_rejects_on),
+            static_cast<int>(sq_exp_agrees),
+            static_cast<int>(periodic_agrees));
+    return report(name, screen_ok && fit_rejects_on && sq_exp_agrees && periodic_agrees, detail);
 }
 
 // Asserts make_mean_model accepts a mean model basis whose every column has the model's parity about the mirror plane,
@@ -996,11 +1040,18 @@ bool test_kmat_diag_rounding_to_zero_fails_numerically(const char* name) {
 int main() {
     std::printf("== GpFlash symmetry kernel ==\n");
     bool ok = true;
-    ok &= test_kmat_vs_closed_form("kmat_vs_closed_form/even", /*is_even_symmetry=*/true, /*n_train=*/11);
-    ok &= test_kmat_vs_closed_form("kmat_vs_closed_form/odd", /*is_even_symmetry=*/false, /*n_train=*/11);
+    // A mirror that flips one of three dimensions, so the preserved and flipped halves are both non-empty and the two
+    // Gram halves differ; and one that flips all three, which leaves the preserved half no rows.
+    const arma::vec flip_one_vec{1.0, -1.0, 1.0};
+    const arma::vec flip_all_vec{-1.0, -1.0, -1.0};
+    ok &= test_kmat_vs_closed_form("kmat_vs_closed_form/even", /*is_even_symmetry=*/true, 11, flip_one_vec);
+    ok &= test_kmat_vs_closed_form("kmat_vs_closed_form/odd", /*is_even_symmetry=*/false, 11, flip_one_vec);
+    ok &= test_kmat_vs_closed_form("kmat_vs_closed_form/even_flip_all", /*is_even_symmetry=*/true, 11, flip_all_vec);
+    ok &= test_kmat_vs_closed_form("kmat_vs_closed_form/odd_flip_all", /*is_even_symmetry=*/false, 11, flip_all_vec);
     // Past PERF_OMP_MIN_N_POINT, so the column sweep runs threaded and each thread's own mirrored-run slice is
     // exercised. Below it the build is serial and a slice error cannot show.
-    ok &= test_kmat_vs_closed_form("kmat_vs_closed_form/threaded", /*is_even_symmetry=*/true, /*n_train=*/300);
+    ok &= test_kmat_vs_closed_form("kmat_vs_closed_form/threaded", /*is_even_symmetry=*/true, 300, flip_one_vec);
+    ok &= test_products_over_no_rows("products_over_no_rows");
     ok &= test_sq_norms_are_the_points("sq_norms_are_the_points");
     for (const gpflash::kernel::KernelId kernel_id : kSymmetrizableKernelIds) {
         const std::string kernel_name = gpflash::kernel::kernel_by_id(kernel_id).kernel_name();

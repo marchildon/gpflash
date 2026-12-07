@@ -22,7 +22,7 @@ Each directory depends only on the ones below it.
 | `optimization/` | `HpOptimizer`, `MllOptzObjective`, `MllOptzResult`, `MultistartReport` | `test_gpflash_optimizer`, `_optimizer_periodic`, `_optimizer_mpi`, `_multistart_report`, `_fit_controls` |
 | `multistart/` | `RunMultistart`, `MultistartResult`, `OptimumClusters`, `LatinHypercube` | `test_gpflash_multistart`, `_multistart_report` |
 | `local_optz/` | `LocalOptzResult` (the backend seam), `OptimizerNlopt` | `test_gpflash_local_optz` |
-| `search_space/` | `HpOptzLayout`, `OptzOptions`, `OptzRegion`, `ActiveBounds`, `HpAtBound`, `HpPrior` | `test_gpflash_search_space`, `_local_optz`, `_hp_prior` |
+| `search_space/` | `HpOptzLayout`, `OptzOptions`, `OptzRegion`, `XSpread`, `ActiveBounds`, `HpAtBound`, `HpPrior` | `test_gpflash_search_space`, `_local_optz`, `_hp_prior`, `_x_spread` |
 
 `search_space/` depends on `core/`, `inputs/` and `kernels/OptzSeeding.hpp`, which lives in `kernels/` because
 `KernelBase` names it.
@@ -40,7 +40,9 @@ absolute values, such as a previous fit's, without searching them. A fixed-value
 nothing; otherwise it has one entry per component, or one broadcast over the block, as the bounds do, and an entry > 0
 fixes its component while one < 0 leaves it free. A fixed component takes no entry in the flat vector, so the bounds,
 the start, the kernel's seeding, the Latin-hypercube samples and the priors cover the searched components only; the fit's
-`hp_val_struct` carries the fixed values, and `HpAtBound` reports a fixed component as not at a bound. A fixed
+`hp_val_struct` carries the fixed values, and `HpAtBound` reports a fixed component as not at a bound. A fully
+fixed block's bounds and start are not read; with only some components fixed, their entries must still be valid
+positive values, which are ignored. A fixed
 `hp_kern_extra` component is ignored for a kernel with no extras. The noise variance has no fixed-value option, since
 `TrainingData::sig2_f_val > 0` or `sig2_f_val_vec` already gives it as known. A fit that would search nothing, every `hp_gamma` component
 fixed with no other hyperparameter left, is refused: `eval_mll` and `make_posterior` evaluate the model at given
@@ -72,6 +74,15 @@ refused there; a fixed `hp_sig2_k` (`hp_sig2_k_fixed`) is not searched, so its p
 logarithm once, after checking the bounds in natural space; from there the search is in log space, and
 `MllOptzObjective` exponentiates per evaluation. `MultistartReport` exponentiates again, for display only.
 
+**The spread of the inputs.** With `OptzOptions::x_spread_method` or `x_scale_vec`, `search_space/XSpread.hpp` gives
+each input dimension a spread `s_d`, and the fit searches `hp_gamma_d` relative to it. The kernel reads the inputs only
+through `hp_gamma .* (x - x_center)`, so this is a fit on inputs divided by `s` without dividing them: `OptzRegion`
+reads the `hp_gamma` bounds as multiples of `1 / s_d` and starts at `1 / s_d`, `MllOptzObjective` evaluates
+`hp_gamma_prior` at `ln(hp_gamma_d s_d)`, and `run_local_optz` hands NLopt `ln(hp_gamma_d) + ln(s_d)`, so its relative
+step tolerance does not depend on the units. The point, the gradient, the result and every report stay in natural log
+space and the inputs' units. `OptzRegion::x_spread_vec` and `ln_hp_unit_vec` record the spread; both are empty with
+the option off, which leaves every step as it was.
+
 `MllOptzObjective` builds every evaluation's factor in one buffer it owns, and with SLSQP keeps the last value-only
 evaluation's factorization: SLSQP evaluates a point value-only in its line search and then asks for the gradient at
 the same point, which then costs only the gradient stage. Keeping it writes the objective, so one objective serves
@@ -97,7 +108,8 @@ Every number below is a judgment, not a derivation. The user-tunable ones and th
 | what | value | where |
 | --- | --- | --- |
 | first start, given | `OptzOptions::hp_val_init_struct` where set, in place of the two rows below; clamped into the constraint box when the bounds are enforced | `OptzRegion.hpp` |
-| first start, `hp_gamma` | `1 / stddev(X_d)`; a constant dimension gives 1 | `OptzRegion.hpp` |
+| first start, `hp_gamma` | `1 / stddev(X_d)`; a constant dimension gives 1; `1 / s_d` with a spread | `OptzRegion.hpp` |
+| the spread `s_d` | the standard deviation, the 5th to 95th percentile range or the median absolute deviation, the last two divided by their value for a standard normal so each equals the standard deviation for normal points; where it is 0, the standard deviation, then 1 | `XSpread.hpp` |
 | first start, other blocks | the `_init` options; a variance is a multiple of the residual variance of `f_val_train` about the mean model's least-squares fit while `scale_variance_bounds_by_residual_var` is set (the default) and that residual is positive, and absolute otherwise | `OptzRegion.hpp`, `MeanModel.hpp` |
 | remaining `n_ind_optz - 1` starts | Latin-hypercube points over the sampling box, which is the constraint box unless the kernel narrows it | `RunMultistart.hpp`, `LatinHypercube.hpp` |
 | best start candidate, with `n_sampled_start_candidate` > 0 | the lowest objective, without its gradient, over the first start, the default start and `n_sampled_start_candidate` Latin-hypercube points over the sampling box; a candidate that fails numerically is passed over. Its evaluations count among the solve's | `RunMultistart.hpp` |
@@ -176,8 +188,8 @@ rethrows its error, and every other process raises `ErrorPeerFailure`.
 The Latin-hypercube design is built from the generator's raw output, which the C++ standard fixes, so every process
 builds the same start points from the seed on any platform and standard library.
 
-`max_parallel_ind_optz` caps the processes optimizing at once, since each holds its own `n_train` by `n_train`
-factor. The effective count is `min(n_process, max_parallel_ind_optz, n_ind_optz)`, so a single-optimization fit
+`max_parallel_ind_optz` caps the processes optimizing at once, not memory: every process allocates its own
+`n_train` by `n_train` buffer. The effective count is `min(n_process, max_parallel_ind_optz, n_ind_optz)`, so a single-optimization fit
 optimizes on one process while the rest join its collectives.
 
 `MultistartResult` holds arrays with one column per optimization. Each process zeroes them, writes its own columns,

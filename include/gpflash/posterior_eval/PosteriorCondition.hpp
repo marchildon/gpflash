@@ -76,23 +76,28 @@ inline void check_kmat_eta_recorded(
                   "rows would get none. Build it again, or load a file saved by this version.");
 }
 
-// Refuses observations on an odd symmetry model's mirror plane, where the model is zero by construction: every flipped
-// dimension within sqrt(eps) of the plane in the kernel's scaled units, where k_sym(x, x) rounds to zero.
+// Refuses observations where an odd symmetry model is zero by construction, by the test the build applies to its
+// training points (find_point_on_mirror_plane).
 inline void check_obs_off_mirror_plane(
-        const PosteriorPrecompute& post_precompute, const arma::mat& X_ndim_nobs_mat, const char* caller) {
-    const SymmetrySpec& symmetry_spec = post_precompute.symmetry_spec;
-    if (!symmetry_spec.is_odd_symmetry()) return;
-    const arma::uvec idx_flipped_vec = arma::find(symmetry_spec.mirror_sign_vec < 0.0);
-    const arma::vec hp_gamma_flipped_vec = post_precompute.hp_gamma_vec.elem(idx_flipped_vec);
-    const double mirror_plane_tol = std::sqrt(arma::datum::eps);
-    for (arma::uword i_obs = 0; i_obs < X_ndim_nobs_mat.n_cols; ++i_obs) {
-        const arma::vec x_flipped_vec = X_ndim_nobs_mat.col(i_obs);
-        if (arma::all(arma::abs(hp_gamma_flipped_vec % x_flipped_vec.elem(idx_flipped_vec)) <= mirror_plane_tol))
-            throw ErrorInvalidInput(
-                    error_prefix(caller, "obs_data.X_ndim_ntrain_mat") + " has observation " + std::to_string(i_obs)
-                    + " on the mirror plane of an odd symmetry model, where the model is zero by construction. Drop "
-                      "the observation.");
-    }
+        const kernel::KernelBase& kern_fun,
+        const PosteriorPrecompute& post_precompute,
+        const arma::mat& X_ndim_nobs_mat,
+        const char* caller) {
+    if (!post_precompute.symmetry_spec.is_odd_symmetry()) return;
+    arma::vec ydot_obs_sq_norm_vec;
+    const arma::mat Ydot_nfeature_nobs_mat =
+            calc_scaled_post_points_mat(kern_fun, post_precompute, X_ndim_nobs_mat, ydot_obs_sq_norm_vec);
+    const arma::sword i_obs = find_point_on_mirror_plane(
+            kern_fun,
+            Ydot_nfeature_nobs_mat,
+            ydot_obs_sq_norm_vec,
+            post_precompute.symmetry_spec,
+            calc_hp_kern_extra_ptr(post_precompute.hp_kern_extra_vec));
+    if (i_obs >= 0)
+        throw ErrorInvalidInput(
+                error_prefix(caller, "obs_data.X_ndim_ntrain_mat") + " has observation " + std::to_string(i_obs)
+                + " on the mirror plane of an odd symmetry model, where the model is zero by construction. Drop the "
+                  "observation.");
 }
 
 // D from the observations' points, for a caller that conditions the joint posterior itself.
@@ -121,6 +126,7 @@ inline arma::vec calc_obs_nugget_noise_vec(
 
 // Refuses what conditioning cannot take, before any work; returns the observations' noise variances.
 inline arma::vec check_conditioning_inputs(
+        const kernel::KernelBase& kern_fun,
         const PosteriorPrecompute& post_precompute,
         const cache::PosteriorModelInfo& post_model_info,
         const TrainingData& obs_data,
@@ -134,7 +140,7 @@ inline arma::vec check_conditioning_inputs(
             obs_data.X_ndim_ntrain_mat, post_precompute, /*check_finite=*/true, "obs_data.X_ndim_ntrain_mat", caller);
     check_vec_len(obs_data.f_val_train_vec, n_obs, "obs_data.f_val_train_vec", caller);
     check_all_finite_vals(obs_data.f_val_train_vec, "obs_data.f_val_train_vec", caller);
-    check_obs_off_mirror_plane(post_precompute, obs_data.X_ndim_ntrain_mat, caller);
+    check_obs_off_mirror_plane(kern_fun, post_precompute, obs_data.X_ndim_ntrain_mat, caller);
     return calc_obs_noise_var_vec(obs_data, n_obs, caller);
 }
 
@@ -147,7 +153,8 @@ inline void condition_precompute_inplace(
         cache::PosteriorModelInfo& post_model_info,
         const TrainingData& obs_data) {
     const char* caller = "GpPosterior::condition_on_observations";
-    const arma::vec noise_var_vec = check_conditioning_inputs(post_precompute, post_model_info, obs_data, caller);
+    const arma::vec noise_var_vec =
+            check_conditioning_inputs(kern_fun, post_precompute, post_model_info, obs_data, caller);
     const arma::mat& X_new_ndim_nobs_mat = obs_data.X_ndim_ntrain_mat;
     const arma::uword n_obs = X_new_ndim_nobs_mat.n_cols;
 

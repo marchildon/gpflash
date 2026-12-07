@@ -50,6 +50,9 @@ OpenBLAS elsewhere by default; not an ILP64 build such as openblas64), OpenMP, H
 ([Two build configurations](#two-build-configurations)). Building the tests needs CMake 3.22 or later.
 [Building](#building) shows how a consumer's CMake project links the headers.
 
+On Windows, an unpatched OpenBLAS 0.3.34 built with clang can crash or give wrong results in matrix products on CPUs
+with AVX-512; use another version or build. The Python wheels bundle a 0.3.34 with the upstream fixes.
+
 ## Kernels
 
 `ModelOptions::kernel_id` selects one; `parse_kernel_id` turns a name into a `KernelId`, in C++ and
@@ -164,6 +167,10 @@ box bounds, in one optimization by default. `OptzOptions` also sets:
   that many points sampled from the bounds; `use_multistart` instead runs an optimization from each of `n_ind_optz`
   Latin-hypercube starts and keeps the best.
 - Fixed hyperparameters: `hp_sig2_k_fixed`, `hp_gamma_fixed_vec` and `hp_kern_extra_fixed_vec`.
+- Inputs in any units: `x_spread_method` searches each length scale relative to its dimension's spread (the standard
+  deviation, or the percentile range or median absolute deviation, robust to outliers), so the `hp_gamma` bounds,
+  start and prior need no tuning to the units; `x_scale_vec` gives the spread. Off by default. The data is not
+  transformed, and every result stays in the inputs' units.
 
 [`optimization/README.md`](include/gpflash/optimization/README.md) covers the fit in detail.
 
@@ -202,7 +209,16 @@ The posterior also offers:
   gives the same standard normals on every platform, so the samples agree up to rounding.
 - `condition_on_observations(obs_data)`, the posterior given `m` more observations at the same hyperparameters,
   which extends the factor in `O(n_train^2 m)` rather than factorizing again.
-  `PosteriorBuildOptions::n_post_cond_obs_max` reserves room for them.
+  `PosteriorBuildOptions::n_post_cond_obs_max` reserves room for them, at the cost of a slightly larger nugget, so
+  the posterior differs slightly from the fitted model.
+- `make_sample_paths(n_path, seed)`, functions drawn from the posterior, each evaluable anywhere with its gradient,
+  by Matheron's rule on a random Fourier feature draw of the prior. For the squared exponential, Matérn and rational
+  quadratic kernels. The paths hold the mean model weights fixed, and where the posterior variance is far below
+  `sigma_k^2` their variance runs low, by up to about 20% at the default 1024 Fourier features
+  (`SamplePathOptions::n_fourier_term`).
+- `calc_leave_one_out()`, each row predicted from all the others: its residual and variance, from one
+  `O(n_train^3)` inverse rather than `n_train` refits, at the same hyperparameters and mean model weights, and
+  `eval_prior(X_ndim_npost_mat)`, the prior at a set of points.
 
 ## Posterior caching
 
@@ -272,9 +288,13 @@ signatures.
   because of the mean model nugget, which keeps the weights' linear system well conditioned. It
   scales as `1 / (cond_max - 1)`, about `1e-10` of the MLL gradient at the default `cond_max` of
   `1e10`, and is larger only where the mean model basis is nearly dependent at the training points.
-- One length scale per dimension is the only per-coordinate treatment; inputs are not standardized. A stationary
-  kernel centers them on the training points' per-dimension median, so an offset shared by all the data costs no
-  accuracy.
+- Inputs are not transformed. A stationary kernel centers them on the training points' per-dimension median, so an
+  offset shared by all the data costs no accuracy; a scale is absorbed by `hp_gamma`, whose default bounds,
+  `[1e-3, 1e3]`, suit inputs of unit spread unless `x_spread_method` reads them relative to the spread.
+- Points far from that center, measured in length scales, lose accuracy, since a squared distance is computed from
+  squared norms. A distant cluster of nearby points is the case where this matters.
+- No variance can fall below `POSITIVE_MIN` (`core/Errors.hpp`). A target too small in its units for that is refused;
+  rescale it.
 - `cond_max` must lie in `(1, COND_MAX_LIMIT]` (`1e13`, `inputs/ModelOptions.hpp`); above that the nuggets
   would change the model rather than regularize it.
 
@@ -331,7 +351,8 @@ pass `-DGPFLASH_CLANG_FORMAT=$(brew --prefix llvm@15)/bin/clang-format` to the c
 
 ### Using GpFlash from CMake
 Install the package, then link the target `GpFlash::GpFlash`. It carries every define, compiler flag and library the
-headers need, so a consumer sets none of them:
+headers need, except the optional speed flags `-funroll-loops` and `-fno-math-errno`
+([Compiling the headers](#compiling-the-headers)):
 ```
 cmake --install build --prefix <dir>
 ```
@@ -347,7 +368,7 @@ Two options change what the target hands its consumers:
 | Option | Default | Off |
 |---|---|---|
 | `GPFLASH_USE_HDF5` | `ON` | leaves out the [posterior cache](#posterior-caching) and HDF5; the Python module needs it on |
-| `GPFLASH_ARMA_NO_DEBUG` | `ON` | leaves `ARMA_NO_DEBUG` to the consumer, so a Debug build keeps Armadillo's bounds checks |
+| `GPFLASH_ARMA_NO_DEBUG` | `ON` | leaves `ARMA_NO_DEBUG` to the consumer, so a Debug build keeps Armadillo's debug checks |
 
 ## Compiling the headers
 
@@ -361,7 +382,7 @@ Define, for every translation unit that includes a GpFlash header:
 | `ARMA_USE_BLAS`, `ARMA_USE_LAPACK` | Armadillo's own operations call the same library |
 | `ARMA_USE_HDF5` | the posterior cache's save path; `GPFLASH_HAVE_POSTERIOR_CACHE=0` leaves the cache out |
 | `ARMA_64BIT_WORD` | an `n_train` by `n_train` buffer passes 2^31 elements at `n_train` ~ 46,000 |
-| `ARMA_NO_DEBUG` | drops Armadillo's bounds checks; GpFlash's own checks guard what reaches its loops |
+| `ARMA_NO_DEBUG` | drops Armadillo's debug mode (in Armadillo 14 and later, its bounds checks stay) |
 | `GPFLASH_BLAS_SKINNY_GEMV_IS_SLOW=1` | with Accelerate only; `core/Platform.hpp` lists every probe and its default |
 
 Every translation unit of a program must define these alike: a class defined two ways in one program, such as

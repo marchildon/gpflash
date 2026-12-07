@@ -34,7 +34,10 @@ struct PosteriorModelInfo {
     double mean_model_eta = 0.0;  // the mean model nugget, on its Gram matrix's diagonal; 0 with one weight or none
 
     // How the fit was configured.
-    double sig2_f_val = 0.0;   // the resolved noise variance, whichever sign rule supplied it; 0 with sig2_f_val_vec
+    // The resolved noise variance, whichever sign rule supplied it: 0 where the build was given sig2_f_val_vec. Once
+    // conditioning on observations of another noise fills sig2_f_val_vec, this keeps the build's value, which
+    // sig2_f_val_vec then supersedes.
+    double sig2_f_val = 0.0;
     arma::vec sig2_f_val_vec;  // (n_train) the per-point noise variances where those were given; empty otherwise
     double cond_max = 0.0;     // the conditioning limit that sized the nugget
     EigMaxUbMethod kmat_eig_max_ub_method = EigMaxUbMethod::End;        // the bound it was sized from; End marks unset

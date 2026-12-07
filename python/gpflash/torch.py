@@ -1,12 +1,14 @@
 """GpFlash's posterior and marginal log likelihood as differentiable torch functions: eval_post, eval_joint_post,
-eval_joint_post_blocks and eval_mll are GpPosterior.eval, GpPosterior.eval_joint_post (in full and in blocks) and
-gpflash.eval_mll on torch tensors, and torch's autograd receives GpFlash's analytic gradients with respect to the query
-points or the hyperparameters. Tensors must be float64; GpFlash computes on the CPU and returns results on the input's
-device. Each function is differentiable once, and torch.func's transforms are not supported. This module requires
-torch; import gpflash does not import it."""
+eval_joint_post_blocks, eval_sample_paths_paired and eval_mll are GpPosterior.eval, GpPosterior.eval_joint_post (in full
+and in blocks), PosteriorSamplePaths.eval_paired and gpflash.eval_mll on torch tensors, and torch's autograd receives
+GpFlash's analytic gradients with respect to the query points or the hyperparameters. Tensors must be float64; GpFlash
+computes on the CPU and returns results on the input's device. Each function is differentiable once, and torch.func's
+transforms are not supported. This module requires torch; import gpflash does not import it."""
 
 from __future__ import annotations
 
+import functools
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -15,7 +17,7 @@ from torch import Tensor
 
 from . import _core  # pyright: ignore[reportPrivateUsage]  (the package's own compiled module)
 
-__all__ = ["eval_joint_post", "eval_joint_post_blocks", "eval_mll", "eval_post"]
+__all__ = ["eval_joint_post", "eval_joint_post_blocks", "eval_mll", "eval_post", "eval_sample_paths_paired"]
 
 
 def eval_post(
@@ -84,6 +86,18 @@ def eval_joint_post_blocks(
     )
 
 
+def eval_sample_paths_paired(
+    sample_paths: _core.PosteriorSamplePaths, X_post_mat: Tensor, idx_path_vec: Tensor | np.ndarray
+) -> Tensor:
+    """Point p of the (n_post, n_dim) points on path idx_path_vec[p], (n_post), differentiable in the points: the
+    sample paths of GpPosterior.make_sample_paths, for optimizing each path, as Thompson sampling does. idx_path_vec
+    holds n_post integers below sample_paths.n_path() and is not differentiable."""
+    _check_query_tensor(X_post_mat, 2, "X_post_mat", "(n_post, n_dim)")
+    if isinstance(idx_path_vec, Tensor):
+        idx_path_vec = idx_path_vec.detach().cpu().numpy()
+    return _SamplePathsPaired.apply(X_post_mat, sample_paths, np.asarray(idx_path_vec), _needs_grad(X_post_mat))
+
+
 def eval_mll(
     train_data: _core.TrainingData,
     model_opts: _core.ModelOptions,
@@ -122,6 +136,25 @@ def _needs_grad(input_tensor: Tensor) -> bool:
     """Whether autograd will ask for this input's gradient. Under torch.no_grad a Function's needs_input_grad stays True
     for an input that requires grad, so the wrappers decide, and GpFlash computes no gradient that would be dropped."""
     return torch.is_grad_enabled() and input_tensor.requires_grad
+
+
+def _first_derivative_only(backward_fn: Callable[..., Any]) -> Callable[..., Any]:
+    """A backward that refuses to build a graph. GpFlash forms each gradient outside autograd, so its share of a
+    second derivative would be zero. once_differentiable alone refuses only when the incoming gradient requires grad,
+    which misses a first objective linear in GpFlash's output; grad mode is on inside backward whenever create_graph
+    is set, so that is what this checks."""
+    once_backward_fn = torch.autograd.function.once_differentiable(backward_fn)
+
+    @functools.wraps(backward_fn)
+    def checked_backward_fn(ctx: Any, *grad_output_tuple: Any) -> Any:
+        if torch.is_grad_enabled():
+            raise RuntimeError(
+                "GpFlash's gradients are once_differentiable: a second derivative, or a backward with "
+                "create_graph=True, is not supported."
+            )
+        return once_backward_fn(ctx, *grad_output_tuple)
+
+    return checked_backward_fn
 
 
 def _as_tensor(array: np.ndarray, device: torch.device) -> Tensor:
@@ -179,7 +212,7 @@ class _MarginalPosterior(torch.autograd.Function):
         return _as_tensor(posterior_result.mean_post_vec, device), var_vec
 
     @staticmethod
-    @torch.autograd.function.once_differentiable  # GpFlash forms the gradient outside autograd
+    @_first_derivative_only
     def backward(
         ctx: Any, g_mean_vec: Tensor | None, g_var_vec: Tensor | None
     ) -> tuple[Tensor, None, None, None, None]:
@@ -191,6 +224,31 @@ class _MarginalPosterior(torch.autograd.Function):
         if g_var_vec is not None and len(ctx.saved_tensors) == 2:
             g_X_post_mat = g_X_post_mat + g_var_vec.unsqueeze(-1) * ctx.saved_tensors[1]
         return g_X_post_mat, None, None, None, None
+
+
+class _SamplePathsPaired(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        X_post_mat: Tensor,
+        sample_paths: _core.PosteriorSamplePaths,
+        idx_path_vec: np.ndarray,
+        needs_grad: bool,
+    ) -> Tensor:
+        # The transpose of a C-ordered array is column-major, so the points reach GpFlash without a copy.
+        X_post_points_mat = X_post_mat.detach().cpu().contiguous().numpy()
+        sample_path_result = sample_paths.eval_paired(X_post_points_mat.T, idx_path_vec, needs_grad)
+        device = X_post_mat.device
+        if needs_grad:
+            ctx.save_for_backward(_as_tensor(sample_path_result.d_path_val_d_x_post_ndim_npost_mat.T, device))
+        return _as_tensor(sample_path_result.path_val_vec, device)
+
+    @staticmethod
+    @_first_derivative_only
+    def backward(ctx: Any, g_path_val_vec: Tensor) -> tuple[Tensor, None, None, None]:
+        # Each value depends on its own point alone, so the gradient is a weighted row per point.
+        (d_path_val_d_x_post_mat,) = ctx.saved_tensors
+        return g_path_val_vec.unsqueeze(-1) * d_path_val_d_x_post_mat, None, None, None
 
 
 class _JointPosterior(torch.autograd.Function):
@@ -231,7 +289,7 @@ class _JointPosterior(torch.autograd.Function):
         )
 
     @staticmethod
-    @torch.autograd.function.once_differentiable  # GpFlash forms the gradient outside autograd
+    @_first_derivative_only
     def backward(
         ctx: Any, g_mean_mat: Tensor | None, g_cov_tensor: Tensor | None
     ) -> tuple[Tensor, Tensor, None, None, None, None]:
@@ -299,7 +357,7 @@ class _JointPosteriorBlocks(torch.autograd.Function):
         )
 
     @staticmethod
-    @torch.autograd.function.once_differentiable  # GpFlash forms the gradient outside autograd
+    @_first_derivative_only
     def backward(
         ctx: Any,
         g_mean_mat: Tensor | None,
@@ -361,7 +419,7 @@ class _MarginalLogLikelihood(torch.autograd.Function):
         return torch.tensor(mll_result.mll, dtype=hp_gamma_vec.dtype, device=hp_gamma_vec.device)
 
     @staticmethod
-    @torch.autograd.function.once_differentiable  # GpFlash forms the gradient outside autograd
+    @_first_derivative_only
     def backward(ctx: Any, g_mll: Tensor) -> tuple[Tensor | None, ...]:
         mll_hp_grad_struct = ctx.mll_hp_grad_struct
 

@@ -28,6 +28,7 @@ __all__: list[str] = [
     "JointPosteriorOptions",
     "JointPosteriorResult",
     "KernelId",
+    "LeaveOneOutResult",
     "LocalOptzResult",
     "MllHpGrad",
     "MllOptzResult",
@@ -43,9 +44,14 @@ __all__: list[str] = [
     "PosteriorOptions",
     "PosteriorResult",
     "PosteriorSampleOptions",
+    "PosteriorSamplePaths",
+    "PriorResult",
+    "SamplePathOptions",
+    "SamplePathResult",
     "SymmetryKind",
     "SymmetrySpec",
     "TrainingData",
+    "XSpreadMethod",
     "calc_default_cache_path",
     "eval_mll",
     "fit_and_make_posterior",
@@ -79,13 +85,13 @@ class KernelId(enum.Enum):
     Which kernel a model uses.
     """
 
-    Linear: typing.ClassVar[KernelId]
-    Matern32: typing.ClassVar[KernelId]
-    Matern52: typing.ClassVar[KernelId]
-    Periodic: typing.ClassVar[KernelId]
-    Quadratic: typing.ClassVar[KernelId]
-    RatQuad: typing.ClassVar[KernelId]
-    SqExp: typing.ClassVar[KernelId]
+    Linear = ...
+    Matern32 = ...
+    Matern52 = ...
+    Periodic = ...
+    Quadratic = ...
+    RatQuad = ...
+    SqExp = ...
     @classmethod
     def __new__(cls, value): ...
 
@@ -94,8 +100,8 @@ class EigMaxUbMethod(enum.Enum):
     The bound on lambda_max a nugget is sized from.
     """
 
-    Gershgorin: typing.ClassVar[EigMaxUbMethod]
-    Trace: typing.ClassVar[EigMaxUbMethod]
+    Gershgorin = ...
+    Trace = ...
     @classmethod
     def __new__(cls, value): ...
 
@@ -104,8 +110,8 @@ class NumericalOptzAlgorithm(enum.Enum):
     The algorithm each local solve uses.
     """
 
-    Ccsaq: typing.ClassVar[NumericalOptzAlgorithm]
-    Sqp: typing.ClassVar[NumericalOptzAlgorithm]
+    Ccsaq = ...
+    Sqp = ...
     @classmethod
     def __new__(cls, value): ...
 
@@ -114,11 +120,23 @@ class HpPriorKind(enum.Enum):
     The distribution of a prior.
     """
 
-    Gamma: typing.ClassVar[HpPriorKind]
-    HalfCauchy: typing.ClassVar[HpPriorKind]
-    LogNormal: typing.ClassVar[HpPriorKind]
-    None_: typing.ClassVar[HpPriorKind]
-    Normal: typing.ClassVar[HpPriorKind]
+    Gamma = ...
+    HalfCauchy = ...
+    LogNormal = ...
+    None_ = ...
+    Normal = ...
+    @classmethod
+    def __new__(cls, value): ...
+
+class XSpreadMethod(enum.Enum):
+    """
+    The spread of each input dimension the fit searches hp_gamma relative to.
+    """
+
+    Mad = ...
+    None_ = ...
+    PercentileRange = ...
+    StdDev = ...
     @classmethod
     def __new__(cls, value): ...
 
@@ -484,6 +502,21 @@ class OptzOptions:
     def rel_step_tol(self) -> float: ...
     @rel_step_tol.setter
     def rel_step_tol(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None: ...
+    @property
+    def x_scale_vec(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        1 entry or n_dim, > 0: the spread s_d given, overriding x_spread_method. Empty: none.
+        """
+    @x_scale_vec.setter
+    def x_scale_vec(self, arg1: typing.Any) -> None: ...
+    @property
+    def x_spread_method(self) -> XSpreadMethod:
+        """
+        Search hp_gamma relative to each input dimension's spread s_d: its bounds are then multiples of 1 / s_d, its
+        start 1 / s_d, and hp_gamma_prior on the length scale in units of s_d. Results stay in the inputs' units.
+        """
+    @x_spread_method.setter
+    def x_spread_method(self, arg0: XSpreadMethod) -> None: ...
 
 class PosteriorBuildOptions:
     """
@@ -569,6 +602,28 @@ class PosteriorSampleOptions:
         """
     @include_mean_model_var.setter
     def include_mean_model_var(self, arg0: bool) -> None: ...
+
+class SamplePathOptions:
+    """
+    How GpPosterior.make_sample_paths draws its paths.
+    """
+    def __copy__(self) -> SamplePathOptions: ...
+    def __deepcopy__(self, memo: dict) -> SamplePathOptions: ...
+    @typing.overload
+    def __init__(self) -> None: ...
+    @typing.overload
+    def __init__(self, arg0: SamplePathOptions) -> None:
+        """
+        A copy.
+        """
+    @property
+    def n_fourier_term(self) -> int:
+        """
+        Random Fourier features in each path's prior draw; the paths' covariance error is of order sigma_k^2
+        n_fourier_term^(-1/2), so where the posterior variance is far below sigma_k^2 their variance runs low.
+        """
+    @n_fourier_term.setter
+    def n_fourier_term(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None: ...
 
 class JointPosteriorOptions:
     """
@@ -676,10 +731,10 @@ class OptzStopReason(enum.Enum):
     Why a local solve stopped.
     """
 
-    EvalBudgetSpent: typing.ClassVar[OptzStopReason]
-    Failed: typing.ClassVar[OptzStopReason]
-    RoundoffLimited: typing.ClassVar[OptzStopReason]
-    ToleranceMet: typing.ClassVar[OptzStopReason]
+    EvalBudgetSpent = ...
+    Failed = ...
+    RoundoffLimited = ...
+    ToleranceMet = ...
     @classmethod
     def __new__(cls, value): ...
 
@@ -809,6 +864,11 @@ class MllOptzResult:
         """
         Projected gradient norm at the winner.
         """
+    @property
+    def x_spread_vec(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_dim) the spread hp_gamma was searched relative to; empty when it was searched in the inputs' units.
+        """
 
 class PosteriorResult:
     """
@@ -835,6 +895,57 @@ class PosteriorResult:
     def var_post_vec(self) -> numpy.typing.NDArray[numpy.float64]:
         """
         (n_post), or empty.
+        """
+
+class LeaveOneOutResult:
+    """
+    What GpPosterior.calc_leave_one_out computes: leave-one-out at every row.
+    """
+    @property
+    def residual_vec(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_train) the row's value minus the mean the other rows give at its point.
+        """
+    @property
+    def nugget_noise_vec(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_train) the row's noise variance and the nugget; var_post_vec plus this is a new observation's variance
+        there.
+        """
+    @property
+    def var_post_vec(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_train) the target function's variance there, given the other rows.
+        """
+
+class PriorResult:
+    """
+    What GpPosterior.eval_prior computes.
+    """
+    @property
+    def cov_prior_mat(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_post, n_post) sigma_k^2 times the kernel, without the nugget or noise.
+        """
+    @property
+    def mean_prior_vec(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_post) the mean model.
+        """
+
+class SamplePathResult:
+    """
+    What PosteriorSamplePaths.eval_paired computes.
+    """
+    @property
+    def d_path_val_d_x_post_ndim_npost_mat(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_dim, n_post), or empty unless return_gradient.
+        """
+    @property
+    def path_val_vec(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_post) each point's value on its own path.
         """
 
 class JointPosteriorResult:
@@ -927,9 +1038,9 @@ class SymmetryKind(enum.Enum):
     The symmetry a cache file records.
     """
 
-    Even: typing.ClassVar[SymmetryKind]
-    None_: typing.ClassVar[SymmetryKind]
-    Odd: typing.ClassVar[SymmetryKind]
+    Even = ...
+    None_ = ...
+    Odd = ...
     @classmethod
     def __new__(cls, value): ...
 
@@ -1042,12 +1153,39 @@ class CacheInfo:
     @property
     def version_patch(self) -> int: ...
 
+class PosteriorSamplePaths:
+    """
+    Functions drawn from a posterior (GpPosterior.make_sample_paths), each evaluable anywhere: Matheron's rule on a
+    random Fourier feature draw of the prior. They outlive the posterior and do not change with it.
+    """
+    def __copy__(self) -> PosteriorSamplePaths: ...
+    def __deepcopy__(self, memo: dict) -> PosteriorSamplePaths: ...
+    def eval(self, X_ndim_npost_mat: typing.Any) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        Every path at the (n_dim, n_post) points, (n_post, n_path).
+        """
+    def eval_paired(
+        self, X_ndim_npost_mat: typing.Any, idx_path_vec: typing.Any, return_gradient: bool = False
+    ) -> SamplePathResult:
+        """
+        Point p of the (n_dim, n_post) points on path idx_path_vec[p], and with return_gradient the gradient with
+        respect to the point.
+        """
+    def n_dim(self) -> int: ...
+    def n_fourier_term(self) -> int: ...
+    def n_path(self) -> int: ...
+
 class GpPosterior:
     """
     A fitted posterior: queries, the joint posterior, conditioning on more observations, and saving to a cache file.
     """
     def __copy__(self) -> GpPosterior: ...
     def __deepcopy__(self, memo: dict) -> GpPosterior: ...
+    def calc_leave_one_out(self) -> LeaveOneOutResult:
+        """
+        Leave-one-out at every row, the conditioned observations' included, at the same hyperparameters and mean model
+        weights, from one O(n_train^3) inverse.
+        """
     def calc_obs_nugget_noise_vec(
         self, X_ndim_nobs_mat: typing.Any, noise_var_vec: typing.Any
     ) -> numpy.typing.NDArray[numpy.float64]:
@@ -1120,6 +1258,10 @@ class GpPosterior:
         (n_dim, n_post) for one group. X_shared_ndim_nshared_mat, if given, leads every group: (n_dim, n_shared), or
         (n_dim, n_shared, n_set) sets, group g led by set g // (n_group // n_set).
         """
+    def eval_prior(self, X_ndim_npost_mat: typing.Any) -> PriorResult:
+        """
+        The prior at the (n_dim, n_post) points: the mean model, and sigma_k^2 times the kernel.
+        """
     def has_mean_model_var_data(self) -> bool:
         """
         Whether a query can include the mean model variance. False for a mean-only file, a format 1.0 file or one saved
@@ -1135,7 +1277,23 @@ class GpPosterior:
     def hp_sig2_k(self) -> float: ...
     def input_hash(self) -> int: ...
     def kernel_id(self) -> KernelId: ...
+    def make_sample_paths(
+        self,
+        n_path: typing.SupportsInt | typing.SupportsIndex,
+        seed: typing.SupportsInt | typing.SupportsIndex = 0,
+        sample_path_opts: SamplePathOptions = ...,
+    ) -> PosteriorSamplePaths:
+        """
+        n_path functions drawn from this posterior, a PosteriorSamplePaths. The same seed gives the same paths on every
+        platform, up to rounding. The paths hold the mean model weights fixed, so they leave out the mean model
+        variance.
+        """
     def mll(self) -> float: ...
+    def model_options(self) -> ModelOptions:
+        """
+        The model options the fit used, as far as the posterior records them; a field the record leaves unset keeps
+        its default.
+        """
     def n_cond_obs(self) -> int:
         """
         Observations conditioned on since the build.

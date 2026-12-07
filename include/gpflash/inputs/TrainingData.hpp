@@ -47,8 +47,8 @@ inline void check_noise_var_fields(const TrainingData& train_data, const char* s
     check_all_non_negative_vals(train_data.sig2_f_val_vec, sig2_f_val_vec_name.c_str(), caller);
     if (train_data.sig2_f_val != 0.0)
         throw ErrorInvalidInput(
-                error_prefix(caller, sig2_f_val_name.c_str()) + " is " + std::to_string(train_data.sig2_f_val)
-                + ", but " + sig2_f_val_vec_name + " gives the noise variances; it must be 0 when they are set.");
+                error_prefix(caller, sig2_f_val_name.c_str()) + " is " + to_val_string(train_data.sig2_f_val) + ", but "
+                + sig2_f_val_vec_name + " gives the noise variances; it must be 0 when they are set.");
 }
 
 inline void check_training_data(const TrainingData& train_data, const char* caller) {
@@ -90,7 +90,7 @@ inline double select_sig2_f_val(
         if (hp_sig2_f_val_estimated > 0.0) return hp_sig2_f_val_estimated;
         throw ErrorInvalidInput(
                 std::string("gpflash::") + caller + ": TrainingData::sig2_f_val = "
-                + std::to_string(train_data.sig2_f_val)
+                + to_val_string(train_data.sig2_f_val)
                 + " asks for an estimated noise, but HpVal::hp_sig2_f_val holds none. Pass the hyperparameters "
                   "from select_hp_with_max_mll.");
     }
@@ -99,9 +99,9 @@ inline double select_sig2_f_val(
     if (hp_sig2_f_val_estimated > 0.0)
         throw ErrorInvalidInput(
                 std::string("gpflash::") + caller + ": TrainingData::"
-                + (train_data.sig2_f_val_vec.is_empty() ? "sig2_f_val = " + std::to_string(train_data.sig2_f_val)
+                + (train_data.sig2_f_val_vec.is_empty() ? "sig2_f_val = " + to_val_string(train_data.sig2_f_val)
                                                         : std::string("sig2_f_val_vec"))
-                + " supplies the noise, but HpVal::hp_sig2_f_val = " + std::to_string(hp_sig2_f_val_estimated)
+                + " supplies the noise, but HpVal::hp_sig2_f_val = " + to_val_string(hp_sig2_f_val_estimated)
                 + " also holds an estimate. It is one or the other, never both.");
     return train_data.sig2_f_val;
 }

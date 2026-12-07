@@ -4,7 +4,9 @@
 # - Linux (GCC), reduced: the same without the posterior cache or HDF5, with Armadillo's bounds checks, and with one
 #   version of each SIMD loop.
 # - macOS (Apple clang): the C++ tests, without the MPI test or the clang-format check.
-# - Python (Linux): the package built from source with torch, so gpflash.torch's tests run, which the wheels skip.
+# - Python with BoTorch, Ax and scikit-learn (Linux): the package built from source with the botorch, ax and sklearn
+#   extras and scikit-optimize, so the tests of gpflash.torch, the BoTorch models, Ax, gpflash.sklearn and its use by
+#   scikit-optimize run, which the wheels skip.
 name: CI
 
 on:
@@ -70,8 +72,8 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
-  python_torch:
-    name: Python with torch (Linux)
+  python_botorch:
+    name: Python with BoTorch, Ax and scikit-learn (Linux)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
@@ -86,10 +88,11 @@ jobs:
           sudo apt-get install -y cmake g++ libarmadillo-dev libopenblas-dev libhdf5-dev libnlopt-cxx-dev
 
       # The CPU build of torch: a fraction of the default download, and the tests need no GPU.
-      - name: Install the package and torch
+      # scikit-optimize only for the test of GpFlashRegressor in its Bayesian optimization; no extra requires it.
+      - name: Install the package with the botorch, ax and sklearn extras, and scikit-optimize
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install ".[test]"
+          pip install ".[botorch,ax,sklearn,test]" scikit-optimize
 
       - name: Test
         run: pytest python/tests

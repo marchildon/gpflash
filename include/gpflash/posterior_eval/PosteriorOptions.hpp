@@ -18,7 +18,8 @@ struct PosteriorOptions {
 
     // Add the mean model variance, the uncertainty in the fitted mean model weights, to the variance and its gradient,
     // as universal Kriging does (PosteriorEval.hpp). Off by default, which treats the weights as known. Costs
-    // O(n_train n_basis) per query. Refused by a conditioned posterior and one loaded from a format 1.0 cache file.
+    // O(n_train n_basis) per query. Refused by a conditioned posterior and by one loaded from a format 1.0 cache file,
+    // or a file saved again from one, unless the mean model has no weights, which leave the term zero.
     bool include_mean_model_var = false;
 
     // Whether to check that every query coordinate is finite, on by default. Clearing it saves a scan of n_dim values

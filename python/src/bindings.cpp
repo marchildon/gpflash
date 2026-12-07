@@ -180,8 +180,8 @@ void def_array_ro(py::class_<Struct>& cls, const char* name, Field Struct::*memb
             name, [member](const Struct& obj) { return to_numpy(obj.*member); }, doc);
 }
 
-// copy.copy and copy.deepcopy through the C++ copy constructor, so an object holding one can be copied whole. Every
-// field is a value, so both copies are the same.
+// copy.copy and copy.deepcopy through the C++ copy constructor, so an object holding one can be copied (GPyTorch's
+// get_fantasy_model deep-copies the whole model). Every field is a value, so both copies are the same.
 template <class Struct>
 void def_copy_protocol(py::class_<Struct>& cls) {
     cls.def("__copy__", [](const Struct& obj) { return Struct(obj); });
@@ -199,6 +199,13 @@ void def_copy_protocol(py::class_<Struct>& cls) {
 std::shared_timed_mutex posterior_mutex;
 std::mutex posterior_writer_priority_mutex;
 using PosteriorReadLock = std::shared_lock<std::shared_timed_mutex>;
+
+// A read-only member of a bound struct type, returned as a copy. def_readonly returns a reference into the parent,
+// through which setting a field of the member would edit the parent read-only or not.
+template <class Parent, class Member>
+auto copy_getter(Member Parent::*member) {
+    return [member](const Parent& parent) { return Member(parent.*member); };
+}
 
 // f() without the GIL, under the shared lock.
 template <class F>
@@ -412,6 +419,17 @@ PYBIND11_MODULE(_core, m) {
             .value("Normal", gpflash::HpPriorKind::Normal)
             .finalize();
 
+    py::native_enum<gpflash::XSpreadMethod>(
+            m,
+            "XSpreadMethod",
+            "enum.Enum",
+            "The spread of each input dimension the fit searches hp_gamma relative to.")
+            .value("None_", gpflash::XSpreadMethod::None)
+            .value("StdDev", gpflash::XSpreadMethod::StdDev)
+            .value("PercentileRange", gpflash::XSpreadMethod::PercentileRange)
+            .value("Mad", gpflash::XSpreadMethod::Mad)
+            .finalize();
+
     // ── Kernels ──────────────────────────────────────────────────────────────
     m.def("kernel_name",
           &gpflash::kernel::to_kernel_name,
@@ -582,6 +600,17 @@ PYBIND11_MODULE(_core, m) {
             &gpflash::OptzOptions::hp_kern_extra_ub_vec,
             "1 entry or n_hp_kern_extra.");
     optz_options.def_readwrite(
+            "x_spread_method",
+            &gpflash::OptzOptions::x_spread_method,
+            "Search hp_gamma relative to each input dimension's spread s_d: its bounds are then multiples of 1 / s_d, "
+            "its start 1 / s_d, and hp_gamma_prior on the length scale in units of s_d. Results stay in the inputs' "
+            "units.");
+    def_array_rw(
+            optz_options,
+            "x_scale_vec",
+            &gpflash::OptzOptions::x_scale_vec,
+            "1 entry or n_dim, > 0: the spread s_d given, overriding x_spread_method. Empty: none.");
+    optz_options.def_readwrite(
             "scale_variance_bounds_by_residual_var", &gpflash::OptzOptions::scale_variance_bounds_by_residual_var);
     optz_options.def_readwrite("hp_sig2_k_lb", &gpflash::OptzOptions::hp_sig2_k_lb);
     optz_options.def_readwrite("hp_sig2_k_ub", &gpflash::OptzOptions::hp_sig2_k_ub);
@@ -643,6 +672,18 @@ PYBIND11_MODULE(_core, m) {
             "Add the uncertainty in the mean model weights to the covariance sampled from.");
     def_copy_protocol(posterior_sample_options);
 
+    py::class_<gpflash::SamplePathOptions> sample_path_options(
+            m, "SamplePathOptions", "How GpPosterior.make_sample_paths draws its paths.");
+    sample_path_options.def(py::init<>());
+    sample_path_options.def(py::init<const gpflash::SamplePathOptions&>(), "A copy.");
+    sample_path_options.def_readwrite(
+            "n_fourier_term",
+            &gpflash::SamplePathOptions::n_fourier_term,
+            "Random Fourier features in each path's prior draw; the paths' covariance error is of order "
+            "sigma_k^2 n_fourier_term^(-1/2), so where the posterior variance is far below sigma_k^2 their variance "
+            "runs low.");
+    def_copy_protocol(sample_path_options);
+
     py::class_<gpflash::JointPosteriorOptions> joint_posterior_options(
             m, "JointPosteriorOptions", "How to evaluate a joint posterior.");
     joint_posterior_options.def(py::init<>());
@@ -694,7 +735,7 @@ PYBIND11_MODULE(_core, m) {
             "mean_model_eta",
             &gpflash::MllResult::mean_model_eta,
             "The mean model nugget, on the diagonal of the weights' Gram matrix; 0 with one weight or none.");
-    mll_result.def_readonly("mll_hp_grad_struct", &gpflash::MllResult::mll_hp_grad_struct);
+    mll_result.def_property_readonly("mll_hp_grad_struct", copy_getter(&gpflash::MllResult::mll_hp_grad_struct));
     mll_result.def("__repr__", [](const gpflash::MllResult& result) {
         return py::str("MllResult(mll={}, hp_sig2_k={}, kmat_eta={}, hp_beta_vec={})")
                 .format(result.mll, result.hp_sig2_k, result.kmat_eta, to_numpy(result.hp_beta_vec).attr("tolist")());
@@ -738,8 +779,8 @@ PYBIND11_MODULE(_core, m) {
     });
 
     py::class_<gpflash::MllOptzResult> mll_optz_result(m, "MllOptzResult", "What select_hp_with_max_mll returns.");
-    mll_optz_result.def_readonly("hp_val_struct", &gpflash::MllOptzResult::hp_val_struct);
-    mll_optz_result.def_readonly("model_options", &gpflash::MllOptzResult::model_options);
+    mll_optz_result.def_property_readonly("hp_val_struct", copy_getter(&gpflash::MllOptzResult::hp_val_struct));
+    mll_optz_result.def_property_readonly("model_options", copy_getter(&gpflash::MllOptzResult::model_options));
     mll_optz_result.def_readonly(
             "optimality", &gpflash::MllOptzResult::optimality, "Projected gradient norm at the winner.");
     def_array_ro(
@@ -761,6 +802,10 @@ PYBIND11_MODULE(_core, m) {
             "Whether a searched hyperparameter had a prior, so the fit maximized the MLL plus the log prior.");
     mll_optz_result.def_readonly(
             "ln_prior_val", &gpflash::MllOptzResult::ln_prior_val, "The log prior at the winner; 0 without a prior.");
+    mll_optz_result.def_property_readonly(
+            "x_spread_vec",
+            [](const gpflash::MllOptzResult& result) { return to_numpy(result.optz_region.x_spread_vec); },
+            "(n_dim) the spread hp_gamma was searched relative to; empty when it was searched in the inputs' units.");
     mll_optz_result.def("mll", &gpflash::MllOptzResult::mll);
     mll_optz_result.def(
             "mll_plus_ln_prior",
@@ -838,6 +883,46 @@ PYBIND11_MODULE(_core, m) {
             "d_var_post_d_x_post_ndim_npost_mat",
             &gpflash::PosteriorResult::d_var_post_d_x_post_ndim_npost_mat,
             "(n_dim, n_post), or empty.");
+
+    py::class_<gpflash::LeaveOneOutResult> leave_one_out_result(
+            m, "LeaveOneOutResult", "What GpPosterior.calc_leave_one_out computes: leave-one-out at every row.");
+    def_array_ro(
+            leave_one_out_result,
+            "residual_vec",
+            &gpflash::LeaveOneOutResult::residual_vec,
+            "(n_train) the row's value minus the mean the other rows give at its point.");
+    def_array_ro(
+            leave_one_out_result,
+            "var_post_vec",
+            &gpflash::LeaveOneOutResult::var_post_vec,
+            "(n_train) the target function's variance there, given the other rows.");
+    def_array_ro(
+            leave_one_out_result,
+            "nugget_noise_vec",
+            &gpflash::LeaveOneOutResult::nugget_noise_vec,
+            "(n_train) the row's noise variance and the nugget; var_post_vec plus this is a new observation's "
+            "variance there.");
+
+    py::class_<gpflash::PriorResult> prior_result(m, "PriorResult", "What GpPosterior.eval_prior computes.");
+    def_array_ro(prior_result, "mean_prior_vec", &gpflash::PriorResult::mean_prior_vec, "(n_post) the mean model.");
+    def_array_ro(
+            prior_result,
+            "cov_prior_mat",
+            &gpflash::PriorResult::cov_prior_mat,
+            "(n_post, n_post) sigma_k^2 times the kernel, without the nugget or noise.");
+
+    py::class_<gpflash::SamplePathResult> sample_path_result(
+            m, "SamplePathResult", "What PosteriorSamplePaths.eval_paired computes.");
+    def_array_ro(
+            sample_path_result,
+            "path_val_vec",
+            &gpflash::SamplePathResult::path_val_vec,
+            "(n_post) each point's value on its own path.");
+    def_array_ro(
+            sample_path_result,
+            "d_path_val_d_x_post_ndim_npost_mat",
+            &gpflash::SamplePathResult::d_path_val_d_x_post_ndim_npost_mat,
+            "(n_dim, n_post), or empty unless return_gradient.");
 
     py::class_<gpflash::JointPosteriorResult> joint_post_result(
             m, "JointPosteriorResult", "What GpPosterior.eval_joint_post computes.");
@@ -970,7 +1055,7 @@ PYBIND11_MODULE(_core, m) {
 
     py::class_<gpflash::cache::CacheInfo> cache_info(
             m, "CacheInfo", "What a cache file says about itself, read without loading its arrays.");
-    cache_info.def_readonly("post_model_info", &gpflash::cache::CacheInfo::post_model_info);
+    cache_info.def_property_readonly("post_model_info", copy_getter(&gpflash::cache::CacheInfo::post_model_info));
     cache_info.def_readonly("format_version", &gpflash::cache::CacheInfo::format_version);
     cache_info.def_readonly("format_minor_version", &gpflash::cache::CacheInfo::format_minor_version);
     cache_info.def_readonly(
@@ -1028,6 +1113,49 @@ PYBIND11_MODULE(_core, m) {
           py::arg("train_data"),
           py::arg("directory") = "",
           "A readable cache filename from the kernel and the training set's shape.");
+
+    // ── Sample paths ─────────────────────────────────────────────────────────
+    // They copy what they evaluate, so they read no posterior and need no lock: only the GIL is released.
+    py::class_<gpflash::PosteriorSamplePaths> sample_paths(
+            m,
+            "PosteriorSamplePaths",
+            "Functions drawn from a posterior (GpPosterior.make_sample_paths), each evaluable anywhere: Matheron's "
+            "rule on a random Fourier feature draw of the prior. They outlive the posterior and do not change with "
+            "it.");
+    sample_paths
+            .def(
+                    "eval",
+                    [](const gpflash::PosteriorSamplePaths& paths, const py::handle& x_obj) {
+                        const F64ArrayF x_arr = ensure_array<F64ArrayF>(x_obj, 2, "X_ndim_npost_mat");
+                        arma::mat path_val_npost_npath_mat;
+                        {
+                            const py::gil_scoped_release release_gil;
+                            path_val_npost_npath_mat = paths.eval(mat_view(x_arr));
+                        }
+                        return to_numpy(path_val_npost_npath_mat);
+                    },
+                    py::arg("X_ndim_npost_mat"),
+                    "Every path at the (n_dim, n_post) points, (n_post, n_path).")
+            .def(
+                    "eval_paired",
+                    [](const gpflash::PosteriorSamplePaths& paths,
+                       const py::handle& x_obj,
+                       const py::handle& idx_obj,
+                       const bool return_gradient) {
+                        const F64ArrayF x_arr = ensure_array<F64ArrayF>(x_obj, 2, "X_ndim_npost_mat");
+                        const arma::uvec idx_path_vec = from_numpy<arma::uvec>(idx_obj, "idx_path_vec");
+                        const py::gil_scoped_release release_gil;
+                        return paths.eval_paired(mat_view(x_arr), idx_path_vec, return_gradient);
+                    },
+                    py::arg("X_ndim_npost_mat"),
+                    py::arg("idx_path_vec"),
+                    py::arg("return_gradient") = false,
+                    "Point p of the (n_dim, n_post) points on path idx_path_vec[p], and with return_gradient the "
+                    "gradient with respect to the point.")
+            .def("n_path", &gpflash::PosteriorSamplePaths::n_path)
+            .def("n_dim", &gpflash::PosteriorSamplePaths::n_dim)
+            .def("n_fourier_term", &gpflash::PosteriorSamplePaths::n_fourier_term);
+    def_copy_protocol(sample_paths);
 
     // ── The posterior ────────────────────────────────────────────────────────
     py::class_<gpflash::GpPosterior> gp_posterior(
@@ -1127,6 +1255,36 @@ PYBIND11_MODULE(_core, m) {
                     py::arg("std_normal_njoint_nsample_ngroup_cube"),
                     py::arg_v("post_sample_opts", gpflash::PosteriorSampleOptions(), "PosteriorSampleOptions()"),
                     "The same from given standard normals, (n_joint, n_sample, n_group).")
+            .def(
+                    "make_sample_paths",
+                    [](const gpflash::GpPosterior& posterior,
+                       const int n_path,
+                       const std::uint64_t seed,
+                       const gpflash::SamplePathOptions& sample_path_opts) {
+                        return with_posterior_read(
+                                [&] { return posterior.make_sample_paths(n_path, seed, sample_path_opts); });
+                    },
+                    py::arg("n_path"),
+                    py::arg("seed") = 0,
+                    py::arg_v("sample_path_opts", gpflash::SamplePathOptions(), "SamplePathOptions()"),
+                    "n_path functions drawn from this posterior, a PosteriorSamplePaths. The same seed gives the same "
+                    "paths on every platform, up to rounding. The paths hold the mean model weights fixed, so they "
+                    "leave out the mean model variance.")
+            .def(
+                    "calc_leave_one_out",
+                    [](const gpflash::GpPosterior& posterior) {
+                        return with_posterior_read([&] { return posterior.calc_leave_one_out(); });
+                    },
+                    "Leave-one-out at every row, the conditioned observations' included, at the same hyperparameters "
+                    "and mean model weights, from one O(n_train^3) inverse.")
+            .def(
+                    "eval_prior",
+                    [](const gpflash::GpPosterior& posterior, const py::handle& x_obj) {
+                        const F64ArrayF x_arr = ensure_array<F64ArrayF>(x_obj, 2, "X_ndim_npost_mat");
+                        return with_posterior_read([&] { return posterior.eval_prior(mat_view(x_arr)); });
+                    },
+                    py::arg("X_ndim_npost_mat"),
+                    "The prior at the (n_dim, n_post) points: the mean model, and sigma_k^2 times the kernel.")
             .def("n_train", locked_getter(&gpflash::GpPosterior::n_train))
             .def("n_dim", locked_getter(&gpflash::GpPosterior::n_dim))
             .def("n_feature", locked_getter(&gpflash::GpPosterior::n_feature))
@@ -1190,6 +1348,10 @@ PYBIND11_MODULE(_core, m) {
             .def("post_model_info",
                  locked_getter(&gpflash::GpPosterior::post_model_info),
                  "The record of the fit this posterior came from.")
+            .def("model_options",
+                 locked_getter(&gpflash::GpPosterior::model_options),
+                 "The model options the fit used, as far as the posterior records them; a field the record leaves "
+                 "unset keeps its default.")
             .def(
                     "save_precompute",
                     [](const gpflash::GpPosterior& posterior,

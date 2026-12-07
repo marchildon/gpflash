@@ -22,6 +22,10 @@
 namespace gpflash {
 namespace detail {
 
+// A leading dimension as BLAS requires it, at least 1 even for a matrix with no rows: with 0 it refuses the call and
+// writes nothing.
+inline arma::blas_int to_blas_ld(const arma::blas_int n_row) { return n_row > 1 ? n_row : 1; }
+
 // inner_prod_mat_lower_out with diag = lhs^T lhs
 //
 // One DSYRK over the lower triangle and the diagonal. The diagonal comes out holding ||lhs_i||^2, which a
@@ -31,9 +35,10 @@ inline void fill_inner_prod_self_lower_tri(const arma::mat& lhs_mat, arma::mat& 
     const arma::blas_int N = static_cast<arma::blas_int>(lhs_mat.n_cols);
     const arma::blas_int K_dim = static_cast<arma::blas_int>(lhs_mat.n_rows);
     const double blas_alpha = 1.0, blas_beta = 0.0;
-    const arma::blas_int lda = K_dim, ldc = N;
+    const arma::blas_int lda = to_blas_ld(K_dim), ldc = to_blas_ld(N);
 
     inner_prod_mat_lower_out.set_size(lhs_mat.n_cols, lhs_mat.n_cols);
+    // No rows, such as a mirror that flips every feature: the product is zero, which beta = 0 writes.
     gpflash::blas::syrk(
             uplo,
             trans,
@@ -54,7 +59,7 @@ inline void fill_inner_prod_mat(
     const arma::blas_int M = static_cast<arma::blas_int>(lhs_mat.n_cols);
     const arma::blas_int N = static_cast<arma::blas_int>(rhs_mat.n_cols);
     const arma::blas_int K_dim = static_cast<arma::blas_int>(lhs_mat.n_rows);
-    const arma::blas_int lda = K_dim, ldb = K_dim, ldc = M;
+    const arma::blas_int lda = to_blas_ld(K_dim), ldb = to_blas_ld(K_dim), ldc = to_blas_ld(M);
     const double blas_alpha = scale_factor, blas_beta = 0.0;
 
     inner_prod_mat_out.set_size(lhs_mat.n_cols, rhs_mat.n_cols);
@@ -160,7 +165,7 @@ inline void fill_mat_vec_prod(const arma::mat& mat, const double* vec_ptr, doubl
 #endif
     const arma::blas_int M = static_cast<arma::blas_int>(mat.n_rows);
     const arma::blas_int N = static_cast<arma::blas_int>(mat.n_cols);
-    gpflash::blas::gemv('N', M, N, 1.0, mat.memptr(), M, vec_ptr, 1, 0.0, prod_ptr, 1);
+    gpflash::blas::gemv('N', M, N, 1.0, mat.memptr(), to_blas_ld(M), vec_ptr, 1, 0.0, prod_ptr, 1);
 }
 
 // prod_ptr (n_col) = mat^T vec.
@@ -173,7 +178,7 @@ inline void fill_mat_transpose_vec_prod(const arma::mat& mat, const double* vec_
 #endif
     const arma::blas_int M = static_cast<arma::blas_int>(mat.n_rows);
     const arma::blas_int N = static_cast<arma::blas_int>(mat.n_cols);
-    gpflash::blas::gemv('T', M, N, 1.0, mat.memptr(), M, vec_ptr, 1, 0.0, prod_ptr, 1);
+    gpflash::blas::gemv('T', M, N, 1.0, mat.memptr(), to_blas_ld(M), vec_ptr, 1, 0.0, prod_ptr, 1);
 }
 
 // prod_ptr (n_row, n_rhs) = mat rhs, rhs_ptr (n_col, n_rhs), both contiguous column-major.
@@ -198,12 +203,12 @@ inline void fill_mat_mat_prod(
             K_dim,
             1.0,
             mat.memptr(),
-            M,
+            to_blas_ld(M),
             rhs_ptr,
-            K_dim,
+            to_blas_ld(K_dim),
             0.0,
             prod_ptr,
-            M);
+            to_blas_ld(M));
 }
 
 // prod_ptr (n_col, n_rhs) = mat^T rhs, rhs_ptr (n_row, n_rhs), both contiguous column-major.
@@ -228,12 +233,12 @@ inline void fill_mat_transpose_mat_prod(
             K_dim,
             1.0,
             mat.memptr(),
-            K_dim,
+            to_blas_ld(K_dim),
             rhs_ptr,
-            K_dim,
+            to_blas_ld(K_dim),
             0.0,
             prod_ptr,
-            M);
+            to_blas_ld(M));
 }
 
 // A scaled squared distance at which the exponential kernels are 0 and every kernel's arithmetic stays finite.

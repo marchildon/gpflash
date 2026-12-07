@@ -315,7 +315,7 @@ https://digitallibrary.un.org/record/3965290/files/A_RES_ES-11_1-EN.pdf
 https://digitallibrary.un.org/record/3965290/files/A_RES_ES-11_1-RU.pdf
 
 ====================================================================================================
-OpenBLAS 0.3.34 -- https://www.openblas.net
+OpenBLAS 0.3.34, with three upstream fixes made after it -- https://www.openblas.net
 ====================================================================================================
 
 Copyright (c) 2011-2014, The OpenBLAS Project

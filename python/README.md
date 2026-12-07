@@ -1,8 +1,17 @@
 # GpFlash for Python
 
-Fast, exact Gaussian process regression: the marginal log likelihood (MLL) with its analytic
-MLL gradient, hyperparameter fitting, and posterior mean and variance. Python bindings
-to the header-only C++ library [GpFlash](https://github.com/marchildon/gpflash).
+Fast, exact Gaussian process regression. GpFlash fits the hyperparameters by the marginal log likelihood (MLL) and its
+analytic gradient, and its posterior gives:
+
+- the mean and variance, with their gradients in the points;
+- the joint posterior of groups of points, and joint samples;
+- sample paths: functions drawn from the posterior, each evaluable anywhere with its gradient;
+- leave-one-out predictions at every training point, without refits;
+- conditioning on new observations, without a refit.
+
+`gpflash.torch` passes these gradients to torch's autograd, `gpflash.sklearn` makes GpFlash a scikit-learn regressor,
+and `gpflash.botorch` makes GpFlash a model for Bayesian optimization with BoTorch and Ax. Python bindings to the
+header-only C++ library [GpFlash](https://github.com/marchildon/gpflash).
 
 ```
 pip install gpflash
@@ -53,6 +62,7 @@ optz_opts.n_ind_optz = 5
 optz_opts.hp_gamma_prior.kind = gpflash.HpPriorKind.LogNormal  # no prior by default; with one, the fit
 optz_opts.hp_gamma_prior.ln_mean = 0.0  # maximizes the MLL plus the log prior of the length scales
 optz_opts.hp_gamma_prior.ln_stddev = 1.0
+optz_opts.x_spread_method = gpflash.XSpreadMethod.PercentileRange  # length scales relative to each input's spread
 
 gp = gpflash.GaussianProcess(optz_opts).fit(X_train_mat, f_val_train_vec, sig2_f_val=-1.0)  # estimate the noise
 ```
@@ -69,10 +79,12 @@ and must be 2-D: a 1-D problem's points are `(n_points, 1)`, a single point is `
 
 | Method | Returns |
 |---|---|
-| `fit(X_train_mat, f_val_train_vec, *, sig2_f_val=0.0, hp_val_init_struct=None, n_post_cond_obs_max=0)` | `self`. `sig2_f_val` is the noise variance on the values: `0.0` for noise-free data, a known variance > 0, a negative value to estimate it, or a 1-D array of known noise variances, one per point, each >= 0. `hp_val_init_struct`, such as a previous fit's `hp_val_struct()`, is where the first optimization starts. `n_post_cond_obs_max` leaves room in the posterior for that many observations `GpPosterior.condition_on_observations` may add |
-| `predict(X_post_mat, *, return_mean=True, return_var=True, return_mean_gradient=False, return_var_gradient=False, include_mean_model_var=False, check_query_finite=True)` | A `PosteriorPrediction` with `mean_post_vec`, `var_post_vec`, `d_mean_post_d_x_post_mat` and `d_var_post_d_x_post_mat`; the gradients are `(n_post, n_dim)`, and a field not asked for is `None`. The variance costs `O(n_train^2)` per point against `O(n_train)` for the mean. `include_mean_model_var` adds the uncertainty in the mean model weights to the variance, as universal Kriging does |
+| `fit(X_train_mat, f_val_train_vec, *, sig2_f_val=0.0, hp_val_init_struct=None, n_post_cond_obs_max=0)` | `self`. `sig2_f_val` is the noise variance on the values: `0.0` for noise-free data, a known variance > 0, a negative value to estimate it, or a 1-D array of known noise variances, one per point, each >= 0. `hp_val_init_struct`, such as a previous fit's `hp_val_struct()`, is where the first optimization starts. `n_post_cond_obs_max` leaves room in the posterior for that many observations `GpPosterior.condition_on_observations` may add, which makes the posterior differ slightly from the fitted model |
+| `predict(X_post_mat, *, return_mean=True, return_var=True, return_mean_gradient=False, return_var_gradient=False, include_mean_model_var=False, check_query_finite=True)` | A `PosteriorPrediction` with `mean_post_vec`, `var_post_vec`, `d_mean_post_d_x_post_mat` and `d_var_post_d_x_post_mat`; the gradients are `(n_post, n_dim)`, and a field not asked for is `None`. The variance costs `O(n_train^2)` per point against `O(n_train)` for the mean. `include_mean_model_var` adds the uncertainty in the mean model weights to the variance, as universal Kriging does. With `check_query_finite=False`, a NaN or infinite point is not refused and gives the prior or NaN |
 | `sample_post(X_post_mat, n_sample, *, seed=0, include_mean_model_var=False)` | `n_sample` joint samples of the target function at the points, `(n_post, n_sample)`, one column per sample; the same seed gives the same standard normals on every platform, so the samples agree up to rounding |
-| `eval_mll(X_train_mat, f_val_train_vec, hp_val_struct, *, return_mll_gradient=False, sig2_f_val=0.0)` | The MLL at given hyperparameters, an `MllResult` |
+| `make_sample_paths(n_path, *, seed=0, n_fourier_term=1024)` | A `SamplePaths`: `n_path` functions drawn from the posterior, each evaluable anywhere. `eval(X_post_mat)` gives every path at the points, `(n_post, n_path)`, and `eval_paired(X_post_mat, idx_path_vec, *, return_gradient=False)` point `p` on path `idx_path_vec[p]`, with its gradient as a row. The paths hold the mean model weights fixed, and where the posterior variance is far below `sigma_k^2` their variance runs low, by up to about 20% at 1024 features |
+| `calc_leave_one_out()` | Each training point predicted from all the others, without refits: a `LeaveOneOutResult` with each point's `residual_vec` (its value minus that prediction), `var_post_vec` and `nugget_noise_vec` |
+| `eval_mll(X_train_mat, f_val_train_vec, hp_val_struct, *, return_mll_gradient=False, sig2_f_val=0.0)` | The MLL at given hyperparameters, an `MllResult`. On noise-free data it solves `hp_sig2_k` itself, ignoring the given one |
 | `make_posterior(X_train_mat, f_val_train_vec, hp_val_struct, *, sig2_f_val=0.0, n_post_cond_obs_max=0)` | `self`, with a posterior at given hyperparameters, without fitting |
 | `hp_val_struct()`, `hp_beta_vec()`, `mll()`, `kernel_id()`, `optz_opts()` | The hyperparameters, the mean model weights, the MLL, the kernel and the options |
 | `posterior()`, `mll_optz_result()` | The `GpPosterior` that `predict` evaluates, and the fit's `MllOptzResult`, for the C++ interface below |
@@ -80,8 +92,12 @@ and must be 2-D: a 1-D problem's points are `(n_points, 1)`, a single point is `
 | `save_precompute(path)` / `GaussianProcess.load_posterior(path)` | An HDF5 file the C++ library also reads; a loaded model predicts but holds no fit |
 | `load_posterior_verified(path, X_train_mat, f_val_train_vec, hp_val_struct, *, sig2_f_val=0.0, n_post_cond_obs_max=0)` | `self`, loaded from a file only if these data, hyperparameters and `n_post_cond_obs_max` produced it |
 
+The joint posterior of groups of points and conditioning on new observations are on the posterior itself,
+`gp.posterior()`: `eval_joint_post` and `condition_on_observations` ([The C++ interface](#the-c-interface)).
+
 Invalid inputs raise `gpflash.InvalidInputError`, a
-`ValueError`, from either layer.
+`ValueError`, from either layer, except that an array of the wrong shape raises a plain `ValueError` and an argument
+of the wrong type a `TypeError`.
 
 A noise-free fit adds a small nugget to the kernel matrix's diagonal, sized from `ModelOptions.cond_max`, so the factorization is
 always well conditioned; predictions at the training points then match the data closely rather
@@ -125,8 +141,8 @@ gpflash.print_cache_info(cache_info)  # kernel, MLL, size, note, writing version
 
 `save_multistart_report` writes the report to a file. `GpPosterior.post_model_info()` is the
 record of the fit a posterior came from, and `calc_default_cache_path` names a file after the
-kernel and the training set's shape. Because `None` is a Python keyword, `SymmetryKind`'s
-no-symmetry value is `SymmetryKind.None_`.
+kernel and the training set's shape. Names that differ from C++: enum values `None` are `None_` (a Python keyword),
+`to_kernel_name` is `kernel_name`, and `to_summary_string(HpAtBound)` is `HpAtBound.to_summary_string()`.
 
 The Python package leaves out MPI: a fit runs in one process, using its cores through OpenMP. Two
 calls differ from C++: `GpPosterior.condition_on_observations` conditions in place unless
@@ -135,6 +151,8 @@ calls differ from C++: `GpPosterior.condition_on_observations` conditions in pla
 `GpPosterior.eval_joint_post` gives each group's joint posterior, and
 `GpPosterior.condition_on_observations(obs_data)` conditions a posterior on more observations at its
 hyperparameters, in place unless `keep_base_posterior=True`.
+`GpPosterior.make_sample_paths` and `GpPosterior.calc_leave_one_out` are what `GaussianProcess`'s wrap, with the
+points as columns.
 
 ## `gpflash.torch`
 
@@ -152,10 +170,122 @@ var_tensor.sum().backward()  # X_post_tensor.grad holds the gradient
 ```
 
 `eval_joint_post` and `eval_joint_post_blocks` give each group's joint posterior, the latter with its
-covariances in blocks, and `eval_mll` the MLL at hyperparameter tensors, differentiable in each, for
-a fit or a sampler in torch. The three posterior functions take `include_mean_model_var`, as `predict` does, and
-`eval_post(..., return_var=False)` skips the variance. They take float64 tensors, skip gradient work
-under `torch.no_grad()`, refuse a second derivative, and do not support `torch.func`'s transforms.
+covariances in blocks, `eval_sample_paths_paired` each point's value on its own sample path, and `eval_mll` the
+MLL at hyperparameter tensors, differentiable in each, for a fit or a sampler in torch. `eval_post`,
+`eval_joint_post` and `eval_joint_post_blocks` take `include_mean_model_var`, as `predict` does, and
+`eval_post(..., return_var=False)` skips the variance. All take float64 tensors, skip gradient work
+under `torch.no_grad()`, refuse `create_graph=True` (so no second derivatives), and do not support
+`torch.func`'s transforms.
+
+## scikit-learn
+
+`pip install gpflash[sklearn]` adds `gpflash.sklearn.GpFlashRegressor`, GpFlash as a scikit-learn regressor with
+`GaussianProcessRegressor`'s interface, so pipelines, cross-validation, hyperparameter searches and tools that take a
+scikit-learn regressor with `predict(X, return_std=True)` use GpFlash's fit and posterior. That includes the Bayesian
+optimization of [scikit-optimize](https://scikit-optimize.github.io): pass it as `gp_minimize`'s or `Optimizer`'s
+`base_estimator`.
+
+```python
+from sklearn.model_selection import GridSearchCV
+from gpflash.sklearn import GpFlashRegressor
+
+regressor = GpFlashRegressor(kernel="matern_5_2").fit(X_train_mat, f_val_train_vec)
+mean_vec, std_vec = regressor.predict(X_post_mat, return_std=True)
+search = GridSearchCV(GpFlashRegressor(), {"kernel": ["sq_exp", "matern_5_2"]}).fit(X_train_mat, f_val_train_vec)
+
+from skopt import gp_minimize  # pip install scikit-optimize
+
+result = gp_minimize(
+    lambda x: (x[0] - 0.3) ** 2 + x[1] ** 2, [(0.0, 1.0), (-1.0, 1.0)], base_estimator=GpFlashRegressor()
+)
+```
+
+- **Parameters:** `kernel`, a name or `KernelId`; `mean_model_degree`; `sig2_f_val`, the noise variance, estimated by
+  default (`-1.0`), as in `GaussianProcess.fit`; `n_ind_optz`, the number of optimizations, more than 1 for a
+  multistart fit; and `x_spread_method` (`"std_dev"`, `"percentile_range"`, `"mad"` or `"none"`, the default) or
+  `x_scale_vec`, which search the length scales relative to each input's spread. scikit-optimize's `Optimizer` passes
+  a model its points unscaled, so set one for ranges far from unit size, such as `[0, 1e6]`. Priors, bounds and
+  symmetry are `GaussianProcess`'s, through `OptzOptions`, which cannot be pickled and so is not a parameter.
+- **Predictions:** `predict` returns the mean, and with `return_std` its standard deviation or with `return_cov` the
+  joint covariance, of the target function without the noise. `return_mean_grad` and `return_std_grad` add their
+  gradients in the points, `(n_samples, n_features)` each, which scikit-optimize reads when it optimizes its
+  acquisition function with L-BFGS, its default. `sample_y` draws joint samples; an int `random_state`
+  is the seed.
+- **The fitted model:** `gp_` is the `GaussianProcess`, for sample paths, leave-one-out and the rest; `mll_` is the
+  fit's MLL. A pickled regressor keeps its data and hyperparameters and rebuilds the posterior when loaded, without
+  the fit's record, `mll_optz_result()`.
+
+## BoTorch and Ax
+
+`pip install gpflash[botorch]` adds `gpflash.botorch`, GpFlash as a [BoTorch](https://botorch.org) model, and
+`gpflash[ax]` adds [Ax](https://ax.dev). BoTorch keeps `SingleTaskGP` as its default; to use GpFlash, build one of:
+
+| Model | Fit | Posterior | Use it when |
+|---|---|---|---|
+| `GpFlashBoTorchModel` | GpFlash | GpFlash, with gradients through torch's autograd | the default: no GPyTorch model to keep in step, and any GpFlash kernel, mean model or symmetry |
+| `GpFlashFittedSingleTaskGP` | GpFlash | GPyTorch, from the fitted hyperparameters | you need a `SingleTaskGP` afterwards, or GPyTorch's own conditioning |
+
+- **Arguments:** both take `SingleTaskGP`'s: `train_X`, `train_Y`, an optional `train_Yvar` of known noise variances,
+  `outcome_transform` and `input_transform`, as float64 tensors on the CPU. An input transform with parameters to fit,
+  such as `Warp`, is refused.
+- **Fit:** BoTorch's `fit_gpytorch_mll` calls their `custom_fit`. By default both fit BoTorch's default model, with
+  `SingleTaskGP`'s log-normal priors and an output scale of 1. On `GpFlashBoTorchModel`, `optz_opts` picks any kernel,
+  mean model or prior GpFlash has; `GpFlashFittedSingleTaskGP` takes them from its GPyTorch modules, and reads
+  `LogNormalPrior`, `GammaPrior`, `HalfCauchyPrior` and `NormalPrior`, without a `transform`.
+- **Look-ahead:** `GpFlashBoTorchModel`'s `condition_on_observations` and `fantasize` use GpFlash's conditioning
+  (`GpPosterior.condition_on_observations`), differentiably in the observations, so the knowledge gradient, integrated
+  posterior variance, max-value entropy and multi-step look-ahead run on it, also in a `ModelListGP`. Conditioning holds
+  the mean model weights fixed, as BoTorch holds a constant mean.
+- **Sample paths:** BoTorch's `draw_matheron_paths` on `GpFlashBoTorchModel` returns GpFlash's sample paths
+  (`GaussianProcess.make_sample_paths`), so `PathwiseThompsonSampling`, `get_optimal_samples` and joint entropy search
+  run on it, for the squared exponential, Matérn and rational quadratic kernels. `torch.manual_seed` fixes the paths.
+- **Leave-one-out:** GpFlash's own is `calc_leave_one_out`, on `GaussianProcess` and on the posterior.
+  `GpFlashBoTorchModel.forward` is the prior, so BoTorch's `loo_cv`, and Ax's leave-one-out cross-validation through it,
+  take `O(n_train^3)` without refits. With known noise variances per point, which the likelihood cannot hold, Ax fits
+  one model per fold instead, and `model.gp_posterior().calc_leave_one_out()` gives GpFlash's leave-one-out in the
+  transformed space.
+
+```python
+import torch
+from botorch.acquisition import qLogNoisyExpectedImprovement
+from botorch.fit import fit_gpytorch_mll
+from botorch.optim import optimize_acqf
+from gpytorch.mlls import ExactMarginalLogLikelihood
+
+from gpflash.botorch import GpFlashBoTorchModel
+
+X_train_mat = torch.rand(20, 2, dtype=torch.float64)
+Y_train_mat = torch.sin(3 * X_train_mat).sum(dim=-1, keepdim=True)
+model = GpFlashBoTorchModel(X_train_mat, Y_train_mat)
+fit_gpytorch_mll(ExactMarginalLogLikelihood(model.likelihood, model))
+acqf = qLogNoisyExpectedImprovement(model, X_baseline=X_train_mat)
+bounds = torch.tensor([[0.0, 0.0], [1.0, 1.0]], dtype=torch.float64)
+X_next_mat, _ = optimize_acqf(acqf, bounds=bounds, q=2, num_restarts=8, raw_samples=128)
+```
+
+With Ax, import `gpflash.botorch.ax` once, which registers the model, and name it in the
+generation strategy:
+
+```python
+import gpflash.botorch.ax  # noqa: F401
+from ax.generators.torch.botorch_modular.surrogate import SurrogateSpec
+from ax.generators.torch.botorch_modular.utils import ModelConfig
+from gpflash.botorch import GpFlashBoTorchModel
+
+surrogate_spec = SurrogateSpec(model_configs=[ModelConfig(botorch_model_class=GpFlashBoTorchModel)])
+# Then, in the strategy: GenerationStep(generator=Generators.BOTORCH_MODULAR,
+#                                      generator_kwargs={"surrogate_spec": surrogate_spec}, ...)
+```
+
+What the models cover: one output (several go in a `ModelListGP`); the squared exponential and Matérn 5/2 and 3/2
+kernels with one length scale per input, and on `GpFlashBoTorchModel` any GpFlash kernel, mean model or symmetry; a
+constant mean; an estimated noise variance or known ones per point; log-normal, gamma, half-Cauchy and normal priors;
+and analytic and Monte Carlo acquisition functions with any `q`.
+
+What they do not: the GPU, multi-task and multi-fidelity models, composite kernels, fully Bayesian hyperparameters, and
+input transforms with parameters to fit, such as `Warp`, which both refuse. Use BoTorch's own models for those.
+
+GpFlash's OpenMP runtime and torch's share the process; see [Threads](#threads).
 
 ## Threads
 
@@ -186,7 +316,8 @@ pytest python/tests
 files and the READMEs' Python blocks in the style CI checks. After changing `python/src/bindings.cpp`, regenerate the type stubs with
 `pybind11-stubgen gpflash._core -o python` (it writes `python/gpflash/_core.pyi`), then change the
 `__version__` line it writes to `__version__: str`, so the stub carries no copy of the version, and the
-return type of `GpPosterior.condition_on_observations` from `typing.Any` to `GpPosterior`. Then run
+return type of `GpPosterior.condition_on_observations` from `typing.Any` to `GpPosterior`. Also change each enum
+member from `Name: typing.ClassVar[EnumName]` to `Name = ...`, so type checkers see it as a member. Then run
 `ruff check --fix` and `ruff format` on it, and wrap any docstring line `ruff check` still reports as too long.
 
 ## Citing

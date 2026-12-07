@@ -45,8 +45,8 @@ def test_structs_print_their_fields():
 
 
 def test_structs_copy():
-    # copy.deepcopy goes through the C++ copy constructor, so an object holding one copies whole; the copy is
-    # independent of the original.
+    # copy.deepcopy goes through the C++ copy constructor, so an object holding one copies, as GPyTorch's
+    # get_fantasy_model copies a whole model; the copy is independent of the original.
     optz_opts = gpflash.OptzOptions()
     optz_opts.hp_gamma_prior.kind = gpflash.HpPriorKind.LogNormal
     optz_opts.hp_gamma_prior.ln_mean = 0.5

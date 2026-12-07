@@ -210,6 +210,10 @@ inline MllOptzResult select_hp_with_max_mll(
             "OptzOptions::hp_kern_extra_fixed_vec",
             caller);
     parallel_context.check_same_on_every_process(detail::calc_hp_prior_hash(optz_opts), "the priors", caller);
+    parallel_context.check_same_on_every_process(
+            static_cast<arma::u64>(optz_opts.x_spread_method), "OptzOptions::x_spread_method", caller);
+    parallel_context.check_same_on_every_process(
+            detail::calc_hp_fixed_vec_hash(optz_opts.x_scale_vec), "OptzOptions::x_scale_vec", caller);
 
     // Steps 1 and 2 are local, so a process can raise in them alone. Held until every process has finished them,
     // since its peers would otherwise wait for it in the search's first collective.
@@ -248,7 +252,8 @@ inline MllOptzResult select_hp_with_max_mll(
                 optz_opts,
                 kern_fun.calc_optz_seeding(train_data.X_ndim_ntrain_mat),
                 optz_objective_ptr->hp_optz_layout(),
-                caller);
+                caller,
+                optz_objective_ptr->x_spread_vec());
     } catch (...) {
         setup_error_ptr = std::current_exception();
     }

@@ -35,6 +35,12 @@ dependencies = ["numpy>=1.23"]
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+# gpflash.botorch, GpFlash as a BoTorch model, and gpflash.botorch.ax, its registration with Ax. The minimums are the
+# versions the tests ran against; torch and gpytorch come with botorch.
+botorch = ["botorch>=0.18.1"]
+ax = ["gpflash[botorch]", "ax-platform>=1.3.1"]
+# gpflash.sklearn, GpFlash as a scikit-learn regressor.
+sklearn = ["scikit-learn>=1.9.1"]
 
 [project.urls]
 Homepage = "https://github.com/marchildon/gpflash"
@@ -62,6 +68,8 @@ result = "{major}.{minor}.{patch}"
 
 [tool.pytest.ini_options]
 testpaths = ["python/tests"]
+# Warnings raised inside Ax, today deprecations in its use of pandas, which no test here can act on.
+filterwarnings = ["ignore:::ax\\..*"]
 
 # ── Formatting and linting (ruff, pinned in .github/workflows/ci.yml) ────────
 # The same 120-column limit as .clang-format. Python code blocks in the READMEs are formatted too, which keeps the quick

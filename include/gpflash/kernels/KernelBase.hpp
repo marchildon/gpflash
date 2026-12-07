@@ -20,6 +20,7 @@
 
 #include <armadillo>  // arma::mat, arma::vec, arma::rowvec
 #include <cstddef>    // std::ptrdiff_t
+#include <random>     // std::mt19937_64, for draw_spectral_var
 #include <string>     // std::string, for the not-implemented message
 
 #include "gpflash/core/Errors.hpp"           // ErrorNotImplemented, for the defaults that throw
@@ -271,6 +272,17 @@ class KernelBase {
         if (!is_kern_diag_unity()) throw_varying_diag_not_implemented("calc_d_kern_diag_val_d_x_post_mat");
 
         return arma::mat{};
+    }
+
+    // ── The spectral frequencies, for sample paths (PosteriorSamplePaths.hpp) ──
+    // A kernel that is a Gaussian scale mixture in its scaled points, k = E[exp(-lambda ||rdot_vec||^2 / 2)] over some
+    // lambda >= 0, has spectral frequencies lambda^(1/2) z, z ~ N(0, I), in Ydot's coordinates. This draws one lambda.
+    // A kernel that does not define it has no sample paths.
+    virtual double draw_spectral_var(std::mt19937_64& /*rng*/, const double* /*hp_kern_extra_ptr*/) const {
+        throw ErrorNotImplemented(
+                std::string("gpflash::kernel::") + kernel_name()
+                + " does not define draw_spectral_var, so it has no sample paths. The squared exponential, Matern and "
+                  "rational quadratic kernels do.");
     }
 
    protected:

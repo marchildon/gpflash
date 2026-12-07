@@ -89,6 +89,28 @@ inline cache::PosteriorContents build_posterior_precompute(
     // Step 2: Ydot, K_corr and the conditioning data. eval_grad is false: a posterior never differentiates by a
     // hyperparameter, so neither the c^(rdot) factors nor the eta active row is kept.
     arma::vec x_center_vec = kern_fun.calc_x_center_vec(train_data.X_ndim_ntrain_mat, model_opts.symmetry_spec);
+    // An odd model's training point where it is zero by construction at these hyperparameters, refused as an input by
+    // the test conditioning applies to an observation, before the assembly would fail on it. The data screen above
+    // refuses only a point exactly on the plane.
+    if (model_opts.symmetry_spec.is_odd_symmetry()) {
+        const arma::mat Ydot_nfeature_ntrain_mat = kern_fun.calc_scaled_feature_points_mat(
+                train_data.X_ndim_ntrain_mat,
+                x_center_vec,
+                hp_val_struct.hp_gamma_vec,
+                hp_val_struct.hp_kern_extra_vec);
+        const arma::sword i_on_plane = find_point_on_mirror_plane(
+                kern_fun,
+                Ydot_nfeature_ntrain_mat,
+                arma::sum(arma::square(Ydot_nfeature_ntrain_mat), 0).t(),
+                model_opts.symmetry_spec,
+                calc_hp_kern_extra_ptr(hp_val_struct.hp_kern_extra_vec));
+        if (i_on_plane >= 0)
+            throw ErrorInvalidInput(
+                    error_prefix("build_posterior_precompute", "TrainingData::X_ndim_ntrain_mat") + " has training point "
+                    + std::to_string(i_on_plane)
+                    + " on the mirror plane of an odd symmetry model at these hyperparameters, where the model is zero "
+                      "by construction. Drop the point.");
+    }
     const arma::vec noise_var_vec = calc_noise_var_vec(train_data, sig2_f_val);
     const arma::vec kern_diag_noise_vec =
             calc_model_kern_diag_noise_vec(kern_fun, model_opts.symmetry_spec, noise_var_vec, hp_val_struct.hp_sig2_k);
@@ -228,9 +250,15 @@ inline GpPosterior load_posterior_verified(
         const HpVal& hp_val_struct,
         const ModelOptions& model_opts,
         const PosteriorBuildOptions& post_build_opts = PosteriorBuildOptions()) {
+    // The checks make_posterior makes, so an invalid input is named as that, not as a file built from other inputs.
+    const char* caller = "load_posterior_verified";
+    detail::check_model_options(model_opts, caller);
     const kernel::KernelBase& kern_fun = kernel::kernel_by_id(model_opts.kernel_id);
-    const mean::MeanModel mean_model = mean::make_mean_model(
-            model_opts, static_cast<int>(train_data.X_ndim_ntrain_mat.n_rows), "load_posterior_verified");
+    const int n_dim = static_cast<int>(train_data.X_ndim_ntrain_mat.n_rows);
+    detail::check_training_data(train_data, caller);
+    detail::check_hp_val(hp_val_struct, n_dim, kern_fun.n_hp_kern_extra(n_dim), caller);
+    detail::check_posterior_build_options(post_build_opts, caller);
+    const mean::MeanModel mean_model = mean::make_mean_model(model_opts, n_dim, caller);
     const arma::u64 expected_input_hash = cache::calc_posterior_input_hash(
             kern_fun.kernel_id(),
             mean_model,

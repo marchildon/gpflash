@@ -6,6 +6,7 @@
 #include <armadillo>
 #include <cmath>
 #include <cstddef>  // std::size_t
+#include <cstdio>   // std::snprintf, to_val_string
 #include <stdexcept>
 #include <string>
 
@@ -79,10 +80,19 @@ inline void check_lapack_info(
 
 // ── Field checks ─────────────────────────────────────────────────────────────
 // The building blocks every struct checker composes, one field per call. Load-bearing rather than defensive:
-// ARMA_NO_DEBUG removes Armadillo's bounds checks, so a mismatched length can write past an allocation.
+// With Armadillo's bounds checks off (ARMA_DONT_CHECK_CONFORMANCE, or ARMA_NO_DEBUG before Armadillo 14), a mismatched
+// length can write past an allocation.
 //
 // field_name is the field as the caller spells it, so a message points at the member to fix. hint carries the
 // usual cause where there is one. The checks name no model quantity of their own.
+
+// A value in a message, to six significant digits in whichever notation is shorter. std::to_string prints six
+// decimal places, so any value below 5e-7 would read as 0.000000.
+inline std::string to_val_string(const double val) {
+    char val_chars[32];
+    std::snprintf(val_chars, sizeof(val_chars), "%.6g", val);
+    return std::string(val_chars);
+}
 
 inline std::string error_prefix(const char* caller, const char* field_name) {
     return std::string("gpflash::") + caller + ": " + field_name;
@@ -154,7 +164,7 @@ inline void check_all_finite_vals(const arma::cube& cube, const char* field_name
 }
 
 // Finite and >= POSITIVE_MIN, entry by entry. An empty vector passes, which is what a kernel with no extras
-// hands in; min() on an empty one is undefined under ARMA_NO_DEBUG.
+// hands in; min() on an empty one is undefined with Armadillo's checks off.
 inline void check_all_positive_vals(
         const arma::vec& vec, const char* field_name, const char* caller, const char* hint = nullptr) {
     if (vec.is_empty()) return;
@@ -228,14 +238,14 @@ inline void check_mat_is_square(const arma::mat& mat, const char* field_name, co
 
 inline void check_finite_val(const double val, const char* field_name, const char* caller) {
     if (!is_finite_val(val))
-        throw ErrorInvalidInput(error_prefix(caller, field_name) + " is not finite (got " + std::to_string(val) + ").");
+        throw ErrorInvalidInput(error_prefix(caller, field_name) + " is not finite (got " + to_val_string(val) + ").");
 }
 
 inline void check_finite_positive_val(
         const double val, const char* field_name, const char* caller, const char* hint = nullptr) {
     if (!is_positive_val(val))
         throw ErrorInvalidInput(with_hint(
-                error_prefix(caller, field_name) + " must be finite and >= POSITIVE_MIN, got " + std::to_string(val)
+                error_prefix(caller, field_name) + " must be finite and >= POSITIVE_MIN, got " + to_val_string(val)
                         + ".",
                 hint));
 }
@@ -243,7 +253,7 @@ inline void check_finite_positive_val(
 inline void check_finite_non_negative_val(const double val, const char* field_name, const char* caller) {
     if (!is_finite_val(val) || val < 0.0)
         throw ErrorInvalidInput(
-                error_prefix(caller, field_name) + " must be finite and >= 0 (got " + std::to_string(val) + ").");
+                error_prefix(caller, field_name) + " must be finite and >= 0 (got " + to_val_string(val) + ").");
 }
 
 // For a non-owning member that the holder is useless without.
@@ -296,14 +306,14 @@ inline void check_not_nan_val(const double val, const char* field_name, const ch
 inline void check_non_negative_or_inf_val(const double val, const char* field_name, const char* caller) {
     check_not_nan_val(val, field_name, caller);
     if (val < 0.0)
-        throw ErrorInvalidInput(error_prefix(caller, field_name) + " must be >= 0 (got " + std::to_string(val) + ").");
+        throw ErrorInvalidInput(error_prefix(caller, field_name) + " must be >= 0 (got " + to_val_string(val) + ").");
 }
 
 inline void check_finite_above_val(const double val, const double bound, const char* field_name, const char* caller) {
     if (!is_finite_val(val) || !(val > bound))
         throw ErrorInvalidInput(
-                error_prefix(caller, field_name) + " must be finite and > " + std::to_string(bound) + " (got "
-                + std::to_string(val) + ").");
+                error_prefix(caller, field_name) + " must be finite and > " + to_val_string(bound) + " (got "
+                + to_val_string(val) + ").");
 }
 
 // For a value that may sit on either end, as a value clamped into an interval does.
@@ -316,8 +326,8 @@ inline void check_finite_in_closed_range_val(
         const char* hint = nullptr) {
     if (!is_finite_val(val) || val < lower_bound || val > upper_bound)
         throw ErrorInvalidInput(with_hint(
-                error_prefix(caller, field_name) + " must be finite and within " + std::to_string(lower_bound) + " and "
-                        + std::to_string(upper_bound) + " (got " + std::to_string(val) + ").",
+                error_prefix(caller, field_name) + " must be finite and within " + to_val_string(lower_bound) + " and "
+                        + to_val_string(upper_bound) + " (got " + to_val_string(val) + ").",
                 hint));
 }
 
@@ -332,8 +342,8 @@ inline void check_finite_in_range_val(
         const char* hint = nullptr) {
     if (!is_finite_val(val) || !(val > lower_bound) || val > upper_bound)
         throw ErrorInvalidInput(with_hint(
-                error_prefix(caller, field_name) + " must be finite, > " + std::to_string(lower_bound)
-                        + " and <= " + std::to_string(upper_bound) + " (got " + std::to_string(val) + ").",
+                error_prefix(caller, field_name) + " must be finite, > " + to_val_string(lower_bound)
+                        + " and <= " + to_val_string(upper_bound) + " (got " + to_val_string(val) + ").",
                 hint));
 }
 

@@ -68,7 +68,7 @@ inline double calc_closed_form_hp_sig2_k(const CholTerms& chol_terms, const int 
     if (!is_finite_val(hp_sig2_k))
         throw ErrorNumericalFailure(
                 "gpflash::eval_mll: the closed-form signal variance is not finite (hp_sig2_k = "
-                + std::to_string(hp_sig2_k) + "), so the triangular solves failed at these inputs.");
+                + to_val_string(hp_sig2_k) + "), so the triangular solves failed at these inputs.");
     return std::max(hp_sig2_k, POSITIVE_MIN);
 }
 

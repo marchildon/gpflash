@@ -68,7 +68,7 @@ inline arma::vec calc_eta_precon_scale_grad_vec(
 // outer sigma_k^2 is the caller's.
 //
 // Requires kmat_eta_terms built with want_active_row = true: its active row is gathered only then, and an empty one
-// is a silent size mismatch under ARMA_NO_DEBUG.
+// is a silent size mismatch with Armadillo's checks off.
 inline EtaTermHpGrad calc_eta_term_hp_grad(
         const kernel::KernelBase& kern_fun,
         const kernel::HpGradInputs& hp_grad_inputs,

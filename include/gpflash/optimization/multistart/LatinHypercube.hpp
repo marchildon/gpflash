@@ -15,8 +15,6 @@
 #pragma once
 
 #include <cstddef>  // std::size_t
-#include <cstdint>  // std::uint64_t
-#include <limits>   // std::numeric_limits
 #include <numeric>  // std::iota
 #include <random>   // std::mt19937_64
 #include <utility>  // std::swap
@@ -24,25 +22,10 @@
 
 #include <armadillo>  // arma::mat, the design
 
+#include "gpflash/core/RandomDraw.hpp"  // draw_uniform_val, draw_index_below_portable
+
 namespace gpflash {
 namespace detail {
-
-// Uniform on [0, 1) from the top 53 bits of one raw draw. std::mt19937_64's output sequence is fixed by the
-// standard and dividing a 53-bit integer by 2^53 is exact, so the value is the same in every standard library.
-inline double draw_unit_uniform_portable(std::mt19937_64& rng) {
-    return static_cast<double>(static_cast<std::uint64_t>(rng()) >> 11) / 9007199254740992.0;
-}
-
-// Uniform integer in [0, n_bound), n_bound >= 1, by rejection: draws at or above the largest multiple of n_bound
-// that fits are redrawn, so there is no modulo bias. How many draws a call consumes varies with the values drawn,
-// but the sequence decides it, so every platform consumes the same draws.
-inline std::uint64_t draw_index_below_portable(std::mt19937_64& rng, const std::uint64_t n_bound) {
-    const std::uint64_t draw_max = std::numeric_limits<std::uint64_t>::max();
-    const std::uint64_t accept_limit = draw_max - draw_max % n_bound;  // a multiple of n_bound
-    std::uint64_t draw = static_cast<std::uint64_t>(rng());
-    while (draw >= accept_limit) draw = static_cast<std::uint64_t>(rng());
-    return draw % n_bound;
-}
 
 // Fisher-Yates from the back: position i swaps with a uniform index in [0, i]. Unlike std::shuffle, the draws it
 // consumes are decided here, not by the standard library.
@@ -71,7 +54,7 @@ inline arma::mat calc_latin_hypercube_unit_cube_mat(const int n_sample, const in
         // One add and one divide, both correctly rounded, so the value is the same on every target.
         for (int i_sample = 0; i_sample < n_sample; ++i_sample)
             unit_cube_mat(i_sample, i_dim_sample) =
-                    (permutation_vec[static_cast<std::size_t>(i_sample)] + draw_unit_uniform_portable(rng)) / n_sample;
+                    (permutation_vec[static_cast<std::size_t>(i_sample)] + draw_uniform_val(rng)) / n_sample;
     }
 
     return unit_cube_mat;

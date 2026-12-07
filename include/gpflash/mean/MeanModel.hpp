@@ -42,7 +42,8 @@ struct MeanModel {
 
         arma::uword i_basis = 0;
         if (has_constant) {
-            Basis_npoint_nbasis_mat.col(0).ones();
+            // A column of no points has no element to set, and col(0) of an empty matrix is not a valid reference.
+            if (X_ndim_npoint_mat.n_cols > 0) Basis_npoint_nbasis_mat.col(0).ones();
             i_basis = 1;
         }
 

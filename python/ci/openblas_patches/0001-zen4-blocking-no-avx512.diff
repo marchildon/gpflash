@@ -1,0 +1,25 @@
+Upstream OpenMathLib/OpenBLAS PR #6014 (merged as d3d4c6c, after 0.3.34): keep the Zen 4/5 GEMM block sizes out of
+NO_AVX512 builds. With #6027 it fixes issue #6013. Applied to the 0.3.34 release source.
+
+diff --git a/kernel/setparam-ref.c b/kernel/setparam-ref.c
+index 7db921b713..2ec0694c74 100644
+--- a/kernel/setparam-ref.c
++++ b/kernel/setparam-ref.c
+@@ -2108,7 +2108,8 @@ static void init_parameter(void) {
+ #ifdef EXPRECISION
+   TABLE_NAME.xgemm3m_p = TABLE_NAME.qgemm_p;
+ #endif
+-
++	
++#ifndef NO_AVX512
+ {
+     int l3_kb = get_l3_size();
+     int l2_kb = get_l2_size();
+@@ -2141,6 +2142,7 @@ static void init_parameter(void) {
+         }
+     }
+ }
++#endif
+ 
+ #if BUILD_SINGLE == 1
+   TABLE_NAME.sgemm_p = ((TABLE_NAME.sgemm_p + SGEMM_DEFAULT_UNROLL_M - 1)/SGEMM_DEFAULT_UNROLL_M) * SGEMM_DEFAULT_UNROLL_M;

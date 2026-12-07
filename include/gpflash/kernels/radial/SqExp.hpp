@@ -36,6 +36,11 @@ class SqExp final : public KernelRadial {
             kern_common_rdot_ptr_out[i_elem] = KERN_STATIC_RDOT * rdot_sq_norm_ptr[i_elem];
     }
 
+    // exp(-||rdot_vec||^2 / 2) is its own mixture, at lambda = 1: its frequencies are standard normal.
+    double draw_spectral_var(std::mt19937_64& /*rng*/, const double* /*hp_kern_extra_ptr*/) const override {
+        return 1.0;
+    }
+
     // The two functions below have no production caller; the unit tests use them to check the products above.
     // kern_val = s^(k) c^(k)
     static double calc_kern_val_unfactored(const double rdot_sq_norm, const double* /*hp_kern_extra_ptr*/) {

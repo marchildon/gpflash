@@ -19,10 +19,13 @@
 
 #include <algorithm>  // std::find
 #include <cstdio>     // std::rename, std::remove
-#include <fstream>    // has_file
+#include <fstream>    // is_file_readable
 #include <mutex>      // cache_mutex
+#include <random>     // make_scratch_path
 #include <string>
 #include <vector>  // list_open_files
+
+#include <sys/stat.h>  // has_file
 
 #include "gpflash/core/Errors.hpp"    // ErrorInvalidInput, which cache_error returns
 #include "gpflash/core/Platform.hpp"  // GPFLASH_HAVE_POSTERIOR_CACHE, GPFLASH_RENAME_REPLACES_EXISTING
@@ -44,9 +47,18 @@ namespace cache {
 // The default extension for a cache file. Here because it names this store's format.
 constexpr const char* store_file_extension = ".h5";
 
-// Whether anything at all is at path. It does not ask whether the file is a cache: telling an absent cache from
-// an unusable one is the reuse decision, and reporting mere existence is what leaves that decision to a caller.
-inline bool has_file(const std::string& path) { return std::ifstream(path.c_str(), std::ios::binary).good(); }
+// Whether anything at all is at path, readable or not. It does not ask whether the file is a cache: telling an absent
+// cache from an unusable one is the reuse decision, and reporting mere existence is what leaves that decision to a
+// caller.
+inline bool has_file(const std::string& path) {
+#if defined(_WIN32)
+    struct _stat64 file_stat;
+    return _stat64(path.c_str(), &file_stat) == 0;
+#else
+    struct stat file_stat;
+    return stat(path.c_str(), &file_stat) == 0;
+#endif
+}
 
 namespace detail {
 
@@ -64,16 +76,42 @@ inline ErrorInvalidInput cache_error(const char* caller, const std::string& what
     return ErrorInvalidInput("gpflash::cache::" + std::string(caller) + ": " + what_failed);
 }
 
+inline bool is_file_readable(const std::string& path) { return std::ifstream(path.c_str(), std::ios::binary).good(); }
+
 // A missing or unreadable file, reported as that rather than as a failed read of whichever array came first.
 inline void check_file_readable(const std::string& path, const char* caller) {
-    if (!has_file(path)) throw cache_error(caller, "cannot open " + path);
+    if (!is_file_readable(path)) throw cache_error(caller, "cannot open " + path);
 }
 
-// Replace dest_path with src_path; false on failure. Atomic on POSIX, so a reader never sees a partial file.
-// Where rename cannot replace, the destination is unlinked first and that atomicity is lost.
+// A sibling of path that nothing is at, for a scratch file: a random suffix, so the save never removes or appends to a
+// file it did not create, and two processes saving to one path do not share one.
+inline std::string make_scratch_path(const std::string& path) {
+    static const char hex_digits[] = "0123456789abcdef";
+    std::random_device random_source;
+    for (;;) {
+        std::string scratch_path = path + ".tmp-";
+        for (int i_word = 0; i_word < 2; ++i_word)
+            for (unsigned word = random_source(), i_digit = 0; i_digit < 8; ++i_digit, word >>= 4)
+                scratch_path += hex_digits[word & 0xF];
+        if (!has_file(scratch_path)) return scratch_path;
+    }
+}
+
+// Replace dest_path with src_path; false on failure, which leaves dest_path as it was. Atomic on POSIX, so a reader
+// never sees a partial file. Where rename cannot replace, the destination is first moved aside, and back if the rename
+// fails; a reader may then briefly find no file.
 inline bool replace_file(const std::string& src_path, const std::string& dest_path) {
 #if !GPFLASH_RENAME_REPLACES_EXISTING
-    std::remove(dest_path.c_str());
+    if (has_file(dest_path)) {
+        const std::string aside_path = make_scratch_path(dest_path);
+        if (std::rename(dest_path.c_str(), aside_path.c_str()) != 0) return false;
+        if (std::rename(src_path.c_str(), dest_path.c_str()) != 0) {
+            std::rename(aside_path.c_str(), dest_path.c_str());
+            return false;
+        }
+        std::remove(aside_path.c_str());
+        return true;
+    }
 #endif
     return std::rename(src_path.c_str(), dest_path.c_str()) == 0;
 }

@@ -62,14 +62,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       # Windows builds its libraries from source, OpenBLAS alone taking almost two hours, so they are cached, keyed on
-      # the script that builds them. The script reuses a restored install, and only a complete one is saved.
+      # the script that builds them and the OpenBLAS patches it applies. The script reuses a restored install, and only a complete one is saved.
       - name: Restore Windows libraries
         id: windows_deps
         if: runner.os == 'Windows'
         uses: actions/cache/restore@v6.1.0
         with:
           path: C:\gpflash_deps
-          key: windows-deps-${{ hashFiles('python/ci/install_deps_windows.ps1') }}
+          key: windows-deps-${{ hashFiles('python/ci/install_deps_windows.ps1', 'python/ci/openblas_patches/*.diff') }}
       - uses: pypa/cibuildwheel@v4.2.1
         env:
           # The oldest macOS the wheel runs on. It must not be older than Homebrew's libomp, which the module links
@@ -85,7 +85,7 @@ jobs:
         uses: actions/cache/save@v6.1.0
         with:
           path: C:\gpflash_deps
-          key: windows-deps-${{ hashFiles('python/ci/install_deps_windows.ps1') }}
+          key: windows-deps-${{ hashFiles('python/ci/install_deps_windows.ps1', 'python/ci/openblas_patches/*.diff') }}
       # Kept only for the publish job below, which runs within the hour; a private repository is billed for the
       # storage of every artifact it keeps.
       - uses: actions/upload-artifact@v7.0.1

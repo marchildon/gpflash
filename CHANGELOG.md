@@ -3,6 +3,51 @@
 Every release of GpFlash and what it changed. Version numbers follow
 [semantic versioning](https://semver.org); before 1.0, a minor release may change the interface.
 
+## 0.5.0 (2026-12-11)
+
+### Added
+
+- **BoTorch and Ax** (`pip install gpflash[botorch]`, `gpflash[ax]`). See
+  [`python/README.md`](python/README.md#botorch-and-ax).
+  - `gpflash.botorch.GpFlashBoTorchModel`, whose fit and posterior are GpFlash's, and `GpFlashFittedSingleTaskGP`, a
+    `SingleTaskGP` that GpFlash fits. Both fit BoTorch's default model and priors by default.
+  - `GpFlashBoTorchModel` supports analytic, Monte Carlo and look-ahead acquisition functions (knowledge gradient,
+    max-value entropy, multi-step), sample paths for Thompson sampling and entropy search, and leave-one-out
+    cross-validation without refits. It evaluates points shared across a batch once.
+  - `gpflash.botorch.ax` registers `GpFlashBoTorchModel` with Ax.
+- **scikit-learn and scikit-optimize** (`pip install gpflash[sklearn]`): `gpflash.sklearn.GpFlashRegressor`, a
+  scikit-learn regressor, with the prediction gradients scikit-optimize uses, so it can serve as scikit-optimize's
+  `base_estimator`. See [`python/README.md`](python/README.md#scikit-learn).
+- **Inputs in any units**, off by default: `OptzOptions::x_spread_method` searches each length scale relative to its
+  input's spread (the standard deviation, or the percentile range or median absolute deviation, which are robust to
+  outliers), so the default bounds, start and priors suit any units. `x_scale_vec` sets the spread directly. The data
+  is not transformed, and results stay in the inputs' units. Also on `GpFlashRegressor`.
+- **Posterior:**
+  - `GpPosterior::calc_leave_one_out`: leave-one-out at every training point from one `O(n_train^3)` inverse.
+  - `GpPosterior::eval_prior`: the prior mean and covariance at a set of points.
+  - `GpPosterior::make_sample_paths`: functions drawn from the posterior that can be evaluated anywhere, with their
+    gradient, for the squared exponential, Matern and rational quadratic kernels. The same seed gives the same paths
+    on every platform.
+  - `KernelBase::draw_spectral_var`, which a kernel overrides to support sample paths.
+  - All are in the Python bindings and on `GaussianProcess`.
+- **CI:** the Linux Python job installs the `botorch`, `ax` and `sklearn` extras and scikit-optimize and runs their
+  tests.
+- `GpPosterior::model_options()`: the model options a posterior records.
+
+### Changed
+
+- **Python:** a flag or count of the wrong type, such as `return_var="False"`, raises `TypeError` instead of being
+  converted. `gpflash.torch` refuses `create_graph=True`, so a second derivative raises instead of being wrong.
+- **Odd symmetry:** points where the model is zero are refused by the same test in the build and in conditioning.
+
+### Fixed
+
+- Among others: a wrong MLL gradient when called inside an OpenMP parallel region, a
+  symmetry that flips every dimension, `load_posterior` dropping model options, loaded files whose values were not
+  checked, a failed save on Windows losing the previous file, and fits of targets in very small units.
+- The wheels' OpenBLAS 0.3.34 carries three upstream fixes made after it. Without them, a large matrix product on
+  Windows could crash or give wrong results on CPUs with AVX-512, such as AMD Zen 4 and 5 and Intel Ice Lake.
+
 ## 0.4.0 (2026-12-06)
 
 ### Changed
@@ -12,6 +57,8 @@ Every release of GpFlash and what it changed. Version numbers follow
   naming rules are in [`NAMING_CONVENTIONS.md`](NAMING_CONVENTIONS.md).
 - `PosteriorOptions::check_query_points` is `check_query_finite`, since it gates only the finiteness check.
   **Python:** the same field, and the `check_query_finite` argument of `GaussianProcess.predict`.
+- C++ renames in `KernelBase`, `mean::build_train_basis_mat` (now `calc_train_basis_mat`) and `LocalObjective` (now
+  `ObjectiveFun`); `cache::calc_input_hash` takes `sig2_f_val_vec`. The compiler flags each one.
 - `MultistartResult::mll()` is replaced by `best_objective_val()`, the lowest objective, since with priors the
   objective is not the MLL. The sign flips: where `mll()` was used, use `-best_objective_val()`.
 - The condition number of the matrix factorized is now at most `cond_max` for every kernel. Before, that held only

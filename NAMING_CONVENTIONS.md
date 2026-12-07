@@ -106,6 +106,7 @@ A name spells a word out unless it is listed here.
 | `cond` | condition number (`cond_max`); in `n_cond_obs` and `n_post_cond_obs_max`, conditioning on observations |
 | `corr` | correlation (the scaled matrix `Sigma_corr`) |
 | `cov` | covariance |
+| `det` | determinant (`ln_det_sigma`) |
 | `diag` | diagonal |
 | `diff` | difference |
 | `dim` | dimension |

@@ -7,6 +7,8 @@ import pytest
 
 import gpflash
 
+Z_MAX = 5.0  # posterior standard deviations a held-out prediction may miss by
+
 
 def target(X_mat):
     return np.sin(3.0 * X_mat[:, 0]) + X_mat[:, 1] ** 2
@@ -36,16 +38,68 @@ def predict_mean(gp, X_post_mat):
 
 
 def test_noise_free_fit_interpolates(gp, data):
-    # Nearly, not exactly: the nugget that keeps K factorizable, sized from cond_max, smooths the fit slightly.
+    # Nearly, not exactly: the nugget D that keeps K factorizable, sized from cond_max, smooths the fit. At a training
+    # point the miss is exactly D [Sigma^-1 r]_i, which leave-one-out gives as D residual / (var + D). The miss is
+    # D times a solve, so it agrees to eps cond(Sigma) of its own size.
     X_train_mat, f_val_train_vec, _ = data
     prediction = gp.predict(X_train_mat)
-    np.testing.assert_allclose(prediction.mean_post_vec, f_val_train_vec, atol=1e-3)
+    leave_one_out_result = gp.calc_leave_one_out()
+    nugget_noise_vec = leave_one_out_result.nugget_noise_vec
+    miss_ref_vec = (
+        nugget_noise_vec * leave_one_out_result.residual_vec / (leave_one_out_result.var_post_vec + nugget_noise_vec)
+    )
+    Sigma = gp.posterior().eval_prior(X_train_mat.T).cov_prior_mat + np.diag(nugget_noise_vec)
+    rounding_tol = 10.0 * np.finfo(np.float64).eps * np.linalg.cond(Sigma)
+    np.testing.assert_allclose(
+        f_val_train_vec - prediction.mean_post_vec,
+        miss_ref_vec,
+        rtol=0.0,
+        atol=rounding_tol * np.abs(miss_ref_vec).max(),
+    )
     assert np.all(prediction.var_post_vec < 1e-6)
 
 
 def test_predicts_held_out_points(gp, data):
+    # Model error, bounded in posterior standard deviations; measured at most 1.1 here.
     _, _, X_post_mat = data
-    np.testing.assert_allclose(predict_mean(gp, X_post_mat), target(X_post_mat), atol=1e-2)
+    prediction = gp.predict(X_post_mat)
+    z_vec = (prediction.mean_post_vec - target(X_post_mat)) / np.sqrt(prediction.var_post_vec)
+    assert np.abs(z_vec).max() < Z_MAX
+
+
+@pytest.mark.parametrize(
+    ("x_spread_method", "x_scale_vec"),
+    [
+        (gpflash.XSpreadMethod.StdDev, None),
+        (gpflash.XSpreadMethod.PercentileRange, None),
+        (gpflash.XSpreadMethod.Mad, None),
+        (gpflash.XSpreadMethod.None_, [2.0**13, 2.0**-13]),
+    ],
+)
+def test_x_spread_fits_scaled_inputs(data, x_spread_method, x_scale_vec):
+    # Inputs scaled per dimension by 2^13 and 2^-13 need hp_gamma outside its default bounds; with a spread they are
+    # read relative to it, no hp_gamma ends on one, the fit records the spread, and the model predicts held-out points
+    # as the unscaled fit does (test_predicts_held_out_points), in the inputs' units: measured at most 1.03 standard
+    # deviations; with the option off, both hp_gamma end on a bound and the miss is 8.3.
+    X_train_mat, f_val_train_vec, X_post_mat = data
+    scale_vec = np.array([2.0**13, 2.0**-13])
+    optz_opts = make_optz_opts()
+    optz_opts.x_spread_method = x_spread_method
+    if x_scale_vec is not None:
+        optz_opts.x_scale_vec = x_scale_vec
+    gp = gpflash.GaussianProcess(optz_opts).fit(X_train_mat * scale_vec, f_val_train_vec)
+    assert gp.optz_opts().x_spread_method == x_spread_method
+
+    mll_optz_result = gp.mll_optz_result()
+    x_spread_vec = mll_optz_result.x_spread_vec
+    assert x_spread_vec.shape == (2,) and np.all(x_spread_vec > 0.0)
+    if x_scale_vec is not None:
+        np.testing.assert_array_equal(x_spread_vec, x_scale_vec)
+    assert not np.any(mll_optz_result.calc_at_bound_flags_vec(mll_optz_result.idx_best())[:2])
+
+    prediction = gp.predict(X_post_mat * scale_vec)
+    z_vec = (prediction.mean_post_vec - target(X_post_mat)) / np.sqrt(prediction.var_post_vec)
+    assert np.abs(z_vec).max() < Z_MAX
 
 
 def test_defaults_match_posterior_options(gp, data):
@@ -165,6 +219,43 @@ def test_hyperparameters_and_fit(gp):
     assert "marginal log lik" in gp.to_summary_string()
     assert repr(gp) == "<GaussianProcess kernel_id=KernelId.SqExp, with a posterior>"
     assert repr(hp_val_struct).startswith("HpVal(hp_sig2_k=")
+
+
+def test_far_query_with_symmetry(data):
+    # A finite query far enough out that its squared norm overflows is clamped like any distance, the mirrored one
+    # included, so it gets the prior mean and a finite variance rather than NaN.
+    X_train_mat, f_val_train_vec, _ = data
+    X_far_mat = np.array([[0.5, 1e155], [1e155, 0.5]])
+    for kernel_id in (gpflash.KernelId.Matern52, gpflash.KernelId.Matern32, gpflash.KernelId.RatQuad):
+        for is_even_symmetry in (True, False):
+            optz_opts = make_optz_opts(kernel_id)
+            optz_opts.model_options.symmetry_spec.mirror_sign_vec = np.array([1.0, -1.0])
+            optz_opts.model_options.symmetry_spec.is_even_symmetry = is_even_symmetry
+            optz_opts.model_options.has_mean_model_constant = is_even_symmetry  # an odd model's mean has no constant
+            prediction = gpflash.GaussianProcess(optz_opts).fit(X_train_mat, f_val_train_vec).predict(X_far_mat)
+            assert np.all(np.isfinite(prediction.mean_post_vec))
+            assert np.all(np.isfinite(prediction.var_post_vec))
+
+
+def test_target_in_small_units(data):
+    # The variance bounds scale with the residual variance, and are raised to the smallest variance a posterior accepts,
+    # so a target in small units fits and predicts; one whose bounds lie wholly below that floor is refused by name.
+    X_train_mat, f_val_train_vec, X_post_mat = data
+    prediction = gpflash.GaussianProcess().fit(X_train_mat, 1e-9 * f_val_train_vec, sig2_f_val=-1.0).predict(X_post_mat)
+    assert np.all(np.isfinite(prediction.mean_post_vec)) and np.all(prediction.var_post_vec >= 0.0)
+    with pytest.raises(gpflash.InvalidInputError, match="Rescale f_val_train_vec"):
+        gpflash.GaussianProcess().fit(X_train_mat, 1e-12 * f_val_train_vec, sig2_f_val=-1.0)
+
+
+def test_fit_result_members_are_copies(gp):
+    # The fit result's struct members are read-only, so setting a field of one edits a copy, never the result.
+    mll_optz_result = gp.mll_optz_result()
+    hp_sig2_k = mll_optz_result.hp_val_struct.hp_sig2_k
+    mll_optz_result.hp_val_struct.hp_sig2_k = 2.0 * hp_sig2_k
+    mll_optz_result.model_options.cond_max = 7.0
+    assert mll_optz_result.hp_val_struct.hp_sig2_k == hp_sig2_k
+    assert mll_optz_result.model_options.cond_max != 7.0
+    assert gp.hp_val_struct().hp_sig2_k == hp_sig2_k
 
 
 def test_hp_val_struct_is_a_copy(gp):
@@ -292,6 +383,18 @@ def test_fixed_components(data):
     optz_opts.hp_gamma_fixed_vec = [0.9]
     broadcast = gpflash.GaussianProcess(optz_opts).fit(X_train_mat, f_val_train_vec, sig2_f_val=0.01).hp_val_struct()
     np.testing.assert_array_equal(broadcast.hp_gamma_vec, [0.9, 0.9])
+    # With every component of a block fixed, its bounds and start are not read, so empty or invalid ones are accepted.
+    optz_opts.hp_gamma_lb_vec = []
+    optz_opts.hp_gamma_ub_vec = []
+    optz_opts.hp_kern_extra_lb_vec = []
+    optz_opts.hp_kern_extra_ub_vec = []
+    optz_opts.hp_kern_extra_init = -1.0
+    unread = gpflash.GaussianProcess(optz_opts).fit(X_train_mat, f_val_train_vec, sig2_f_val=0.01).hp_val_struct()
+    np.testing.assert_array_equal(unread.hp_gamma_vec, [0.9, 0.9])
+    assert unread.hp_kern_extra_vec[0] == 2.5
+    optz_opts = make_optz_opts(gpflash.KernelId.RatQuad)
+    optz_opts.hp_gamma_fixed_vec = [0.9]
+    optz_opts.hp_kern_extra_fixed_vec = [2.5]
     optz_opts.hp_gamma_fixed_vec = [0.9, 0.9, 0.9]
     with pytest.raises(gpflash.InvalidInputError, match="hp_gamma_fixed_vec"):
         gpflash.GaussianProcess(optz_opts).fit(X_train_mat, f_val_train_vec, sig2_f_val=0.01)
@@ -343,13 +446,16 @@ def _trace_bound_inputs(data, n_train):
 
 
 def test_reserve_widens_the_posterior_nugget(data):
-    # n_post_cond_obs_max is 0 by default, reaches the build, and the record keeps it.
+    # n_post_cond_obs_max is 0 by default, reaches the build, widens its nugget, and the record keeps it.
     train_data, hp_val_struct, model_opts = _trace_bound_inputs(data, 12)
     assert gpflash.PosteriorBuildOptions().n_post_cond_obs_max == 0
     post_build_opts = gpflash.PosteriorBuildOptions()
     post_build_opts.n_post_cond_obs_max = 3
     posterior = gpflash.make_posterior(train_data, hp_val_struct, model_opts, post_build_opts)
     assert posterior.post_model_info().n_post_cond_obs_max == 3
+    # The room widens the kernel nugget over the one a build without it gets.
+    no_room_posterior = gpflash.make_posterior(train_data, hp_val_struct, model_opts)
+    assert posterior.post_model_info().kmat_eta > no_room_posterior.post_model_info().kmat_eta > 0.0
 
 
 def test_condition_on_observations(data):
@@ -546,16 +652,41 @@ def test_save_and_load(gp, data, tmp_path):
         loaded.to_summary_string()
 
 
-def test_load_restores_mean_model_constant(data, tmp_path):
-    # The file records whether the mean model has a constant, so the loaded model's options say so too.
+def test_load_restores_model_options(data, tmp_path):
+    # The file records the model options, so the loaded model holds them: its eval_mll evaluates the fitted model, and
+    # load_posterior_verified accepts the file on it.
     X_train_mat, f_val_train_vec, _ = data
-    path = tmp_path / "zero_mean.h5"
+    path = tmp_path / "model_options.h5"
     optz_opts = make_optz_opts(gpflash.KernelId.SqExp)
-    optz_opts.model_options.has_mean_model_constant = False
-    gpflash.GaussianProcess(optz_opts).fit(X_train_mat, f_val_train_vec).save_precompute(path)
-    loaded_opts = gpflash.GaussianProcess.load_posterior(path).optz_opts()
-    assert loaded_opts.model_options.kernel_id == gpflash.KernelId.SqExp
-    assert not loaded_opts.model_options.has_mean_model_constant
+    model_opts = optz_opts.model_options
+    model_opts.has_mean_model_constant = False
+    model_opts.mean_model_degree_vec = np.array([1, 2], dtype=np.uint64)
+    model_opts.cond_max = 1e6
+    model_opts.kmat_eig_max_ub_method = gpflash.EigMaxUbMethod.Trace
+    model_opts.mean_model_eig_max_ub_method = gpflash.EigMaxUbMethod.Gershgorin
+    model_opts.symmetry_spec.mirror_sign_vec = np.array([1.0, -1.0])
+    model_opts.symmetry_spec.is_even_symmetry = True
+    fitted = gpflash.GaussianProcess(optz_opts).fit(X_train_mat, f_val_train_vec)
+    fitted.save_precompute(path)
+
+    loaded = gpflash.GaussianProcess.load_posterior(path)
+    loaded_opts = loaded.optz_opts().model_options
+    assert loaded_opts.kernel_id == gpflash.KernelId.SqExp
+    assert not loaded_opts.has_mean_model_constant
+    np.testing.assert_array_equal(loaded_opts.mean_model_degree_vec, [1, 2])
+    assert loaded_opts.cond_max == 1e6
+    assert loaded_opts.kmat_eig_max_ub_method == gpflash.EigMaxUbMethod.Trace
+    assert loaded_opts.mean_model_eig_max_ub_method == gpflash.EigMaxUbMethod.Gershgorin
+    np.testing.assert_array_equal(loaded_opts.symmetry_spec.mirror_sign_vec, [1.0, -1.0])
+    assert loaded_opts.symmetry_spec.is_even_symmetry
+    hp_val_struct = fitted.hp_val_struct()
+    # To rounding: the two evaluations may sum in a different order, which moves the MLL by about 1e-16 relative. Each
+    # option, restored wrongly, moves it by at least 1e-8 relative (the mean model's eigenvalue bound), so rel = 1e-12
+    # lies far from both.
+    assert loaded.eval_mll(X_train_mat, f_val_train_vec, hp_val_struct).mll == pytest.approx(
+        fitted.eval_mll(X_train_mat, f_val_train_vec, hp_val_struct).mll, rel=1e-12
+    )
+    loaded.load_posterior_verified(path, X_train_mat, f_val_train_vec, hp_val_struct)
 
 
 def test_load_posterior_verified(gp, data, tmp_path):
@@ -569,6 +700,13 @@ def test_load_posterior_verified(gp, data, tmp_path):
     with pytest.raises(gpflash.InvalidInputError):
         gpflash.GaussianProcess(make_optz_opts(gpflash.KernelId.SqExp)).load_posterior_verified(
             path, X_train_mat, f_val_train_vec + 1.0, gp.hp_val_struct()
+        )
+    # Invalid data is named as that, before the hash would call it data the file was not built from.
+    X_nan_mat = X_train_mat.copy()
+    X_nan_mat[0, 0] = np.nan
+    with pytest.raises(gpflash.InvalidInputError, match="non-finite"):
+        gpflash.GaussianProcess(make_optz_opts(gpflash.KernelId.SqExp)).load_posterior_verified(
+            path, X_nan_mat, f_val_train_vec, gp.hp_val_struct()
         )
 
 
@@ -601,6 +739,16 @@ def test_input_errors(gp, data):
     X_nan_mat[0, 0] = np.nan
     with pytest.raises(gpflash.InvalidInputError):
         gpflash.GaussianProcess().fit(X_nan_mat, f_val_train_vec)
+    # A flag or a count of the wrong type is refused, as the core's own fields refuse it, rather than converted: the
+    # string "False" would read as true, and a count of 2.9 as 2.
+    with pytest.raises(TypeError):
+        gp.predict(X_train_mat, return_var="False")
+    with pytest.raises(TypeError):
+        gp.sample_post(X_train_mat[:3], 2, include_mean_model_var="False")
+    with pytest.raises(TypeError):
+        gpflash.GaussianProcess().fit(X_train_mat, f_val_train_vec, n_post_cond_obs_max=2.9)
+    with pytest.raises(TypeError):
+        gp.make_sample_paths(2.5)
 
 
 def test_concurrent_predictions_agree(gp, data):
@@ -686,16 +834,66 @@ def test_sample_post(gp, data):
     np.testing.assert_array_equal(sample_mat, gp.sample_post(X_post_mat, 5, seed=3))
     assert not np.array_equal(sample_mat, gp.sample_post(X_post_mat, 5, seed=4))
 
+    # Each sampling option reaches the covariance: the nugget, and the mean model variance, which the fixture's constant
+    # mean model makes nonzero. The joint posterior with the same options gives the covariance to compare with.
+    #
+    # The samples are the mean, of order 1, plus a covariance factor whose entries are of order 1e-4 here. The two
+    # routes agree to rounding at the mean's scale, of order 1e-16; sample_atol sits far above that, and far below what
+    # each option changes the samples by (at least 1e-7, checked below), so a sampler that ignored an option fails.
+    sample_atol = 1e-10
     posterior = gp.posterior()
     std_normal_mat = np.random.default_rng(0).standard_normal((4, 3))
-    joint_post_opts = gpflash.JointPosteriorOptions()
-    joint_post_opts.keep_gradient_data = False
-    joint_post_result = posterior.eval_joint_post(X_post_mat.T, joint_post_opts).result()
-    cov_mat = joint_post_result.cov_ngrouppoint_ngrouppoint_ngroup_cube[:, :, 0]
-    expected_mat = joint_post_result.mean_ngrouppoint_ngroup_mat[:, :1] + np.linalg.cholesky(cov_mat) @ std_normal_mat
-    np.testing.assert_allclose(posterior.calc_sample_post_mat(X_post_mat.T, std_normal_mat), expected_mat, atol=1e-10)
+    sample_by_option_list = []
+    for add_cov_nugget, include_mean_model_var in ((True, False), (False, False), (True, True)):
+        joint_post_opts = gpflash.JointPosteriorOptions()
+        joint_post_opts.keep_gradient_data = False
+        joint_post_opts.add_cov_nugget = add_cov_nugget
+        joint_post_opts.include_mean_model_var = include_mean_model_var
+        joint_post_result = posterior.eval_joint_post(X_post_mat.T, joint_post_opts).result()
+        cov_mat = joint_post_result.cov_ngrouppoint_ngrouppoint_ngroup_cube[:, :, 0]
+        expected_mat = (
+            joint_post_result.mean_ngrouppoint_ngroup_mat[:, :1] + np.linalg.cholesky(cov_mat) @ std_normal_mat
+        )
+        post_sample_opts = gpflash.PosteriorSampleOptions()
+        post_sample_opts.add_cov_nugget = add_cov_nugget
+        post_sample_opts.include_mean_model_var = include_mean_model_var
+        sample_by_option_mat = posterior.calc_sample_post_mat(X_post_mat.T, std_normal_mat, post_sample_opts)
+        np.testing.assert_allclose(sample_by_option_mat, expected_mat, rtol=0.0, atol=sample_atol)
+        sample_by_option_list.append(sample_by_option_mat)
+    # Each option moves the samples by far more than sample_atol, so the comparison above can tell them apart: a
+    # sampler that ignored one would miss the other covariance's samples by this much. Rounding alone could not.
+    assert np.abs(sample_by_option_list[0] - sample_by_option_list[1]).max() > 10.0 * sample_atol
+    assert np.abs(sample_by_option_list[0] - sample_by_option_list[2]).max() > 10.0 * sample_atol
+    # The wrapper passes include_mean_model_var through.
+    without_mean_model_var_mat = gp.sample_post(X_post_mat, 3, seed=5)
+    with_mean_model_var_mat = gp.sample_post(X_post_mat, 3, seed=5, include_mean_model_var=True)
+    assert np.abs(with_mean_model_var_mat - without_mean_model_var_mat).max() > 10.0 * sample_atol
     X_ndim_njoint_ngroup_cube = np.asfortranarray(np.stack([X_post_mat.T, X_post_mat.T], axis=2))
     sample_cube = posterior.calc_sample_post_cube(X_ndim_njoint_ngroup_cube, 3, 7)
     assert sample_cube.shape == (4, 3, 2)
     with pytest.raises(gpflash.InvalidInputError, match="n_sample"):
         gp.sample_post(X_post_mat, 0)
+
+
+def test_sample_paths_take_points_as_rows(gp, data):
+    # GaussianProcess.make_sample_paths: the C++ paths, taking (n_post, n_dim) points and giving gradients as rows.
+    _, _, X_post_mat = data
+    sample_paths = gp.make_sample_paths(3, seed=1, n_fourier_term=64)
+    assert (sample_paths.n_path(), sample_paths.n_dim(), sample_paths.n_fourier_term()) == (3, 2, 64)
+    path_val_mat = sample_paths.eval(X_post_mat)
+    np.testing.assert_array_equal(path_val_mat, sample_paths.sample_paths().eval(X_post_mat.T))
+    idx_path_vec = np.arange(len(X_post_mat)) % 3
+    prediction = sample_paths.eval_paired(X_post_mat, idx_path_vec, return_gradient=True)
+    core_result = sample_paths.sample_paths().eval_paired(X_post_mat.T, idx_path_vec, True)
+    np.testing.assert_array_equal(prediction.path_val_vec, core_result.path_val_vec)
+    np.testing.assert_array_equal(prediction.d_path_val_d_x_post_mat, core_result.d_path_val_d_x_post_ndim_npost_mat.T)
+    assert sample_paths.eval_paired(X_post_mat, idx_path_vec).d_path_val_d_x_post_mat is None
+    with pytest.raises(gpflash.InvalidInputError, match="columns"):
+        sample_paths.eval(X_post_mat[:, :1])
+
+
+def test_leave_one_out_is_the_posterior_s(gp):
+    # GaussianProcess.calc_leave_one_out is its posterior's.
+    np.testing.assert_array_equal(
+        gp.calc_leave_one_out().residual_vec, gp.posterior().calc_leave_one_out().residual_vec
+    )

@@ -22,9 +22,9 @@
 //  14) post_points             a posterior query of the wrong dimension or with a non-finite coordinate is rejected,
 //                              single-point and batch
 //
-// ARMA_NO_DEBUG removes Armadillo's own bounds checks, so a length that gets past this tier is an out-of-bounds
-// read rather than an exception. Every case asserts the throw and its type: ErrorInvalidInput says a caller passed
-// something impossible, ErrorNumericalFailure that the arithmetic failed on well-formed input.
+// With Armadillo's own bounds checks off, a length that gets past this tier is an out-of-bounds read rather than an
+// exception. Every case asserts the throw and its type: ErrorInvalidInput says a caller passed something impossible,
+// ErrorNumericalFailure that the arithmetic failed on well-formed input.
 #include <armadillo>
 #include <cstdio>
 #include <random>
@@ -71,7 +71,7 @@ bool test_training_data(const char* name) {
     const bool empty_rejected = rejects([&] { checked(arma::mat(), f_good_vec); })
             && rejects([&] { checked(arma::mat(3, 0), arma::vec()); })
             && rejects([&] { checked(arma::mat(0, 8), f_good_vec); });
-    // A mismatched f_val_train is the case that reads past the allocation under ARMA_NO_DEBUG.
+    // A mismatched f_val_train is the case that reads past the allocation with Armadillo's checks off.
     const bool length_rejected = rejects([&] { checked(X_good_mat, arma::vec(7, arma::fill::ones)); })
             && rejects([&] { checked(X_good_mat, arma::vec(9, arma::fill::ones)); });
     // Non-finite input silently poisons K, the bound, and the factorization.

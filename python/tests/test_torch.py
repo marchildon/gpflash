@@ -188,26 +188,23 @@ def test_no_gradient_work_without_grad(gp_posterior, X_post_tensor):
 
 
 def test_double_backward_is_refused(gp_posterior, X_post_tensor):
-    # GpFlash forms each gradient outside autograd, so a second derivative would be silently wrong. Squared, so the
-    # incoming gradient depends on the inputs.
-    X_post_mat = X_post_tensor.reshape(-1, N_DIM).clone().requires_grad_(True)
-    (g_X_post_mat,) = torch.autograd.grad(
-        eval_post(gp_posterior, X_post_mat)[0].square().sum(), X_post_mat, create_graph=True
-    )
-    with pytest.raises(RuntimeError, match="once_differentiable"):
-        g_X_post_mat.sum().backward()
-    X_joint_tensor = X_post_tensor.clone().requires_grad_(True)
-    (g_X_joint_tensor,) = torch.autograd.grad(
-        eval_joint_post(gp_posterior, X_joint_tensor)[1].square().sum(), X_joint_tensor, create_graph=True
-    )
-    with pytest.raises(RuntimeError, match="once_differentiable"):
-        g_X_joint_tensor.sum().backward()
-    hp_gamma_vec = torch.tensor([1.3, 0.7], dtype=torch.float64, requires_grad=True)
-    hp_sig2_k = torch.tensor(0.9, dtype=torch.float64)
-    mll = eval_mll(_mll_train_data(sig2_f_val=0.01), gpflash.ModelOptions(), hp_gamma_vec, hp_sig2_k)
-    (g_hp_gamma_vec,) = torch.autograd.grad(mll.square(), hp_gamma_vec, create_graph=True)
-    with pytest.raises(RuntimeError, match="once_differentiable"):
-        g_hp_gamma_vec.sum().backward()
+    # GpFlash forms each gradient outside autograd, so a second derivative would be silently wrong. A graph for one is
+    # refused as soon as a backward through GpFlash is asked to build it, whether the first objective is linear in
+    # GpFlash's output, so the incoming gradient is a constant, or squared, so it depends on the inputs.
+    for outer_fn in (torch.sum, lambda val_tensor: val_tensor.square().sum()):
+        X_post_mat = X_post_tensor.reshape(-1, N_DIM).clone().requires_grad_(True)
+        with pytest.raises(RuntimeError, match="once_differentiable"):
+            torch.autograd.grad(outer_fn(eval_post(gp_posterior, X_post_mat)[0]), X_post_mat, create_graph=True)
+        X_joint_tensor = X_post_tensor.clone().requires_grad_(True)
+        with pytest.raises(RuntimeError, match="once_differentiable"):
+            torch.autograd.grad(
+                outer_fn(eval_joint_post(gp_posterior, X_joint_tensor)[1]), X_joint_tensor, create_graph=True
+            )
+        hp_gamma_vec = torch.tensor([1.3, 0.7], dtype=torch.float64, requires_grad=True)
+        hp_sig2_k = torch.tensor(0.9, dtype=torch.float64)
+        mll = eval_mll(_mll_train_data(sig2_f_val=0.01), gpflash.ModelOptions(), hp_gamma_vec, hp_sig2_k)
+        with pytest.raises(RuntimeError, match="once_differentiable"):
+            torch.autograd.grad(outer_fn(mll), hp_gamma_vec, create_graph=True)
 
 
 def test_blocks_reassemble_joint_posterior(gp_posterior, X_post_tensor):

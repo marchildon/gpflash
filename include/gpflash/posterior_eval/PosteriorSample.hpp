@@ -16,11 +16,10 @@
 
 #include <algorithm>  // std::max
 #include <armadillo>
-#include <cmath>    // std::sqrt, std::log, std::cos
-#include <cstdint>  // std::uint64_t
-#include <random>   // std::mt19937_64
+#include <random>  // std::mt19937_64
 
 #include "gpflash/core/Errors.hpp"                    // ErrorInvalidInput, the checks
+#include "gpflash/core/RandomDraw.hpp"                // draw_std_normal_val
 #include "gpflash/linear_algebra/BlasLapack.hpp"      // blas::trmm
 #include "gpflash/linear_algebra/Cholesky.hpp"        // factorize_chol_inplace
 #include "gpflash/posterior_eval/JointPosterior.hpp"  // JointPosteriorEval, JointPosteriorResult
@@ -36,21 +35,6 @@ struct PosteriorSampleOptions {
 };
 
 namespace detail {
-
-// One standard normal from two draws of rng, by Box-Muller's cosine branch. Each uniform is a draw's top bits, as many
-// as a double holds exactly, so it is the same on every platform. Separate statements, as argument evaluation order is
-// unspecified.
-inline double draw_std_normal_val(std::mt19937_64& rng) {
-    constexpr int n_significand_bit = 53;                             // a double holds every integer below 2^53 exactly
-    constexpr int n_dropped_bit = 64 - n_significand_bit;             // the draw's low bits, which a double cannot hold
-    const double uniform_step = std::ldexp(1.0, -n_significand_bit);  // 2^-53, the spacing of the uniforms
-    // In (0, 1], so its log is finite.
-    const double u_radius =
-            (static_cast<double>(static_cast<std::uint64_t>(rng()) >> n_dropped_bit) + 1.0) * uniform_step;
-    // In [0, 1).
-    const double u_angle = static_cast<double>(static_cast<std::uint64_t>(rng()) >> n_dropped_bit) * uniform_step;
-    return std::sqrt(-2.0 * std::log(u_radius)) * std::cos(2.0 * arma::datum::pi * u_angle);
-}
 
 // (n_rows, n_cols, n_slices) standard normals from seed, filled in column-major order.
 inline arma::cube calc_std_normal_cube(

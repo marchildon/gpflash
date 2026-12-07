@@ -19,6 +19,7 @@ set(GPFLASH_TESTS
     test_gpflash_kmat_nugget_grad
     test_gpflash_linear
     test_gpflash_local_optz
+    test_gpflash_leave_one_out
     test_gpflash_mean_model_var
     test_gpflash_multistart
     test_gpflash_multistart_report
@@ -31,6 +32,7 @@ set(GPFLASH_TESTS
     test_gpflash_posterior_nonradial
     test_gpflash_posterior_sample
     test_gpflash_recursive_inv
+    test_gpflash_sample_paths
     test_gpflash_search_space
     test_gpflash_sigma_matrix
     test_gpflash_stage_timing
@@ -38,7 +40,8 @@ set(GPFLASH_TESTS
     test_gpflash_struct_checks
     test_gpflash_symmetry
     test_gpflash_training
-    test_gpflash_version)
+    test_gpflash_version
+    test_gpflash_x_spread)
 
 # Its own target, below: GPFLASH_HAVE_MPI changes what the headers compile, and it needs a launcher.
 set(GPFLASH_MPI_TEST test_gpflash_optimizer_mpi)
@@ -55,8 +58,8 @@ endforeach()
 
 # Here rather than on the library target, so the package builds warning-clean without imposing these on consumers.
 # Not the -funroll-loops a consumer should add: the tests check results, not speed.
-# Errors in a Coverage build, the one that gates changes here, and elsewhere only on request, so a newer compiler's
-# new warnings do not fail someone else's build.
+# Errors in a Coverage build, and elsewhere only on request, so a newer compiler's new warnings do not fail someone
+# else's build. No CI job builds this way, so a change is warning-free only where a developer builds with it.
 option(GPFLASH_WARNINGS_AS_ERRORS "Fail the test build on any compiler warning, as a Coverage build always does" OFF)
 if(MSVC)
     set(GPFLASH_WARNING_FLAGS /W4)

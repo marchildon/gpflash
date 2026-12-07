@@ -36,8 +36,10 @@
 #include <armadillo>  // arma::mat, arma::vec, arma::rowvec
 #include <cmath>      // std::sqrt
 #include <cstddef>    // std::ptrdiff_t
+#include <random>     // std::mt19937_64
 
 #include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD, GPFLASH_SIMD_CLONES, PERF_*
+#include "gpflash/core/RandomDraw.hpp"               // draw_gamma_val
 #include "gpflash/kernels/HpGradInputs.hpp"          // HpGradInputs
 #include "gpflash/kernels/KernelStationary.hpp"      // KernelStationary
 #include "gpflash/linear_algebra/InnerProducts.hpp"  // fill_mat_transpose_vec_prod
@@ -121,8 +123,9 @@ class KernelRadial : public KernelStationary {
     //
     // The caller passes q_mu or q_sigma, so one method serves both. H^(r) is never formed.
     //
-    // One query point, one dot product per dimension. The difference is taken inside the sum, which stays
-    // accurate where the query sits among the training points.
+    // One query point. The difference is split out of the sum, as in the batch form below, so one product covers every
+    // dimension; the two aggregates it subtracts round to within eps of the larger, so a query far from the training
+    // points' center loses digits in proportion to its distance from it.
     arma::vec calc_kern_q_Hr_prod_vec(
             const arma::mat& Xdot_ntrain_ndim_mat,  // so each dimension is unit-stride
             const arma::vec& xdot_post_vec,
@@ -169,6 +172,12 @@ class KernelRadial : public KernelStationary {
 
    protected:
     KernelRadial() = default;
+
+    // The Matern kernels' draw_spectral_var: a Matern kernel of smoothness nu is the mixture over lambda = nu / g,
+    // g ~ Gamma(nu, 1), so its frequencies are Student t with 2 nu degrees of freedom.
+    static double draw_matern_spectral_var(std::mt19937_64& rng, const double smoothness) {
+        return smoothness / detail::draw_gamma_val(rng, smoothness);
+    }
 
     // The Matern kernels' loop: per chunk of PERF_EXP_CHUNK_LEN entries, forms
     // s = sqrt(rdot_sq_norm_factor ||rdot_vec||^2) and c^(k) = exp(-s), the exponentials as one array, then calls

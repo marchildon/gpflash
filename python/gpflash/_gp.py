@@ -35,7 +35,7 @@ def _as_points_mat(X_mat: ArrayLike, arg_name: str) -> NDArray[np.float64]:
 def _make_post_build_opts(n_post_cond_obs_max: int) -> _core.PosteriorBuildOptions:
     """C++'s PosteriorBuildOptions, with room for n_post_cond_obs_max observations."""
     post_build_opts = _core.PosteriorBuildOptions()
-    post_build_opts.n_post_cond_obs_max = int(n_post_cond_obs_max)
+    post_build_opts.n_post_cond_obs_max = n_post_cond_obs_max
     return post_build_opts
 
 
@@ -50,6 +50,63 @@ class PosteriorPrediction:
     var_post_vec: NDArray[np.float64] | None  # (n_post)
     d_mean_post_d_x_post_mat: NDArray[np.float64] | None  # (n_post, n_dim), one gradient per row
     d_var_post_d_x_post_mat: NDArray[np.float64] | None  # (n_post, n_dim), one gradient per row
+
+
+@dataclass(frozen=True)
+class SamplePathPrediction:
+    """What SamplePaths.eval_paired returns: C++'s SamplePathResult with one point per row."""
+
+    path_val_vec: NDArray[np.float64]  # (n_post), each point's value on its own path
+    d_path_val_d_x_post_mat: NDArray[np.float64] | None  # (n_post, n_dim), one gradient per row; None unless asked
+
+
+class SamplePaths:
+    """Functions drawn from a GaussianProcess's posterior (GaussianProcess.make_sample_paths), each evaluable anywhere,
+    taking points as (n_post, n_dim), one per row. A wrapper over C++'s PosteriorSamplePaths, which sample_paths()
+    returns for gpflash.torch.eval_sample_paths_paired. The paths keep what they evaluate, so they do not change with
+    the posterior."""
+
+    def __init__(self, sample_paths: _core.PosteriorSamplePaths) -> None:
+        self._sample_paths = sample_paths
+
+    def eval(self, X_post_mat: ArrayLike) -> NDArray[np.float64]:
+        """Every path at the (n_post, n_dim) points, (n_post, n_path), one column per path."""
+        return self._sample_paths.eval(self._as_query_points_mat(X_post_mat).T)
+
+    def eval_paired(
+        self, X_post_mat: ArrayLike, idx_path_vec: ArrayLike, *, return_gradient: bool = False
+    ) -> SamplePathPrediction:
+        """Point p of the (n_post, n_dim) points on path idx_path_vec[p], and with return_gradient its gradient: for
+        points that differ by path, as each path's own optimization has."""
+        sample_path_result = self._sample_paths.eval_paired(
+            self._as_query_points_mat(X_post_mat).T, np.asarray(idx_path_vec), return_gradient
+        )
+        d_path_val_d_x_post_mat = None
+        if return_gradient:
+            d_path_val_d_x_post_mat = sample_path_result.d_path_val_d_x_post_ndim_npost_mat.T
+        return SamplePathPrediction(sample_path_result.path_val_vec, d_path_val_d_x_post_mat)
+
+    def n_path(self) -> int:
+        return self._sample_paths.n_path()
+
+    def n_dim(self) -> int:
+        return self._sample_paths.n_dim()
+
+    def n_fourier_term(self) -> int:
+        return self._sample_paths.n_fourier_term()
+
+    def sample_paths(self) -> _core.PosteriorSamplePaths:
+        """C++'s paths, which take points as columns, for gpflash.torch.eval_sample_paths_paired."""
+        return self._sample_paths
+
+    def _as_query_points_mat(self, X_post_mat: ArrayLike) -> NDArray[np.float64]:
+        X_post_points_mat = _as_points_mat(X_post_mat, "X_post_mat")
+        # C++ checks this too; here for a message in this (n_post, n_dim) layout.
+        if X_post_points_mat.shape[1] != self.n_dim():
+            raise _core.InvalidInputError(
+                f"X_post_mat has {X_post_points_mat.shape[1]} columns; the paths are in {self.n_dim()} dimensions."
+            )
+        return X_post_points_mat
 
 
 class GaussianProcess:
@@ -147,7 +204,9 @@ class GaussianProcess:
         of the default start; every hyperparameter the fit searches must be set.
 
         n_post_cond_obs_max leaves room in the posterior's nugget and factor for that many observations that
-        GpPosterior.condition_on_observations may add (C++'s PosteriorBuildOptions); the fit does not read it.
+        GpPosterior.condition_on_observations may add (C++'s PosteriorBuildOptions); the fit does not read it. The
+        room raises the posterior's kernel nugget, so above 0 its mll(), mean model weights, mean and variance
+        differ slightly from the fitted model's, by more the larger the room; at 0 they are the fit's.
         """
         train_data = self._make_train_data(X_train_mat, f_val_train_vec, sig2_f_val)
         optz_opts = self._optz_opts
@@ -191,7 +250,11 @@ class GaussianProcess:
         return_mll_gradient: bool = False,
         sig2_f_val: float | ArrayLike = 0.0,
     ) -> _core.MllResult:
-        """The MLL at given hyperparameters, and its gradient when return_mll_gradient is True."""
+        """The MLL at given hyperparameters, and its gradient when return_mll_gradient is True.
+
+        On noise-free data hp_sig2_k is solved in closed form and hp_val_struct.hp_sig2_k is not read, so this does
+        not reproduce a fit that fixed hp_sig2_k (OptzOptions.hp_sig2_k_fixed); mll() gives that fit's MLL.
+        """
         train_data = self._make_train_data(X_train_mat, f_val_train_vec, sig2_f_val)
         return _core.eval_mll(train_data, hp_val_struct, self._optz_opts.model_options, return_mll_gradient)
 
@@ -215,7 +278,9 @@ class GaussianProcess:
         return_var=False when only the mean is needed, and for a posterior saved without variance data.
         include_mean_model_var=True adds the uncertainty in the mean model weights to the variance and its
         gradient, as universal Kriging does, for O(n_train n_basis) more per point. check_query_finite=False
-        skips the check that the points are finite, for speed; their dimension is always checked.
+        skips the check that the points are finite, for speed; their dimension is always checked. A point with a
+        NaN or infinite coordinate then raises nothing: a stationary kernel treats it as infinitely far and returns
+        the prior mean and variance, and Linear and Quadratic return NaN.
         """
         posterior = self._fitted_posterior()
         X_post_points_mat = _as_points_mat(X_post_mat, "X_post_mat")
@@ -226,12 +291,12 @@ class GaussianProcess:
                 f"X_post_mat has {n_dim} columns; the model was fitted in {posterior.n_dim()} dimensions."
             )
         post_opts = _core.PosteriorOptions()
-        post_opts.return_mean = bool(return_mean)
-        post_opts.return_var = bool(return_var)
-        post_opts.return_mean_gradient = bool(return_mean_gradient)
-        post_opts.return_var_gradient = bool(return_var_gradient)
-        post_opts.include_mean_model_var = bool(include_mean_model_var)
-        post_opts.check_query_finite = bool(check_query_finite)
+        post_opts.return_mean = return_mean
+        post_opts.return_var = return_var
+        post_opts.return_mean_gradient = return_mean_gradient
+        post_opts.return_var_gradient = return_var_gradient
+        post_opts.include_mean_model_var = include_mean_model_var
+        post_opts.check_query_finite = check_query_finite
         posterior_result = posterior.eval(X_post_points_mat.T, post_opts)
 
         # What was not asked for is None rather than C++'s empty array. The gradients are transposed to one per row.
@@ -265,8 +330,24 @@ class GaussianProcess:
         posterior = self._fitted_posterior()
         X_post_points_mat = _as_points_mat(X_post_mat, "X_post_mat")
         post_sample_opts = _core.PosteriorSampleOptions()
-        post_sample_opts.include_mean_model_var = bool(include_mean_model_var)
+        post_sample_opts.include_mean_model_var = include_mean_model_var
         return posterior.calc_sample_post_mat(X_post_points_mat.T, n_sample, seed, post_sample_opts)
+
+    def make_sample_paths(self, n_path: int, *, seed: int = 0, n_fourier_term: int = 1024) -> SamplePaths:
+        """n_path functions drawn from the posterior, each evaluable anywhere with its gradient: Matheron's rule on a
+        random Fourier feature draw of the prior with n_fourier_term features. The same seed gives the same paths on
+        every platform, up to rounding. For the squared exponential, Matern and rational quadratic kernels. The paths
+        hold the mean model weights fixed, and where the posterior variance is far below the prior's their variance
+        runs low, by up to about 20% at 1024 features."""
+        sample_path_opts = _core.SamplePathOptions()
+        sample_path_opts.n_fourier_term = n_fourier_term
+        return SamplePaths(self._fitted_posterior().make_sample_paths(n_path, seed, sample_path_opts))
+
+    def calc_leave_one_out(self) -> _core.LeaveOneOutResult:
+        """Each training point predicted from all the others, without refits: per point, the residual (its value
+        minus that prediction), the posterior variance there, and the noise variance and nugget it carries, at the
+        fitted hyperparameters and mean model weights. Observations conditioned on since the fit count as points."""
+        return self._fitted_posterior().calc_leave_one_out()
 
     # ── The fitted model ─────────────────────────────────────────────────────
 
@@ -307,7 +388,7 @@ class GaussianProcess:
         return self._fitted_posterior().hp_beta_vec()
 
     def mll(self) -> float:
-        """The MLL at the posterior's hyperparameters."""
+        """The MLL of the posterior: the fit's, unless n_post_cond_obs_max > 0 raised its nugget."""
         return self._fitted_posterior().mll()
 
     def kernel_id(self) -> _core.KernelId:
@@ -333,16 +414,15 @@ class GaussianProcess:
     def load_posterior(cls, path: str | os.PathLike[str]) -> Self:
         """Load a posterior saved with save_precompute. It predicts; it holds no fit.
 
-        The file is checked, not which fit wrote it; load_posterior_verified checks that too. The file
-        records the kernel and whether the mean model has a constant, which optz_opts() then holds; the
-        mean model degrees and the fit options stay at their defaults.
+        The file is checked, not which fit wrote it; load_posterior_verified checks that too. optz_opts()
+        then holds the model options the file records: the kernel, the mean model, the symmetry, cond_max and
+        both eigenvalue bounds. The fit options stay at their defaults.
         """
-        cache_info = _core.peek_info(os.fspath(path))
+        posterior = _core.load_posterior(os.fspath(path))
         optz_opts = _core.OptzOptions()
-        optz_opts.model_options.kernel_id = cache_info.post_model_info.kernel_id
-        optz_opts.model_options.has_mean_model_constant = cache_info.has_mean_model_constant
+        optz_opts.model_options = posterior.model_options()
         gp = cls(optz_opts)
-        gp._set_posterior(_core.load_posterior(os.fspath(path)), None, False)
+        gp._set_posterior(posterior, None, False)
         return gp
 
     def load_posterior_verified(

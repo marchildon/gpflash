@@ -79,8 +79,9 @@ inline void check_has_mean_model_var_data(
                   "mean model weights rather than estimating them again; build a posterior from the enlarged data.");
     throw ErrorInvalidInput(
             error_prefix(caller, option_name)
-            + " is set, but the posterior came from a cache file of format 1.0, which does not store the solve the "
-              "mean model variance needs; build it again and save it with this version.");
+            + " is set, but the posterior came from a cache file of format 1.0, or one saved again from such a file, "
+              "which does not store the solve the mean model variance needs; build it again from the training data "
+              "and save that. Saving a loaded posterior again cannot add it.");
 }
 
 // What the options alone cannot say: whether this precompute can serve them.

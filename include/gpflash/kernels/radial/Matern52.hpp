@@ -49,6 +49,11 @@ class Matern52 final : public KernelRadial {
                 });
     }
 
+    // nu = 5/2 (KernelRadial::draw_matern_spectral_var).
+    double draw_spectral_var(std::mt19937_64& rng, const double* /*hp_kern_extra_ptr*/) const override {
+        return draw_matern_spectral_var(rng, 2.5);
+    }
+
     // The two functions below have no production caller; the unit tests use them to check the products above.
     // kern_val = s^(k) c^(k)
     static double calc_kern_val_unfactored(const double rdot_sq_norm, const double* /*hp_kern_extra_ptr*/) {

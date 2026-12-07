@@ -54,22 +54,18 @@ inline void check_symmetry_spec(const SymmetrySpec& symmetry_spec, const char* c
                 error_prefix(caller, "SymmetrySpec::mirror_sign_vec") + " flips no dimension, so it is not a mirror.");
 }
 
-// Rejects an odd model's training point on the mirror plane, where the model is zero by construction: k_sym(x, x) = 0
-// there and the point's row of K vanishes.
-//
-// Near the plane counts as on it. Relative to each flipped dimension's largest |x|, sqrt(eps) is where, at a length
-// scale of that size, k_sym(x, x) ~ (distance / scale)^2 drops below eps and rounds to zero.
+// Rejects an odd model's training point on the mirror plane, every flipped coordinate exactly 0, where the model is
+// zero by construction for every kernel and hyperparameter: k_sym(x, x) = 0 there and the point's row of K vanishes.
+// A point near the plane, or one a kernel zeroes elsewhere, depends on the hyperparameters, so the posterior build
+// refuses it at the fitted ones (find_point_on_mirror_plane), as conditioning does.
 inline void check_training_points_off_mirror_plane(
         const SymmetrySpec& symmetry_spec, const arma::mat& X_ndim_ntrain_mat, const char* caller) {
     if (symmetry_spec.is_odd_symmetry()) {
         const arma::uvec idx_flipped_vec = arma::find(symmetry_spec.mirror_sign_vec < 0.0);
-        const arma::mat X_flipped_abs_mat = arma::abs(X_ndim_ntrain_mat.rows(idx_flipped_vec));
-        const arma::vec x_flipped_abs_max_vec = arma::max(X_flipped_abs_mat, 1);
-        const double mirror_plane_rel_tol = std::sqrt(arma::datum::eps);
-        const arma::vec x_flipped_tol_vec = mirror_plane_rel_tol * x_flipped_abs_max_vec;
+        const arma::mat X_flipped_mat = X_ndim_ntrain_mat.rows(idx_flipped_vec);
 
-        for (arma::uword i_train = 0; i_train < X_flipped_abs_mat.n_cols; ++i_train) {
-            const bool is_on_mirror_plane = arma::all(X_flipped_abs_mat.col(i_train) <= x_flipped_tol_vec);
+        for (arma::uword i_train = 0; i_train < X_flipped_mat.n_cols; ++i_train) {
+            const bool is_on_mirror_plane = arma::all(X_flipped_mat.col(i_train) == 0.0);
             if (is_on_mirror_plane)
                 throw ErrorInvalidInput(
                         error_prefix(caller, "TrainingData::X_ndim_ntrain_mat") + " has training point "

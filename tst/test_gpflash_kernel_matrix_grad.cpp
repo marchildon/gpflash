@@ -4,6 +4,8 @@
 //   2) kern_grad_vs_fd     the pair term plus the diagonal term equal a finite difference of <Psi, K>, in hp_gamma
 //                          and in the kernel extras
 //   3) active_row_harvest  the harvested c^(rdot) matches the strict upper triangle it was read from
+//   4) inside_parallel     called from every thread of a caller's parallel region, each call gives the serial
+//                          gradient
 //
 // Check 2 is what pins the factor of two: the pair term covers the strict lower triangle doubled and
 // calc_kern_diag_hp_grad_vec the diagonal, so their sum is the whole d<Psi, K>/d(hp_gamma) and any missing or
@@ -12,6 +14,10 @@
 #include <armadillo>
 #include <cmath>
 #include <cstdio>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/assembly/KernelMatrix.hpp"
@@ -217,6 +223,55 @@ bool test_active_row_harvest(const char* name, const int idx_active_row) {
     return report(name, err == 0.0, detail);
 }
 
+// Asserts a call from inside a caller's parallel region, as a parallel multistart makes, gives each thread the
+// whole gradient. A small problem sweeps in a region one thread wide; an omp for outside any region of its own would
+// bind to the caller's team instead and hand each call only a share of the columns.
+bool test_inside_parallel(const char* name) {
+    const gpflash::kernel::KernelBase& kern_fun = gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::Matern52);
+    const int n_dim = 2, n_train = 9, n_thread = 4;
+    const arma::mat X_ndim_ntrain_mat = make_points(n_dim, n_train);
+    const arma::vec hp_gamma_vec{1.1, 1.3};
+    const arma::vec hp_kern_extra_vec;  // Matern52 declares none
+
+    const auto grad_fixture = make_grad_fixture(kern_fun, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
+    const auto hp_grad_inputs =
+            gpflash::kernel::make_hp_grad_inputs(X_ndim_ntrain_mat, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
+    const auto calc_grad_vec = [&]() {
+        return gpflash::detail::calc_kern_term_hp_grad(
+                       kern_fun,
+                       hp_grad_inputs,
+                       make_points(n_train, 1),
+                       grad_fixture.Sigma_inv_mat_lower,
+                       /*idx_active_row=*/0,
+                       gpflash::SymmetrySpec{},
+                       arma::vec{})
+                .d_mll_d_hp_gamma_vec;
+    };
+    const arma::vec serial_vec = calc_grad_vec();
+
+    // Every thread computes the same gradient by the same operations in the same order (n_train is below the threshold
+    // at which the sweep spreads over threads), so they must agree with the serial one to the last bit. A call that
+    // swept only a share of the columns would miss by the size of the gradient.
+    std::vector<arma::vec> thread_grad_vec_list(n_thread);
+#pragma omp parallel num_threads(n_thread)
+    {
+#ifdef _OPENMP
+        const int i_thread = omp_get_thread_num();
+#else
+        const int i_thread = 0;
+#endif
+        thread_grad_vec_list[i_thread] = calc_grad_vec();
+    }
+    double err = 0.0;
+    for (const arma::vec& thread_grad_vec : thread_grad_vec_list)
+        if (!thread_grad_vec.is_empty()) err = std::max(err, arma::abs(thread_grad_vec - serial_vec).max());
+
+    char detail[kDetailLen];
+    std::snprintf(detail, sizeof(detail), "max abs diff %.1e", err);
+
+    return report(name, err == 0.0, detail);
+}
+
 }  // namespace
 
 int main() {
@@ -249,6 +304,7 @@ int main() {
             "kern_grad_vs_fd/Quadratic",
             kHpRhoUnused);
     for (const int idx_active_row : {0, 4, 8}) ok &= test_active_row_harvest("active_row_harvest", idx_active_row);
+    ok &= test_inside_parallel("inside_parallel");
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
 
     return ok ? 0 : 1;

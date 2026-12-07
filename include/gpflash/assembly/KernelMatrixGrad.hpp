@@ -75,8 +75,9 @@ inline KernTermHpGrad calc_kern_term_hp_grad(
     // per-column pointers below address disjoint elements and so keep the qualifier the inner loops need.
     const double* sigma_inv_and_rdot_ptr = Sigma_inv_mat_lower.memptr();
 
-    // Each thread sweeps its share of the columns, then adds its sums in. Outside a parallel region the omp for and
-    // critical inside run on the calling thread alone, which spares a small problem the cost of opening one.
+    // Each thread sweeps its share of the columns, then adds its sums in. The sweep always runs in a region of its own,
+    // one thread wide for a small problem: an omp for outside one would bind to a caller's parallel region and give
+    // each of its threads only a share of the columns.
     const auto sweep_columns = [&]() {
         arma::vec d_mll_d_hp_gamma_local_vec(n_dim, arma::fill::zeros);
         arma::vec d_mll_d_hp_kern_extra_local_vec(n_hp_kern_extra, arma::fill::zeros);
@@ -158,12 +159,8 @@ inline KernTermHpGrad calc_kern_term_hp_grad(
         }
     };
 
-    if (n_train >= PERF_OMP_MIN_N_POINT) {
-#pragma omp parallel
-        sweep_columns();
-    } else {
-        sweep_columns();
-    }
+#pragma omp parallel if (n_train >= PERF_OMP_MIN_N_POINT)
+    sweep_columns();
 
     // A and H are both symmetric, so the strict lower triangle the sweep covered stands for both halves.
     d_mll_d_hp_gamma_vec *= 2.0;

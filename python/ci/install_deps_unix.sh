@@ -28,6 +28,7 @@ case "$(uname -s)" in
 esac
 PREFIX="${GPFLASH_DEPS_PREFIX:-$default_prefix}"
 WORK_DIR="$(mktemp -d)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 N_JOB="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
 mkdir -p "$PREFIX"
 
@@ -68,6 +69,13 @@ build_openblas() {
     fetch "https://github.com/OpenMathLib/OpenBLAS/releases/download/v${OPENBLAS_VERSION}/OpenBLAS-${OPENBLAS_VERSION}.tar.gz" \
         "$OPENBLAS_SHA256" openblas.tar.gz
     tar -xzf "$WORK_DIR/openblas.tar.gz" -C "$WORK_DIR"
+    # Upstream fixes made after 0.3.34, as on Windows; each file names its pull request. Here they matter only where
+    # OPENBLAS_CORETYPE forces an older kernel on AMD Zen 4 or 5, whose DGEMM then overflows a stack buffer. The third
+    # touches a kernel only clang builds on Windows use.
+    local patch
+    for patch in "$SCRIPT_DIR"/openblas_patches/*.diff; do
+        git -C "$WORK_DIR/OpenBLAS-${OPENBLAS_VERSION}" apply "$patch"
+    done
     # DYNAMIC_ARCH picks the kernels for the CPU at run time; TARGET is only the baseline. NOFORTRAN builds LAPACK
     # from its C translation, so the wheel needs no libgfortran. USE_OPENMP shares GpFlash's OpenMP runtime rather
     # than starting a second thread pool. 32-bit integers (INTERFACE64=0), as GpFlash requires.
