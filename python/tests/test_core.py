@@ -138,6 +138,23 @@ def test_array_field_rejects_wrong_rank():
         train_data.X_ndim_ntrain_mat = np.ones(3)
 
 
+def test_array_field_rejects_complex():
+    # A cast to float64 would drop the imaginary part without an error.
+    train_data = gpflash.TrainingData()
+    with pytest.raises(TypeError, match="must be real"):
+        train_data.X_ndim_ntrain_mat = np.ones((2, 3)) + 1j
+    with pytest.raises(TypeError, match="must be real"):
+        train_data.f_val_train_vec = np.ones(3, dtype=np.complex128)
+    rng = np.random.default_rng(0)
+    X_train_mat = rng.random((6, 2))
+    f_val_train_vec = np.sin(X_train_mat.sum(axis=1))
+    gp = gpflash.GaussianProcess()
+    with pytest.raises(gpflash.InvalidInputError, match="X_train_mat must be real"):
+        gp.fit(X_train_mat + 1j, f_val_train_vec)
+    with pytest.raises(gpflash.InvalidInputError, match="f_val_train_vec must be real"):
+        gp.fit(X_train_mat, f_val_train_vec + 0j)
+
+
 def test_nested_options_are_edited_in_place():
     optz_opts = gpflash.OptzOptions()
     optz_opts.model_options.kernel_id = gpflash.KernelId.SqExp

@@ -104,25 +104,34 @@ __attribute__((__simd__("notinbranch"))) double cos(double) noexcept;
 
 // ── Performance constants ───────────────────────────────────────────────────
 // Every PERF_ constant selects between paths computing the same quantity, so none changes the model or the
-// fitted hyperparameters, though a parallel reduction sums in a different order and is not bitwise
-// reproducible. Tuned for one machine and BLAS; starting points elsewhere.
+// fitted hyperparameters, though a change to one may round differently. Tuned for one machine and BLAS; starting
+// points elsewhere.
 namespace gpflash {
-// Below this point count, entering a parallel region costs more than splitting the loop saves.
+// Below this order of K, entering a parallel region costs more than splitting the loop saves. The order is n_train, or
+// n_row for a gradient-enhanced model: the work follows K's entries, not its points.
 constexpr int PERF_OMP_MIN_N_POINT = 256;
-constexpr int PERF_OMP_COL_CHUNK = 16;      // kernel-matrix / MLL-gradient column loops
-constexpr int PERF_OMP_ROW_SUM_CHUNK = 64;  // absolute-row-sum reduction for the Gershgorin bound
+constexpr int PERF_OMP_COL_CHUNK = 16;       // kernel-matrix / MLL-gradient column loops
+constexpr int PERF_OMP_POINT_COL_CHUNK = 4;  // the same, gradient-enhanced: a point column spans n_dim + 1 columns
+constexpr int PERF_OMP_ROW_SUM_CHUNK = 64;   // absolute-row-sum reduction for the Gershgorin bound
 // Below this many entries of a batch cross-covariance, its kernel loop runs on one thread.
 constexpr int PERF_OMP_MIN_N_POST_ELEM = 32768;
-// A hyperparameter-gradient column with fewer pairs per dimension than this loops over pairs outside and
+// A gradient-enhanced batch uses one thread per this many cross-covariance entries, n_row by n_post.
+constexpr std::ptrdiff_t PERF_OMP_POST_ENTRY_PER_THREAD = 16000;
+// An MLL gradient column with fewer pairs per dimension than this loops over pairs outside and
 // dimensions inside, where the inner loop is the longer one.
 constexpr int PERF_GRAD_MIN_PAIR_PER_DIM = 4;
 
 // A batch without the variance (PosteriorEval.hpp) uses one thread per PERF_OMP_POST_MEAN_WORK_PER_THREAD terms. A
-// query costs n_train (2 n_feature + PERF_POST_MEAN_KERN_PASS_TERMS) terms, 4 n_feature with the gradient.
+// gradient-free query costs n_train (2 n_feature + PERF_POST_MEAN_KERN_PASS_TERMS) terms, 4 n_feature with the
+// gradient; a gradient-enhanced one n_train (n_dim + 1 + PERF_POST_MEAN_KERN_PASS_TERMS).
 constexpr int PERF_POST_MEAN_KERN_PASS_TERMS = 80;
 constexpr std::ptrdiff_t PERF_OMP_POST_MEAN_WORK_PER_THREAD = 230000;
 // Queries per block in that batch, so a block stays in cache; fewer if needed to give every thread a block.
 constexpr int PERF_POST_MEAN_QUERY_BLOCK = 64;
+// A batch that forms (n_row, n_post) matrices, as one with the variance or of sample paths does, takes its queries in
+// blocks that keep each near this many entries, 32 MB, but of at least the minimum queries, for BLAS-3 speed.
+constexpr std::ptrdiff_t PERF_POST_VAR_BLOCK_N_ELEM = std::ptrdiff_t(1) << 22;
+constexpr int PERF_POST_VAR_QUERY_BLOCK_MIN = 256;
 // Below these sizes, Accelerate's DGEMV and DGEMM are several times slower than a plain loop, so under
 // GPFLASH_BLAS_SKINNY_GEMV_IS_SLOW the tall products in InnerProducts.hpp take the loop. Measured on an M-series core.
 constexpr std::ptrdiff_t PERF_ACCELERATE_GEMV_MIN_N_ROW = 1024;

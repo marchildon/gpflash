@@ -84,8 +84,12 @@ bool test_kern_diag_term(
     if (!hp_kern_extra_vec.is_empty()) hp_kern_extra_vec(0) = kRatQuadHpRho;
 
     const auto grad_fixture = make_grad_fixture(kern_fun, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
-    const auto hp_grad_inputs =
-            gpflash::kernel::make_hp_grad_inputs(X_ndim_ntrain_mat, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
+    const auto hp_grad_inputs = gpflash::kernel::make_hp_grad_inputs(
+            X_ndim_ntrain_mat,
+            X_ndim_ntrain_mat,
+            hp_gamma_vec,
+            hp_kern_extra_vec,
+            /*has_f_grad=*/false);
     const arma::vec psi_diag_vec =
             gpflash::detail::calc_psi_diag_vec(make_points(n_train, 1), grad_fixture.Sigma_inv_mat_lower);
 
@@ -120,8 +124,12 @@ bool test_kern_grad_vs_fd(const gpflash::kernel::KernelBase& kern_fun, const cha
     const arma::mat Psi_mat = 0.5 * (lin_sol_vec * lin_sol_vec.t() - grad_fixture.Sigma_inv_full_mat);
 
     // The analytic gradient: the doubled strict lower triangle, then the diagonal.
-    const auto hp_grad_inputs =
-            gpflash::kernel::make_hp_grad_inputs(X_ndim_ntrain_mat, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
+    const auto hp_grad_inputs = gpflash::kernel::make_hp_grad_inputs(
+            X_ndim_ntrain_mat,
+            X_ndim_ntrain_mat,
+            hp_gamma_vec,
+            hp_kern_extra_vec,
+            /*has_f_grad=*/false);
     const gpflash::detail::KernTermHpGrad kern_term_hp_grad = gpflash::detail::calc_kern_term_hp_grad(
             kern_fun,
             hp_grad_inputs,
@@ -198,8 +206,12 @@ bool test_active_row_harvest(const char* name, const int idx_active_row) {
     const arma::vec hp_kern_extra_vec;  // Matern52 declares none
 
     const auto grad_fixture = make_grad_fixture(kern_fun, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
-    const auto hp_grad_inputs =
-            gpflash::kernel::make_hp_grad_inputs(X_ndim_ntrain_mat, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
+    const auto hp_grad_inputs = gpflash::kernel::make_hp_grad_inputs(
+            X_ndim_ntrain_mat,
+            X_ndim_ntrain_mat,
+            hp_gamma_vec,
+            hp_kern_extra_vec,
+            /*has_f_grad=*/false);
     const arma::vec active_row_vec = gpflash::detail::calc_kern_term_hp_grad(
                                              kern_fun,
                                              hp_grad_inputs,
@@ -234,8 +246,12 @@ bool test_inside_parallel(const char* name) {
     const arma::vec hp_kern_extra_vec;  // Matern52 declares none
 
     const auto grad_fixture = make_grad_fixture(kern_fun, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
-    const auto hp_grad_inputs =
-            gpflash::kernel::make_hp_grad_inputs(X_ndim_ntrain_mat, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
+    const auto hp_grad_inputs = gpflash::kernel::make_hp_grad_inputs(
+            X_ndim_ntrain_mat,
+            X_ndim_ntrain_mat,
+            hp_gamma_vec,
+            hp_kern_extra_vec,
+            /*has_f_grad=*/false);
     const auto calc_grad_vec = [&]() {
         return gpflash::detail::calc_kern_term_hp_grad(
                        kern_fun,

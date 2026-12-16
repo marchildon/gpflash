@@ -13,10 +13,41 @@
 #include "gpflash/core/Errors.hpp"                             // gpflash::ErrorInvalidInput, for rejects below
 #include "gpflash/core/Platform.hpp"                           // gpflash::PERF_OMP_MIN_N_POINT
 #include "gpflash/inputs/EigMaxUbMethod.hpp"                   // EigMaxUbMethod, for the mean model nugget references
+#include "gpflash/inputs/TrainingData.hpp"                     // gpflash::TrainingData, for make_train_data
 #include "gpflash/linear_algebra/ReservedCholFactor.hpp"       // ReservedCholFactor, for to_mat_lower below
 #include "gpflash/optimization/search_space/HpOptzLayout.hpp"  // build_hp_optz_layout
 
 namespace gpflash_test {
+
+// A gradient-free TrainingData with one noise variance, the only fields most tests set.
+inline gpflash::TrainingData make_train_data(
+        const arma::mat& X_ndim_ntrain_mat, const arma::vec& f_val_train_vec, const double sig2_f_val) {
+    gpflash::TrainingData train_data;
+    train_data.X_ndim_ntrain_mat = X_ndim_ntrain_mat;
+    train_data.f_val_train_vec = f_val_train_vec;
+    train_data.sig2_f_val = sig2_f_val;
+    return train_data;
+}
+
+// Sets the OpenMP thread count for its scope and restores the one before it on exit, a failed check's exception
+// included. Without OpenMP it does nothing.
+class ThreadCountScope {
+   public:
+    explicit ThreadCountScope(const int n_thread) : n_thread_prev_(GPFLASH_OMP_MAX_THREADS()) { set(n_thread); }
+    ~ThreadCountScope() { set(n_thread_prev_); }
+    ThreadCountScope(const ThreadCountScope&) = delete;
+    ThreadCountScope& operator=(const ThreadCountScope&) = delete;
+
+   private:
+    static void set(const int n_thread) {
+#ifdef _OPENMP
+        omp_set_num_threads(n_thread);
+#else
+        (void)n_thread;
+#endif
+    }
+    int n_thread_prev_;
+};
 
 // ── Agreement tolerances ────────────────────────────────────────────────────
 constexpr double kTolExact = 1e-13;         // the same arithmetic in a different summation order
@@ -261,13 +292,13 @@ inline double calc_mean_model_eta_ref(
     return mean_model_eta_ref;
 }
 
-// The mean model weights (Z + mean_model_eta diag(Z))^-1 Basis^T Sigma^-1 f_val_train, Z = Basis^T Sigma^-1 Basis, from
-// the caller's Sigma^-1 Basis and Sigma^-1 f_val_train, and empty for a basis with no columns. A dense equilibrated
-// solve, not the library's preconditioned Cholesky.
+// The mean model weights (Z + mean_model_eta diag(Z))^-1 Basis^T Sigma^-1 f_data_train, Z = Basis^T Sigma^-1 Basis,
+// from the caller's Sigma^-1 Basis and Sigma^-1 f_data_train, and empty for a basis with no columns. A dense
+// equilibrated solve, not the library's preconditioned Cholesky.
 inline arma::vec calc_hp_beta_ref_vec(
         const arma::mat& Basis_ntrain_nbasis_mat,
         const arma::mat& lin_sol_sigma_Basis_ntrain_nbasis_mat,
-        const arma::vec& lin_sol_sigma_f_val_train_vec,
+        const arma::vec& lin_sol_sigma_f_data_train_vec,
         const double cond_max,
         const gpflash::EigMaxUbMethod eig_max_ub_method = gpflash::EigMaxUbMethod::Trace) {
     arma::vec hp_beta_ref_vec(Basis_ntrain_nbasis_mat.n_cols);
@@ -275,9 +306,9 @@ inline arma::vec calc_hp_beta_ref_vec(
     if (Basis_ntrain_nbasis_mat.n_cols > 0) {
         arma::mat mean_model_gram_mat = Basis_ntrain_nbasis_mat.t() * lin_sol_sigma_Basis_ntrain_nbasis_mat;
         mean_model_gram_mat.diag() *= 1.0 + calc_mean_model_eta_ref(mean_model_gram_mat, cond_max, eig_max_ub_method);
-        const arma::vec Basis_sigma_inv_f_val_train_vec = Basis_ntrain_nbasis_mat.t() * lin_sol_sigma_f_val_train_vec;
+        const arma::vec Basis_sigma_inv_f_data_train_vec = Basis_ntrain_nbasis_mat.t() * lin_sol_sigma_f_data_train_vec;
         hp_beta_ref_vec =
-                arma::solve(mean_model_gram_mat, Basis_sigma_inv_f_val_train_vec, arma::solve_opts::equilibrate);
+                arma::solve(mean_model_gram_mat, Basis_sigma_inv_f_data_train_vec, arma::solve_opts::equilibrate);
     }
 
     return hp_beta_ref_vec;
@@ -323,11 +354,30 @@ inline arma::mat to_mat_lower(const gpflash::detail::ReservedCholFactor& chol_fa
 inline gpflash::HpOptzLayout build_hp_optz_layout(
         const int n_dim,
         const int n_hp_kern_extra,
-        const gpflash::NoiseRequest noise_request,
+        const gpflash::NoiseRequest f_val_noise_request,
+        const gpflash::NoiseRequest f_grad_noise_request,
         const bool is_hp_sig2_k_fixed,
         const char* caller) {
     return gpflash::detail::build_hp_optz_layout(
-            n_dim, n_hp_kern_extra, noise_request, is_hp_sig2_k_fixed, arma::vec(), arma::vec(), caller);
+            n_dim,
+            n_hp_kern_extra,
+            f_val_noise_request,
+            f_grad_noise_request,
+            is_hp_sig2_k_fixed,
+            arma::vec(),
+            arma::vec(),
+            caller);
+}
+
+// The same for a gradient-free model.
+inline gpflash::HpOptzLayout build_hp_optz_layout(
+        const int n_dim,
+        const int n_hp_kern_extra,
+        const gpflash::NoiseRequest noise_request,
+        const bool is_hp_sig2_k_fixed,
+        const char* caller) {
+    return build_hp_optz_layout(
+            n_dim, n_hp_kern_extra, noise_request, gpflash::NoiseRequest::NoiseFree, is_hp_sig2_k_fixed, caller);
 }
 
 }  // namespace gpflash_test

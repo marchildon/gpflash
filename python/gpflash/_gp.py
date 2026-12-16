@@ -8,6 +8,7 @@ reordering copy. Names follow the C++ library's.
 from __future__ import annotations
 
 import os
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Self
@@ -21,15 +22,66 @@ from . import _core  # pyright: ignore[reportPrivateUsage]  (the package's own c
 ArrayLike = NDArray[Any] | Sequence[float] | Sequence[Sequence[float]]
 
 
+def _as_float64_array(values: ArrayLike, arg_name: str) -> NDArray[np.float64]:
+    """values as a float64 array, refusing complex values, whose imaginary part the cast would drop."""
+    values_array = np.asarray(values)
+    if np.iscomplexobj(values_array):
+        raise _core.InvalidInputError(
+            f"{arg_name} must be real; got complex values, whose imaginary part a cast would drop."
+        )
+    return np.asarray(values_array, dtype=np.float64)
+
+
 def _as_points_mat(X_mat: ArrayLike, arg_name: str) -> NDArray[np.float64]:
     """X_mat as a C-ordered float64 (n_points, n_dim) array; 2-D only, as 1-D could mean one point or a 1-D problem."""
-    X_points_mat: NDArray[np.float64] = np.asarray(X_mat, dtype=np.float64, order="C")
+    X_points_mat: NDArray[np.float64] = np.ascontiguousarray(_as_float64_array(X_mat, arg_name))
     if X_points_mat.ndim != 2:
         raise _core.InvalidInputError(
             f"{arg_name} must be 2-D (n_points, n_dim); got {X_points_mat.ndim} dimensions. "
             "Reshape to (n_points, 1) for a 1-D problem, or (1, n_dim) for a single point."
         )
     return X_points_mat
+
+
+def _warn_if_gamma_on_default_bound(optz_opts: _core.OptzOptions, mll_optz_result: _core.MllOptzResult) -> None:
+    """Warns when a fit with the default hp_gamma bounds, which suit inputs of unit spread, ends on one of them in a
+    way that points to the inputs' scale: any dimension at the upper bound, or every dimension at the lower bound,
+    where the model would ignore the inputs. One dimension at the lower bound is an input the data does not depend
+    on, so it is not warned about."""
+    default_opts = _core.OptzOptions()
+    if (
+        not optz_opts.use_bounds
+        or optz_opts.x_spread_method != _core.XSpreadMethod.None_
+        or optz_opts.x_scale_vec.size > 0
+        or not np.array_equal(optz_opts.hp_gamma_lb_vec, default_opts.hp_gamma_lb_vec)
+        or not np.array_equal(optz_opts.hp_gamma_ub_vec, default_opts.hp_gamma_ub_vec)
+    ):
+        return
+    is_at_bound_vec = mll_optz_result.calc_hp_at_bound_struct().hp_gamma_at_bound_vec.astype(bool)
+    if not is_at_bound_vec.any():
+        return
+    hp_gamma_vec = mll_optz_result.hp_val_struct.hp_gamma_vec
+    # Above the bounds' geometric middle is the upper one.
+    gamma_mid = float(np.sqrt(default_opts.hp_gamma_lb_vec[0] * default_opts.hp_gamma_ub_vec[0]))
+    is_at_upper_vec = is_at_bound_vec & (hp_gamma_vec > gamma_mid)
+    # The searched components: hp_gamma_fixed_vec's entries < 0, or all when it is empty. HpAtBound never reports a
+    # fixed one at a bound.
+    hp_gamma_fixed_vec = optz_opts.hp_gamma_fixed_vec
+    is_searched_vec = np.broadcast_to(hp_gamma_fixed_vec < 0.0, hp_gamma_vec.shape) if hp_gamma_fixed_vec.size else True
+    if is_at_upper_vec.any():
+        idx_dim_list = np.flatnonzero(is_at_upper_vec).tolist()
+        which_bound = f"upper bound {default_opts.hp_gamma_ub_vec[0]:g} in dimension(s) {idx_dim_list}"
+    elif np.all(is_at_bound_vec | ~np.asarray(is_searched_vec)):
+        which_bound = f"lower bound {default_opts.hp_gamma_lb_vec[0]:g} in every dimension it searched"
+    else:
+        return
+    warnings.warn(
+        f"The fit left hp_gamma on its default {which_bound}. The default bounds suit inputs of unit spread; for "
+        "inputs far from it, set optz_opts.x_spread_method (such as XSpreadMethod.StdDev) to search hp_gamma "
+        "relative to each input's spread, or rescale the inputs.",
+        UserWarning,
+        stacklevel=3,
+    )
 
 
 def _make_post_build_opts(n_post_cond_obs_max: int) -> _core.PosteriorBuildOptions:
@@ -113,7 +165,7 @@ class GaussianProcess:
     """An exact Gaussian process, fitted by maximizing the marginal log likelihood (MLL).
 
     The options are C++'s OptzOptions, set once, in the constructor; the data, with its noise
-    variance, go to fit(). Every points argument is (n_points, n_dim), one point per row.
+    variances, go to fit(). Every points argument is (n_points, n_dim), one point per row.
 
     Parameters
     ----------
@@ -137,26 +189,30 @@ class GaussianProcess:
         self._optz_opts = _core.OptzOptions(optz_opts)
         self._mll_optz_result: _core.MllOptzResult | None = None
         self._posterior: _core.GpPosterior | None = None
-        # Whether the posterior's data asked for the noise variance to be estimated; False after a plain load, which
+        # Whether the posterior's data asked for each noise variance to be estimated; False after a plain load, which
         # cannot tell.
         self._is_noise_var_estimated = False
+        self._is_f_grad_noise_var_estimated = False
 
-    def _set_posterior(
-        self,
-        posterior: _core.GpPosterior,
-        mll_optz_result: _core.MllOptzResult | None,
-        is_noise_var_estimated: bool,
-    ) -> None:
-        """Every change to the fitted state goes through here, so the three attributes always describe one posterior."""
+    def _set_posterior(self, posterior: _core.GpPosterior, mll_optz_result: _core.MllOptzResult | None) -> None:
+        """Every change to the fitted state goes through here, so the attributes always describe one posterior."""
         self._posterior = posterior
         self._mll_optz_result = mll_optz_result
-        self._is_noise_var_estimated = is_noise_var_estimated
+        # The posterior records which noise was estimated, so a load without the data knows it too.
+        post_model_info = posterior.post_model_info()
+        self._is_noise_var_estimated = post_model_info.is_sig2_f_val_estimated
+        self._is_f_grad_noise_var_estimated = post_model_info.is_sig2_f_grad_estimated
 
     def _make_train_data(
-        self, X_train_mat: ArrayLike, f_val_train_vec: ArrayLike, sig2_f_val: float | ArrayLike
+        self,
+        X_train_mat: ArrayLike,
+        f_val_train_vec: ArrayLike,
+        sig2_f_val: float | ArrayLike,
+        f_grad_train_mat: ArrayLike | None,
+        sig2_f_grad: float,
     ) -> _core.TrainingData:
         X_train_points_mat = _as_points_mat(X_train_mat, "X_train_mat")
-        f_val_train_array: NDArray[np.float64] = np.asarray(f_val_train_vec, dtype=np.float64)
+        f_val_train_array: NDArray[np.float64] = _as_float64_array(f_val_train_vec, "f_val_train_vec")
         n_train = X_train_points_mat.shape[0]
         if f_val_train_array.ndim != 1 or f_val_train_array.shape[0] != n_train:
             raise _core.InvalidInputError(
@@ -166,7 +222,7 @@ class GaussianProcess:
         train_data = _core.TrainingData()
         train_data.X_ndim_ntrain_mat = X_train_points_mat.T
         train_data.f_val_train_vec = f_val_train_array
-        sig2_f_val_array: NDArray[np.float64] = np.asarray(sig2_f_val, dtype=np.float64)
+        sig2_f_val_array: NDArray[np.float64] = _as_float64_array(sig2_f_val, "sig2_f_val")
         if sig2_f_val_array.ndim == 0:
             if not np.isfinite(sig2_f_val_array):
                 raise _core.InvalidInputError(
@@ -181,6 +237,20 @@ class GaussianProcess:
                 f"sig2_f_val must be one value or 1-D with one noise variance per row of X_train_mat ({n_train}); "
                 f"got shape {sig2_f_val_array.shape}."
             )
+        if f_grad_train_mat is not None:
+            f_grad_train_points_mat = _as_points_mat(f_grad_train_mat, "f_grad_train_mat")
+            if f_grad_train_points_mat.shape != X_train_points_mat.shape:
+                raise _core.InvalidInputError(
+                    f"f_grad_train_mat must be (n_train, n_dim), the shape of X_train_mat, {X_train_points_mat.shape}; "
+                    f"got shape {f_grad_train_points_mat.shape}."
+                )
+            train_data.f_grad_train_ndim_ntrain_mat = f_grad_train_points_mat.T
+        if np.ndim(sig2_f_grad) != 0:
+            raise _core.InvalidInputError(
+                "sig2_f_grad must be one value: the noise variance on the gradients of the target function is the same "
+                f"for every dimension; got shape {np.shape(sig2_f_grad)}."
+            )
+        train_data.sig2_f_grad = float(sig2_f_grad)  # its sign rule is read, and its value checked, by the C++ side
         return train_data
 
     # ── Fit, or make a posterior from given hyperparameters ─────────────────
@@ -191,6 +261,8 @@ class GaussianProcess:
         f_val_train_vec: ArrayLike,
         *,
         sig2_f_val: float | ArrayLike = 0.0,
+        f_grad_train_mat: ArrayLike | None = None,
+        sig2_f_grad: float = 0.0,
         hp_val_init_struct: _core.HpVal | None = None,
         n_post_cond_obs_max: int = 0,
     ) -> Self:
@@ -200,6 +272,10 @@ class GaussianProcess:
         noise-free data, a positive value for a known noise variance held fixed, a negative value to estimate it.
         A 1-D array of n_train noise variances, each >= 0, gives each value its own known noise variance instead.
 
+        f_grad_train_mat, (n_train, n_dim), holds the gradient of the target function at each point, which makes the
+        model gradient-enhanced. sig2_f_grad is the noise variance on those gradients, by the same sign rule, one value
+        for every dimension.
+
         hp_val_init_struct, such as a previous fit's hp_val_struct(), is where the first optimization starts, in place
         of the default start; every hyperparameter the fit searches must be set.
 
@@ -208,7 +284,7 @@ class GaussianProcess:
         room raises the posterior's kernel nugget, so above 0 its mll(), mean model weights, mean and variance
         differ slightly from the fitted model's, by more the larger the room; at 0 they are the fit's.
         """
-        train_data = self._make_train_data(X_train_mat, f_val_train_vec, sig2_f_val)
+        train_data = self._make_train_data(X_train_mat, f_val_train_vec, sig2_f_val, f_grad_train_mat, sig2_f_grad)
         optz_opts = self._optz_opts
         if hp_val_init_struct is not None:
             optz_opts = _core.OptzOptions(optz_opts)
@@ -217,7 +293,16 @@ class GaussianProcess:
         posterior = _core.make_posterior_from_fit(
             train_data, mll_optz_result, _make_post_build_opts(n_post_cond_obs_max)
         )
-        self._set_posterior(posterior, mll_optz_result, train_data.sig2_f_val < 0.0)
+        self._set_posterior(posterior, mll_optz_result)
+        if np.ptp(train_data.f_val_train_vec) == 0.0 and not np.any(train_data.f_grad_train_ndim_ntrain_mat):
+            warnings.warn(
+                "f_val_train_vec is constant, so the fit has nothing to learn the kernel from: hp_sig2_k ends on its "
+                "lower bound and the posterior is the mean model's, with almost no variance.",
+                UserWarning,
+                stacklevel=2,
+            )
+        else:
+            _warn_if_gamma_on_default_bound(optz_opts, mll_optz_result)
         return self
 
     def make_posterior(
@@ -227,18 +312,20 @@ class GaussianProcess:
         hp_val_struct: _core.HpVal,
         *,
         sig2_f_val: float | ArrayLike = 0.0,
+        f_grad_train_mat: ArrayLike | None = None,
+        sig2_f_grad: float = 0.0,
         n_post_cond_obs_max: int = 0,
     ) -> Self:
         """The posterior at given hyperparameters, without fitting.
 
-        hp_val_struct must hold hp_sig2_k, and hp_sig2_f_val when sig2_f_val < 0 asks for the noise to be estimated.
-        n_post_cond_obs_max is as in fit.
+        hp_val_struct must hold hp_sig2_k, hp_sig2_f_val when sig2_f_val < 0 asks for the noise to be estimated, and
+        hp_sig2_f_grad likewise for sig2_f_grad. n_post_cond_obs_max is as in fit.
         """
-        train_data = self._make_train_data(X_train_mat, f_val_train_vec, sig2_f_val)
+        train_data = self._make_train_data(X_train_mat, f_val_train_vec, sig2_f_val, f_grad_train_mat, sig2_f_grad)
         posterior = _core.make_posterior(
             train_data, hp_val_struct, self._optz_opts.model_options, _make_post_build_opts(n_post_cond_obs_max)
         )
-        self._set_posterior(posterior, None, train_data.sig2_f_val < 0.0)
+        self._set_posterior(posterior, None)
         return self
 
     def eval_mll(
@@ -249,14 +336,23 @@ class GaussianProcess:
         *,
         return_mll_gradient: bool = False,
         sig2_f_val: float | ArrayLike = 0.0,
+        f_grad_train_mat: ArrayLike | None = None,
+        sig2_f_grad: float = 0.0,
     ) -> _core.MllResult:
         """The MLL at given hyperparameters, and its gradient when return_mll_gradient is True.
 
-        On noise-free data hp_sig2_k is solved in closed form and hp_val_struct.hp_sig2_k is not read, so this does
-        not reproduce a fit that fixed hp_sig2_k (OptzOptions.hp_sig2_k_fixed); mll() gives that fit's MLL.
+        On noise-free data hp_sig2_k is solved in closed form, unless this model's options fix it
+        (OptzOptions.hp_sig2_k_fixed), when hp_val_struct.hp_sig2_k is read, as the fit does; so at the fit's
+        hyperparameters this gives mll().
         """
-        train_data = self._make_train_data(X_train_mat, f_val_train_vec, sig2_f_val)
-        return _core.eval_mll(train_data, hp_val_struct, self._optz_opts.model_options, return_mll_gradient)
+        train_data = self._make_train_data(X_train_mat, f_val_train_vec, sig2_f_val, f_grad_train_mat, sig2_f_grad)
+        return _core.eval_mll(
+            train_data,
+            hp_val_struct,
+            self._optz_opts.model_options,
+            return_mll_gradient,
+            hold_hp_sig2_k=self._optz_opts.hp_sig2_k_fixed > 0.0,
+        )
 
     # ── Predict ──────────────────────────────────────────────────────────────
 
@@ -274,13 +370,12 @@ class GaussianProcess:
         """The posterior at the (n_post, n_dim) points X_post_mat, in one pass.
 
         The flags and their defaults are C++'s PosteriorOptions; a quantity not asked for is None in the
-        result. The variance costs O(n_train^2) per point against O(n_train) for the mean, so pass
+        result. The variance costs O(n_row^2) per point against O(n_row) for the mean, so pass
         return_var=False when only the mean is needed, and for a posterior saved without variance data.
         include_mean_model_var=True adds the uncertainty in the mean model weights to the variance and its
         gradient, as universal Kriging does, for O(n_train n_basis) more per point. check_query_finite=False
-        skips the check that the points are finite, for speed; their dimension is always checked. A point with a
-        NaN or infinite coordinate then raises nothing: a stationary kernel treats it as infinitely far and returns
-        the prior mean and variance, and Linear and Quadratic return NaN.
+        evaluates a point with a NaN or infinite coordinate instead of raising, and gives it NaN in every field, so
+        a batch holding one still returns the rest; their dimension is always checked.
         """
         posterior = self._fitted_posterior()
         X_post_points_mat = _as_points_mat(X_post_mat, "X_post_mat")
@@ -337,8 +432,8 @@ class GaussianProcess:
         """n_path functions drawn from the posterior, each evaluable anywhere with its gradient: Matheron's rule on a
         random Fourier feature draw of the prior with n_fourier_term features. The same seed gives the same paths on
         every platform, up to rounding. For the squared exponential, Matern and rational quadratic kernels. The paths
-        hold the mean model weights fixed, and where the posterior variance is far below the prior's their variance
-        runs low, by up to about 20% at 1024 features."""
+        hold the mean model weights fixed. Their variance is close to the posterior's where that is a fair part of the
+        prior's, but where it is far below, as near dense data, it can be off by a large factor, either way."""
         sample_path_opts = _core.SamplePathOptions()
         sample_path_opts.n_fourier_term = n_fourier_term
         return SamplePaths(self._fitted_posterior().make_sample_paths(n_path, seed, sample_path_opts))
@@ -354,8 +449,8 @@ class GaussianProcess:
     def hp_val_struct(self) -> _core.HpVal:
         """The hyperparameters, as a copy: the fit's, or for a posterior made or loaded without one, the posterior's.
 
-        As in C++, hp_sig2_f_val is set only when the data asked for the noise to be estimated; a posterior
-        loaded without its data cannot say, so it stays unset there.
+        As in C++, hp_sig2_f_val and hp_sig2_f_grad are set only when the data asked for that noise to be estimated,
+        which a posterior file records from format 1.2 on.
         """
         if self._mll_optz_result is not None:
             return _core.HpVal(self._mll_optz_result.hp_val_struct)
@@ -366,6 +461,8 @@ class GaussianProcess:
         hp_val_struct.hp_sig2_k = posterior.hp_sig2_k()
         if self._is_noise_var_estimated:
             hp_val_struct.hp_sig2_f_val = posterior.post_model_info().sig2_f_val
+        if self._is_f_grad_noise_var_estimated:
+            hp_val_struct.hp_sig2_f_grad = posterior.post_model_info().sig2_f_grad
         return hp_val_struct
 
     def posterior(self) -> _core.GpPosterior:
@@ -422,7 +519,7 @@ class GaussianProcess:
         optz_opts = _core.OptzOptions()
         optz_opts.model_options = posterior.model_options()
         gp = cls(optz_opts)
-        gp._set_posterior(posterior, None, False)
+        gp._set_posterior(posterior, None)
         return gp
 
     def load_posterior_verified(
@@ -433,13 +530,15 @@ class GaussianProcess:
         hp_val_struct: _core.HpVal,
         *,
         sig2_f_val: float | ArrayLike = 0.0,
+        f_grad_train_mat: ArrayLike | None = None,
+        sig2_f_grad: float = 0.0,
         n_post_cond_obs_max: int = 0,
     ) -> Self:
         """Load a posterior, refusing a file that this model's options, these data and hp_val_struct did not produce.
 
         n_post_cond_obs_max is as in fit, and must be the value the file was built with.
         """
-        train_data = self._make_train_data(X_train_mat, f_val_train_vec, sig2_f_val)
+        train_data = self._make_train_data(X_train_mat, f_val_train_vec, sig2_f_val, f_grad_train_mat, sig2_f_grad)
         posterior = _core.load_posterior_verified(
             os.fspath(path),
             train_data,
@@ -447,7 +546,7 @@ class GaussianProcess:
             self._optz_opts.model_options,
             _make_post_build_opts(n_post_cond_obs_max),
         )
-        self._set_posterior(posterior, None, train_data.sig2_f_val < 0.0)
+        self._set_posterior(posterior, None)
         return self
 
     # ── Helpers ──────────────────────────────────────────────────────────────

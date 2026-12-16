@@ -129,6 +129,8 @@ bool test_assembly_postconditions(const char* name) {
     kern_assembly.kmat_eta_terms = valid_eta_terms();
     kern_assembly.Ydot_nfeature_ntrain_mat = arma::ones<arma::mat>(2, 3);
     kern_assembly.ydot_train_sq_norm_vec = arma::ones<arma::vec>(3);
+    kern_assembly.n_train = 3;
+    kern_assembly.n_dim = 2;
 
     // The lower triangle with the diagonal of the 3 by 3 buffer.
     const arma::uword n_mirror_packed_ref = 6;
@@ -194,6 +196,12 @@ bool test_assembly_postconditions(const char* name) {
             })};
 
     const bool assembly_case_rejected[] = {
+            rejects([&] {
+                // Gradient data would give each point three rows, so a 9 by 9 buffer, not this 3 by 3 one.
+                gpflash::detail::KernelAssembly broken = kern_assembly;
+                broken.has_f_grad = true;
+                check_kernel_assembly(broken, "test");
+            }),
             rejects([&] {
                 gpflash::detail::KernelAssembly broken = kern_assembly;
                 broken.Buffer_mat =

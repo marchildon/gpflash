@@ -5,7 +5,8 @@
 //   3) mean_grad_vs_fd        d(mean)/d(x') matches a finite difference of the library's own mean
 //   4) var_grad_vs_fd         d(var)/d(x') matches a finite difference of the library's own variance
 //   5) batch_vs_reference     the batch path's column 0 matches the reference, at two widths
-//   6) batch_vs_single_grad   the batch gradients match the single-query gradients
+//   6) batch_vs_single_grad   the batch gradients match the single-query gradients, and a batch taken in blocks of
+//                             queries matches it taken at once
 //   7) subset_request         a partial request reproduces the full eval's fields bit-for-bit
 //   8) unrequested_outputs    an unselected field comes back empty rather than zero-filled
 //   9) empty_request_is_empty  asking for nothing returns an all-empty result, without throwing
@@ -23,6 +24,7 @@
 //
 // The non-radial kernels are tested in test_gpflash_posterior_nonradial.cpp: the reference below has a unit diagonal
 // and evaluates on raw points, which neither a varying-diagonal nor a feature-mapped kernel satisfies.
+#include <algorithm>
 #include <armadillo>
 #include <cmath>
 #include <cstdio>
@@ -33,7 +35,8 @@
 #include "gpflash/kernels/KernelDispatch.hpp"  // kernel_by_id
 #include "gpflash/posterior_build/PosteriorBuild.hpp"
 #include "gpflash/posterior_eval/GpPosterior.hpp"
-#include "gpflash/posterior_eval/PosteriorEval.hpp"  // detail::calc_var_post_val, calc_var_post_val_vec
+#include "gpflash/posterior_eval/PosteriorEval.hpp"   // detail::calc_var_post_val, calc_var_post_val_vec
+#include "gpflash/posterior_eval/PosteriorQuery.hpp"  // detail::eval_precompute_batch, eval_precompute_in_blocks
 
 using gpflash_test::draw_normal;
 using gpflash_test::kTolReferenceImpl;
@@ -154,9 +157,9 @@ static RefPosterior calc_ref_posterior(
             arma::trimatu(L_S_mat.t()), arma::solve(arma::trimatl(L_S_mat), arma::eye<arma::mat>(n_train, n_train)));
     // The reference mean model weights, then the residual solve. None for the zero mean model.
     const arma::mat lin_sol_sigma_Basis_ntrain_nbasis_mat = Sinv_mat * Basis_ntrain_nbasis_mat;
-    const arma::vec lin_sol_sigma_f_val_train_vec = Sinv_mat * f_val_train_vec;
+    const arma::vec lin_sol_sigma_f_data_train_vec = Sinv_mat * f_val_train_vec;
     const arma::vec hp_beta_ref_vec = gpflash_test::calc_hp_beta_ref_vec(
-            Basis_ntrain_nbasis_mat, lin_sol_sigma_Basis_ntrain_nbasis_mat, lin_sol_sigma_f_val_train_vec, cond_max);
+            Basis_ntrain_nbasis_mat, lin_sol_sigma_Basis_ntrain_nbasis_mat, lin_sol_sigma_f_data_train_vec, cond_max);
     const arma::vec residual_vec = f_val_train_vec - Basis_ntrain_nbasis_mat * hp_beta_ref_vec;
     arma::vec lin_sol_sigma_residual_vec = Sinv_mat * residual_vec;
     arma::vec k_vec(n_train);
@@ -433,6 +436,32 @@ static double calc_batch_vs_single_grad_err(
                      / d_mean_scale});
 }
 
+// The wide batch in blocks of kBlockQueries, as a batch past PERF_POST_VAR_BLOCK_N_ELEM goes, against the whole batch
+// at once: every field, as the largest difference over the whole batch's largest entry. Rounding only, through the
+// solve: a narrower block may take another BLAS path. Measured up to 4e-13 at n_train = 400.
+static double calc_blocks_vs_batch_err(const PostCase& test_case) {
+    constexpr arma::uword kBlockQueries = 5;  // the 12 queries as 5, 5 and 2
+    const gpflash::kernel::KernelBase& kern_fun = gpflash::kernel::kernel_by_id(test_case.model_opts.kernel_id);
+    const gpflash::cache::PosteriorContents post_contents = gpflash::detail::build_posterior_precompute(
+            kern_fun, test_case.train_data, test_case.hp_val_struct, test_case.model_opts);
+    const gpflash::PosteriorResult whole_result = gpflash::detail::eval_precompute_batch(
+            kern_fun, post_contents.post_precompute, test_case.X_post_wide_mat, opts_all);
+    const gpflash::PosteriorResult block_result = gpflash::detail::eval_precompute_in_blocks(
+            kern_fun, post_contents.post_precompute, test_case.X_post_wide_mat, opts_all, kBlockQueries);
+    const auto scaled_diff = [](const arma::mat& val_mat, const arma::mat& ref_mat) {
+        return inf_diff(val_mat, ref_mat) / (arma::abs(ref_mat).max() + kRelDenomFloor);
+    };
+    return std::max(
+            {scaled_diff(block_result.mean_post_vec, whole_result.mean_post_vec),
+             scaled_diff(block_result.var_post_vec, whole_result.var_post_vec),
+             scaled_diff(
+                     block_result.d_mean_post_d_x_post_ndim_npost_mat,
+                     whole_result.d_mean_post_d_x_post_ndim_npost_mat),
+             scaled_diff(
+                     block_result.d_var_post_d_x_post_ndim_npost_mat,
+                     whole_result.d_var_post_d_x_post_ndim_npost_mat)});
+}
+
 // The largest variance over the training points, as a fraction of the noise variance. A training point is where
 // k(x', x') and sigma_k^2 ||L^-1 k_*||^2 come closest, so it is where the result is most constrained.
 static double calc_worst_train_point_var_ratio(const PostCase& test_case, const gpflash::GpPosterior& gp) {
@@ -596,6 +625,7 @@ static bool run_kernel(
             const double var_fd_err = calc_var_grad_vs_fd_err(test_case, gp, post_result_all);
             const double batch_err = calc_batch_vs_reference_err(test_case, gp);
             const double batch_grad_err = calc_batch_vs_single_grad_err(test_case, gp, post_result_all);
+            const double blocks_err = calc_blocks_vs_batch_err(test_case);
             const double subset_err = calc_subset_request_diff(test_case, gp, post_result_all);
             const bool shapes_ok = check_unrequested_outputs_empty(test_case, gp);
             const bool empty_is_empty = check_empty_request_is_empty(test_case, gp);
@@ -605,12 +635,12 @@ static bool run_kernel(
             // agree exactly rather than within a tolerance.
             const bool pass = mean_err < kTolReferenceImpl && var_err < kTolReferenceImpl
                     && mean_fd_err < kTolMeanGradFd && var_fd_err < kTolVarGradFd && batch_err < kTolBatch
-                    && batch_grad_err < kTolBatch && subset_err == 0.0 && shapes_ok && empty_is_empty
-                    && train_var_ratio < kTolTrainPointVar;
+                    && batch_grad_err < kTolBatch && blocks_err < kTolReferenceImpl && subset_err == 0.0 && shapes_ok
+                    && empty_is_empty && train_var_ratio < kTolTrainPointVar;
             ok &= pass;
             std::printf(
                     "  n_train=%4d n_dim=%2d  mean=%.1e var=%.1e fd_mean=%.1e fd_var=%.1e batch=%.1e "
-                    "batch_grad=%.1e subset=%.1e train_var=%.1e shapes=%d empty=%d  %s\n",
+                    "batch_grad=%.1e blocks=%.1e subset=%.1e train_var=%.1e shapes=%d empty=%d  %s\n",
                     n_train,
                     n_dim,
                     mean_err,
@@ -619,6 +649,7 @@ static bool run_kernel(
                     var_fd_err,
                     batch_err,
                     batch_grad_err,
+                    blocks_err,
                     subset_err,
                     train_var_ratio,
                     static_cast<int>(shapes_ok),

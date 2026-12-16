@@ -282,6 +282,14 @@ def test_fit_result_needs_a_fit(data):
         GpFlashFittedSingleTaskGP(X_train_mat, Y_train_mat).mll_optz_result()
 
 
+def test_complex_noise_variance_is_refused():
+    # Its imaginary part would be dropped by the conversion to GpFlash's noise variances.
+    from gpflash.botorch._tensors import to_sig2_f_val_request
+
+    with pytest.raises(TypeError, match="train_Yvar must be real"):
+        to_sig2_f_val_request(torch.full((N_TRAIN, 1), 0.01 + 0.01j, dtype=torch.complex128))
+
+
 @pytest.mark.parametrize("is_per_point", [False, True])
 def test_observation_noise_is_added_once(data, is_per_point):
     # SingleTaskGP adds the mean of the fixed-noise likelihood's noise variances at new points. The likelihood would

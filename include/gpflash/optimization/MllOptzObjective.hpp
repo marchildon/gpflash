@@ -14,12 +14,11 @@
 #include <memory>     // std::unique_ptr, the kept factorization
 #include <utility>    // std::move
 
-#include "gpflash/inputs/HpVal.hpp"            // HpVal
-#include "gpflash/inputs/ModelOptions.hpp"     // ModelOptions
-#include "gpflash/inputs/TrainingData.hpp"     // TrainingData, select_sig2_f_val, classify_noise_request
-#include "gpflash/kernels/KernelBase.hpp"      // kernel::KernelBase, the kernel it holds
-#include "gpflash/kernels/KernelDispatch.hpp"  // kernel_by_id
-#include "gpflash/mean/MeanModel.hpp"          // make_mean_model, calc_train_basis_mat
+#include "gpflash/inputs/HpVal.hpp"                             // HpVal
+#include "gpflash/inputs/ModelOptions.hpp"                      // ModelOptions
+#include "gpflash/inputs/TrainingData.hpp"                      // TrainingData, the noise selectors and classifiers
+#include "gpflash/kernels/KernelBase.hpp"                       // kernel::KernelBase, the kernel it holds
+#include "gpflash/kernels/KernelDispatch.hpp"                   // kernel_by_id
 #include "gpflash/optimization/local_optz/LocalOptzResult.hpp"  // ObjectiveFun
 #include "gpflash/optimization/search_space/HpOptzLayout.hpp"   // HpOptzLayout, build_hp_optz_layout, the codec
 #include "gpflash/optimization/search_space/HpPrior.hpp"        // HpPriorByBlock, calc_ln_prior_sum
@@ -29,35 +28,32 @@
 #include "gpflash/training/EvalVariances.hpp"                   // EvalVariances
 #include "gpflash/training/MllHpGrad.hpp"                       // MllHpGrad, read off ObjectiveEval's mll_result
 #include "gpflash/training/MllResult.hpp"                       // MllResult, fill_closed_form_hp_inplace
+#include "gpflash/training/MllTrainInputs.hpp"                  // MllTrainInputs, build_mll_train_inputs
 
 namespace gpflash {
 namespace detail {
 
 class MllOptzObjective {
    public:
-    // The kernel, its center and the mean model basis at the training points, resolved once here from
-    // optz_opts.model_options and read by every call below, so the objective cannot disagree with the options it
-    // reports. train_data must outlive this object; optz_opts.model_options, the fixed values, the priors and
-    // numerical_optz_algorithm are the only parts read, and they are copied. caller names the entry point in any error
-    // raised here, including one for a malformed fixed-value vector, which is checked here since the layout is built
-    // before check_optz_options runs.
+    // The kernel and the MLL's training inputs (the counts and has_f_grad, the kernel's center, the mean model and its
+    // basis at the training points), resolved once here from optz_opts.model_options and read by every call below, so
+    // the objective cannot disagree with the options it reports. train_data must outlive this object;
+    // optz_opts.model_options, the fixed values, the priors and numerical_optz_algorithm are the only parts read, and
+    // they are copied. caller names the entry point in any error raised here, including one for a malformed fixed-value
+    // vector, which is checked here since the layout is built before check_optz_options runs.
     MllOptzObjective(const TrainingData& train_data, const OptzOptions& optz_opts, const char* caller)
             : kern_fun_(kernel::kernel_by_id(optz_opts.model_options.kernel_id)),
-              x_center_vec_(
-                      kern_fun_.calc_x_center_vec(train_data.X_ndim_ntrain_mat, optz_opts.model_options.symmetry_spec)),
-              x_spread_vec_(calc_x_spread_vec(train_data.X_ndim_ntrain_mat, x_center_vec_, optz_opts, caller)),
-              Basis_ntrain_nbasis_mat_(mean::calc_train_basis_mat(
-                      mean::make_mean_model(
-                              optz_opts.model_options, static_cast<int>(train_data.X_ndim_ntrain_mat.n_rows), caller),
-                      train_data.X_ndim_ntrain_mat,
-                      caller)),
+              mll_train_inputs_(build_mll_train_inputs(kern_fun_, train_data, optz_opts.model_options, caller)),
+              x_spread_vec_(calc_x_spread_vec(
+                      train_data.X_ndim_ntrain_mat, mll_train_inputs_.x_center_vec, optz_opts, caller)),
               train_data_(train_data),
               model_options_(optz_opts.model_options),
               hp_sig2_k_fixed_(optz_opts.hp_sig2_k_fixed),
               hp_optz_layout_(build_hp_optz_layout(
                       static_cast<int>(train_data.X_ndim_ntrain_mat.n_rows),
                       kern_fun_.n_hp_kern_extra(static_cast<int>(train_data.X_ndim_ntrain_mat.n_rows)),
-                      classify_noise_request(train_data),
+                      classify_f_val_noise_request(train_data),
+                      classify_f_grad_noise_request(train_data),
                       is_hp_sig2_k_fixed(optz_opts),
                       calc_hp_fixed_block_vec(
                               optz_opts.hp_gamma_fixed_vec,
@@ -75,15 +71,19 @@ class MllOptzObjective {
               has_hp_prior_(has_read_hp_prior(hp_optz_layout_, hp_prior_by_block_)),
               // Only SLSQP asks for a gradient where it just evaluated the value; CCSAQ asks for both at once.
               keeps_value_only_factorization_(optz_opts.numerical_optz_algorithm == NumericalOptzAlgorithm::Sqp),
-              Buffer_mat_(train_data.X_ndim_ntrain_mat.n_cols, train_data.X_ndim_ntrain_mat.n_cols, arma::fill::none) {}
+              Buffer_mat_(
+                      static_cast<arma::uword>(calc_n_row(
+                              mll_train_inputs_.n_train, mll_train_inputs_.n_dim, mll_train_inputs_.has_f_grad)),
+                      static_cast<arma::uword>(calc_n_row(
+                              mll_train_inputs_.n_train, mll_train_inputs_.n_dim, mll_train_inputs_.has_f_grad)),
+                      arma::fill::none) {}
 
     const HpOptzLayout& hp_optz_layout() const { return hp_optz_layout_; }
 
     // The options every evaluation runs with.
     const ModelOptions& model_options() const { return model_options_; }
 
-    const arma::mat& Basis_ntrain_nbasis_mat() const { return Basis_ntrain_nbasis_mat_; }
-    const arma::vec& x_center_vec() const { return x_center_vec_; }
+    const MllTrainInputs& mll_train_inputs() const { return mll_train_inputs_; }
     // The spread hp_gamma is searched relative to, empty for the inputs' units (OptzOptions::x_spread_method).
     const arma::vec& x_spread_vec() const { return x_spread_vec_; }
 
@@ -129,6 +129,8 @@ class MllOptzObjective {
         EvalVariances eval_variances;
         eval_variances.sig2_f_val = select_sig2_f_val(
                 train_data_, objective_eval.hp_val_struct.hp_sig2_f_val, "MllOptzObjective::calc_objective_eval");
+        eval_variances.sig2_f_grad = select_sig2_f_grad(
+                train_data_, objective_eval.hp_val_struct.hp_sig2_f_grad, "MllOptzObjective::calc_objective_eval");
         eval_variances.hp_sig2_k = objective_eval.hp_val_struct.hp_sig2_k;
         eval_variances.is_hp_sig2_k_fixed = hp_optz_layout_.is_hp_sig2_k_fixed;
 
@@ -141,8 +143,7 @@ class MllOptzObjective {
             mll_factorization_ptr_.reset();
             mll_factorization_ptr_ = std::make_unique<MllFactorization>(build_mll_factorization(
                     kern_fun_,
-                    x_center_vec_,
-                    Basis_ntrain_nbasis_mat_,
+                    mll_train_inputs_,
                     train_data_,
                     objective_eval.hp_val_struct,
                     eval_variances,
@@ -154,14 +155,19 @@ class MllOptzObjective {
         MllFactorization& mll_factorization = *mll_factorization_ptr_;
         if (eval_grad)
             add_mll_hp_grad_inplace(
-                    kern_fun_, train_data_, objective_eval.hp_val_struct, model_options_, mll_factorization);
+                    kern_fun_,
+                    mll_train_inputs_,
+                    train_data_,
+                    objective_eval.hp_val_struct,
+                    model_options_,
+                    mll_factorization);
         objective_eval.mll_result = mll_factorization.mll_result;
         if (!mll_factorization.has_grad_data) mll_factorization_ptr_.reset();
         objective_eval.neg_mll = -objective_eval.mll_result.mll;
         // After the evaluation, which reads no closed-form hyperparameter.
         fill_closed_form_hp_inplace(objective_eval.mll_result, objective_eval.hp_val_struct);
 
-        // Chain rule into log space: d(-MLL)/d(ln hp) = -hp * dMLL/d(hp). MllHpGrad has HpVal's four blocks, so
+        // Chain rule into log space: d(-MLL)/d(ln hp) = -hp * dMLL/d(hp). MllHpGrad has HpVal's blocks, so
         // the layout packs it the same way, dropping a fixed component's entry.
         if (eval_grad) {
             const MllHpGrad& mll_hp_grad_struct = objective_eval.mll_result.mll_hp_grad_struct;
@@ -171,7 +177,8 @@ class MllOptzObjective {
                             mll_hp_grad_struct.d_mll_d_hp_gamma_vec,
                             mll_hp_grad_struct.d_mll_d_hp_kern_extra_vec,
                             mll_hp_grad_struct.d_mll_d_hp_sig2_k,
-                            mll_hp_grad_struct.d_mll_d_hp_sig2_f_val);
+                            mll_hp_grad_struct.d_mll_d_hp_sig2_f_val,
+                            mll_hp_grad_struct.d_mll_d_hp_sig2_f_grad);
         }
 
         // Skipped without a prior, so that objective is exactly -MLL.
@@ -194,12 +201,12 @@ class MllOptzObjective {
 
    private:
     const kernel::KernelBase& kern_fun_;
-    // The point the kernel measures the training points from, fixed through a fit.
-    const arma::vec x_center_vec_;
-    // The spread s_d of the inputs hp_gamma is searched relative to, empty for none; declared after x_center_vec_.
+    // The counts and has_f_grad, the kernel's center and the mean model basis at the training points, fixed through a
+    // fit.
+    const MllTrainInputs mll_train_inputs_;
+    // The spread s_d of the inputs hp_gamma is searched relative to, empty for none; declared after
+    // mll_train_inputs_, whose center it reads.
     const arma::vec x_spread_vec_;
-    // The mean model basis at the training points, fixed through a fit.
-    const arma::mat Basis_ntrain_nbasis_mat_;
     const TrainingData& train_data_;
     const ModelOptions model_options_;
     // OptzOptions::hp_sig2_k_fixed, read only where the layout says hp_sig2_k is fixed.

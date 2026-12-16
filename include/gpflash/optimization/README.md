@@ -33,20 +33,24 @@ Each directory depends only on the ones below it.
 `hp_kern_extra_fixed_vec` fix; which variances are follows the sign of `TrainingData::sig2_f_val`, as the package
 README's [Model conventions](../../../README.md#model-conventions) tabulates, or a positive entry of
 `TrainingData::sig2_f_val_vec`, which is known noise, and `OptzOptions::hp_sig2_k_fixed`, which takes `hp_sig2_k` out
-of the search. Every searched parameter is positive and is searched in log space.
+of the search. `TrainingData::sig2_f_grad`, the noise variance on the gradients of the target function, selects its
+block (`Sig2FGrad`) by the same sign rule; its bounds and start are `OptzOptions::hp_sig2_f_grad_lb`, `_ub` and
+`_init`, scaled by the mean square of the gradient data, since rescaling the inputs moves it and not the values'
+residual variance. Every searched parameter is positive and is searched in log space.
 
 **Fixed values.** `hp_sig2_k_fixed`, `hp_gamma_fixed_vec` and `hp_kern_extra_fixed_vec` hold hyperparameters at given
 absolute values, such as a previous fit's, without searching them. A fixed-value vector is empty by default, which fixes
 nothing; otherwise it has one entry per component, or one broadcast over the block, as the bounds do, and an entry > 0
 fixes its component while one < 0 leaves it free. A fixed component takes no entry in the flat vector, so the bounds,
 the start, the kernel's seeding, the Latin-hypercube samples and the priors cover the searched components only; the fit's
-`hp_val_struct` carries the fixed values, and `HpAtBound` reports a fixed component as not at a bound. A fully
+`hp_val_struct` carries the fixed values, and `HpAtBound` reports a fixed component as not at a bound. On noise-free
+data `eval_mll` solves `hp_sig2_k` in closed form, so to reproduce a fit with `hp_sig2_k_fixed` pass it
+`hold_hp_sig2_k = MllOptzResult::is_hp_sig2_k_fixed()`. A fully
 fixed block's bounds and start are not read; with only some components fixed, their entries must still be valid
-positive values, which are ignored. A fixed
-`hp_kern_extra` component is ignored for a kernel with no extras. The noise variance has no fixed-value option, since
-`TrainingData::sig2_f_val > 0` or `sig2_f_val_vec` already gives it as known. A fit that would search nothing, every `hp_gamma` component
-fixed with no other hyperparameter left, is refused: `eval_mll` and `make_posterior` evaluate the model at given
-hyperparameters directly.
+positive values, which are ignored. A fixed `hp_kern_extra` component is ignored for a kernel with no extras. The noise
+variances have no fixed-value option, since `TrainingData::sig2_f_val > 0` or `sig2_f_val_vec`, and `sig2_f_grad > 0`,
+already give them as known. A fit that would search nothing, every `hp_gamma` component fixed with no other
+hyperparameter left, is refused: `eval_mll` and `make_posterior` evaluate the model at given hyperparameters directly.
 
 `HpOptzLayout` lays the flat vector out as one contiguous block per `HpBlock`, holding a vector block's searched
 components in increasing order; an unsearched block has width 0.
@@ -62,8 +66,10 @@ block; the first is on the length scale `1 / hp_gamma` (the period, for `Periodi
 distribution, GPyTorch's four with the same parameters: `LogNormal` (`ln_mean`, `ln_stddev`), `Gamma` (`concentration`,
 `rate`), `HalfCauchy` (`scale`) and `Normal` (`mean`, `stddev`), the last untruncated at 0, as GPyTorch's is. A `Gamma`
 with `concentration < 1` is unbounded as the quantity goes to 0, so the fit can run to the bound where the quantity is
-smallest, a variance's lower bound or `hp_gamma`'s upper bound, as GPyTorch's does. With one set on a searched block, the fit maximizes `ln p(f_val_train | hp) + ln p(hp)`, the log posterior of the hyperparameters
-up to a constant. A density is that of the quantity itself, with no Jacobian term for the log-space search, and in
+smallest, a variance's lower bound or `hp_gamma`'s upper bound, as GPyTorch's does.
+`hp_sig2_f_grad`, the noise variance on the gradients of the target function, takes no prior, as the kernel's extras
+take none. With one set on a searched block, the fit maximizes `ln p(f_data_train | hp) + ln p(hp)`, the log posterior
+of the hyperparameters up to a constant. A density is that of the quantity itself, with no Jacobian term for the log-space search, and in
 absolute units, never scaled by the residual variance. Priors shape only the fit; the posterior built from it does not
 read them. With noise-free data `hp_sig2_k` is solved in closed form, which ignores a prior, so a prior on it is
 refused there; a fixed `hp_sig2_k` (`hp_sig2_k_fixed`) is not searched, so its prior is not read either, and
@@ -110,7 +116,7 @@ Every number below is a judgment, not a derivation. The user-tunable ones and th
 | first start, given | `OptzOptions::hp_val_init_struct` where set, in place of the two rows below; clamped into the constraint box when the bounds are enforced | `OptzRegion.hpp` |
 | first start, `hp_gamma` | `1 / stddev(X_d)`; a constant dimension gives 1; `1 / s_d` with a spread | `OptzRegion.hpp` |
 | the spread `s_d` | the standard deviation, the 5th to 95th percentile range or the median absolute deviation, the last two divided by their value for a standard normal so each equals the standard deviation for normal points; where it is 0, the standard deviation, then 1 | `XSpread.hpp` |
-| first start, other blocks | the `_init` options; a variance is a multiple of the residual variance of `f_val_train` about the mean model's least-squares fit while `scale_variance_bounds_by_residual_var` is set (the default) and that residual is positive, and absolute otherwise | `OptzRegion.hpp`, `MeanModel.hpp` |
+| first start, other blocks | the `_init` options. While `scale_variance_bounds_by_residual_var` is set (the default), `hp_sig2_k` and `hp_sig2_f_val` are multiples of the residual variance of `f_val_train` about the mean model's least-squares fit, and `hp_sig2_f_grad` of the mean square of the gradient data; each is absolute where its own scale is zero | `OptzRegion.hpp`, `MeanModel.hpp` |
 | remaining `n_ind_optz - 1` starts | Latin-hypercube points over the sampling box, which is the constraint box unless the kernel narrows it | `RunMultistart.hpp`, `LatinHypercube.hpp` |
 | best start candidate, with `n_sampled_start_candidate` > 0 | the lowest objective, without its gradient, over the first start, the default start and `n_sampled_start_candidate` Latin-hypercube points over the sampling box; a candidate that fails numerically is passed over. Its evaluations count among the solve's | `RunMultistart.hpp` |
 | a start that raises a numerical failure, in its MLL or in the backend | recorded with objective `+inf` as `OptzStopReason::Failed`; the fit stands on the rest, and only every start failing raises | `RunMultistart.hpp` |
@@ -188,8 +194,9 @@ rethrows its error, and every other process raises `ErrorPeerFailure`.
 The Latin-hypercube design is built from the generator's raw output, which the C++ standard fixes, so every process
 builds the same start points from the seed on any platform and standard library.
 
-`max_parallel_ind_optz` caps the processes optimizing at once, not memory: every process allocates its own
-`n_train` by `n_train` buffer. The effective count is `min(n_process, max_parallel_ind_optz, n_ind_optz)`, so a single-optimization fit
+`max_parallel_ind_optz` caps the processes optimizing at once, not memory: every process allocates its own `n_row`
+by `n_row` buffer. The effective count is `min(n_process, max_parallel_ind_optz, n_ind_optz)`, so a
+single-optimization fit
 optimizes on one process while the rest join its collectives.
 
 `MultistartResult` holds arrays with one column per optimization. Each process zeroes them, writes its own columns,

@@ -74,7 +74,7 @@ inline arma::vec calc_x_spread_vec(
     check_x_spread_options(optz_opts, static_cast<int>(n_dim), caller);
     if (!optz_opts.x_scale_vec.is_empty()) {
         if (optz_opts.x_scale_vec.n_elem == n_dim) return optz_opts.x_scale_vec;
-        return arma::vec(n_dim, arma::fill::value(optz_opts.x_scale_vec(0)));
+        return arma::vec(n_dim).fill(optz_opts.x_scale_vec(0));
     }
     if (optz_opts.x_spread_method == XSpreadMethod::None) return arma::vec();
 
@@ -97,6 +97,7 @@ inline arma::vec calc_ln_hp_unit_vec(const HpOptzLayout& hp_optz_layout, const a
             hp_optz_layout,
             arma::log(x_spread_vec),
             arma::vec(static_cast<arma::uword>(hp_optz_layout.n_hp_kern_extra), arma::fill::zeros),
+            0.0,
             0.0,
             0.0);
 }

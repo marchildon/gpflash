@@ -252,13 +252,14 @@ inline std::string to_report_terms_string(const bool has_hp_prior) {
             "    Distinct optima found     Runs grouped by where they landed and the objective they reached. A lower "
             "bound.\n"
             "    Failed optimizations      Runs that raised a numerical failure. The fit stands on the rest.\n"
-            "    Optimality                L2 norm of the gradient, dropping components held by a bound.\n"
+            "    Optimality                L2 norm of the objective's gradient, dropping components held by a bound.\n"
             "    N at bound                Hyperparameters left pinned to a bound.\n"
             "    Ln dist init to final     Start-to-solution distance in log space, so a relative change.\n"
             "    hp_gamma_i                Inverse length scale for input i, the inverse period for Periodic. Larger "
             "varies\n"
             "                              faster along it.\n"
-            "    hp_sig2_k, hp_sig2_f_val  Kernel signal variance, and noise variance when the fit estimates it.\n";
+            "    hp_sig2_k, hp_sig2_f_val  Kernel signal variance, and noise variance when the fit estimates it.\n"
+            "    hp_sig2_f_grad            Noise variance on the gradients of the target function, when estimated.\n";
 
     return std::string("\n  Terms\n") + objective_term_str + other_terms_str;
 }

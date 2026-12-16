@@ -67,7 +67,7 @@ struct OptzOptions {
 
     // Independent optimizations: nothing couples them until their results are combined, so the processes of the
     // ParallelContext the fit is given run them at once, at most max_parallel_ind_optz of them. It does not cap memory:
-    // every process allocates its own n_train by n_train factor buffer at setup, whether it optimizes or not.
+    // every process allocates its own n_row by n_row factor buffer at setup, whether it optimizes or not.
     int max_parallel_ind_optz = 5;
 
     // Which algorithm drives each local solve; optimization/README.md compares them.
@@ -99,19 +99,24 @@ struct OptzOptions {
     arma::vec x_scale_vec;
 
     // Variance bounds, as multiples of the residual variance: f_val_train's variance about the mean model's
-    // least-squares fit, which is var(f_val_train) for the constant mean model. Clear the flag to read them as absolute
-    // variances.
+    // least-squares fit, which is var(f_val_train) for the constant mean model. The noise on the gradients of the
+    // target function has its own scale, in its own units: the mean square of the gradient data. Clear the flag to read
+    // them all as absolute variances.
     bool scale_variance_bounds_by_residual_var = true;
     double hp_sig2_k_lb = 1e-4;      // x the residual variance
     double hp_sig2_k_ub = 1e4;       // x the residual variance
     double hp_sig2_f_val_lb = 1e-8;  // x the residual variance
     double hp_sig2_f_val_ub = 1e1;   // x the residual variance
+    // The noise on the gradients of the target function, read only when it is estimated.
+    double hp_sig2_f_grad_lb = 1e-8;  // x the mean square of the gradient data
+    double hp_sig2_f_grad_ub = 1e1;   // x the mean square of the gradient data
 
     // Starting values. hp_gamma needs none: its start is 1 / stddev(X_d), from the data, or 1 / s_d with a spread
     // above.
-    double hp_sig2_k_init = 1.0;       // x the residual variance (or absolute; see the flag above)
-    double hp_sig2_f_val_init = 1e-2;  // x the residual variance (or absolute); read only when the noise is estimated
-    double hp_kern_extra_init = 1.0;   // broadcast over every component of the extras block
+    double hp_sig2_k_init = 1.0;        // x the residual variance (or absolute; see the flag above)
+    double hp_sig2_f_val_init = 1e-2;   // x the residual variance (or absolute); read only when the noise is estimated
+    double hp_sig2_f_grad_init = 1e-2;  // x the gradient data's mean square (or absolute); read only when estimated
+    double hp_kern_extra_init = 1.0;    // broadcast over every component of the extras block
 
     // Where the first optimization starts, such as a previous fit's hyperparameters; unset by default. Give
     // hp_gamma_vec and hp_kern_extra_vec in full and each variance the fit searches, in absolute units; entries the fit
@@ -163,7 +168,7 @@ inline arma::vec calc_hp_fixed_block_vec(
     return hp_fixed_block_vec;
 }
 
-// The priors indexed by HpBlock; the kernel's extras take none.
+// The priors indexed by HpBlock; the kernel's extras and hp_sig2_f_grad take none.
 inline HpPriorByBlock to_hp_prior_by_block(const OptzOptions& optz_opts) {
     HpPriorByBlock hp_prior_by_block;
     hp_prior_by_block[static_cast<int>(HpBlock::Gamma)] = optz_opts.hp_gamma_prior;
@@ -180,7 +185,8 @@ inline bool is_hp_val_init_set(const OptzOptions& optz_opts) {
 
     return !hp_val_init_struct.hp_gamma_vec.is_empty() || !hp_val_init_struct.hp_kern_extra_vec.is_empty()
             || hp_val_init_struct.hp_sig2_k != default_hp_val_struct.hp_sig2_k
-            || hp_val_init_struct.hp_sig2_f_val != default_hp_val_struct.hp_sig2_f_val;
+            || hp_val_init_struct.hp_sig2_f_val != default_hp_val_struct.hp_sig2_f_val
+            || hp_val_init_struct.hp_sig2_f_grad != default_hp_val_struct.hp_sig2_f_grad;
 }
 
 // Checks OptzOptions::hp_val_init_struct: the kernel blocks at full length (check_hp_val), and a positive value for
@@ -199,12 +205,15 @@ inline void check_hp_val_init(const HpVal& hp_val_init_struct, const HpOptzLayou
     if (hp_optz_layout.is_searched(HpBlock::Sig2FVal))
         check_finite_positive_val(
                 hp_val_init_struct.hp_sig2_f_val, "OptzOptions::hp_val_init_struct.hp_sig2_f_val", caller, hint);
+    if (hp_optz_layout.is_searched(HpBlock::Sig2FGrad))
+        check_finite_positive_val(
+                hp_val_init_struct.hp_sig2_f_grad, "OptzOptions::hp_val_init_struct.hp_sig2_f_grad", caller, hint);
 }
 
 // Both ends of one bound pair. Positive because the search runs in log space, and ordered because an empty interval
 // has no feasible point.
 //
-// Above 0 rather than POSITIVE_MIN: a bound scaled by a small residual variance may sit below it, and the region
+// Above 0 rather than POSITIVE_MIN: a bound scaled by a small variance scale may sit below it, and the region
 // raises it to POSITIVE_MIN.
 inline void check_bound_pair_val(
         const double lb,
@@ -340,12 +349,21 @@ inline void check_optz_options(const OptzOptions& optz_opts, const HpOptzLayout&
                 "OptzOptions::hp_sig2_f_val_lb",
                 "OptzOptions::hp_sig2_f_val_ub",
                 caller);
+    if (hp_optz_layout.is_searched(HpBlock::Sig2FGrad))
+        check_bound_pair_val(
+                optz_opts.hp_sig2_f_grad_lb,
+                optz_opts.hp_sig2_f_grad_ub,
+                "OptzOptions::hp_sig2_f_grad_lb",
+                "OptzOptions::hp_sig2_f_grad_ub",
+                caller);
 
     // The starting values, each read only where its own parameter is searched.
     if (hp_optz_layout.is_searched(HpBlock::Sig2K))
         check_finite_positive_val(optz_opts.hp_sig2_k_init, "OptzOptions::hp_sig2_k_init", caller);
     if (hp_optz_layout.is_searched(HpBlock::Sig2FVal))
         check_finite_positive_val(optz_opts.hp_sig2_f_val_init, "OptzOptions::hp_sig2_f_val_init", caller);
+    if (hp_optz_layout.is_searched(HpBlock::Sig2FGrad))
+        check_finite_positive_val(optz_opts.hp_sig2_f_grad_init, "OptzOptions::hp_sig2_f_grad_init", caller);
     if (is_hp_kern_extra_searched)
         check_finite_positive_val(optz_opts.hp_kern_extra_init, "OptzOptions::hp_kern_extra_init", caller);
     if (is_hp_val_init_set(optz_opts)) check_hp_val_init(optz_opts.hp_val_init_struct, hp_optz_layout, caller);
@@ -354,7 +372,7 @@ inline void check_optz_options(const OptzOptions& optz_opts, const HpOptzLayout&
     check_hp_prior(optz_opts.hp_gamma_prior, "OptzOptions::hp_gamma_prior", caller);
     check_hp_prior(optz_opts.hp_sig2_k_prior, "OptzOptions::hp_sig2_k_prior", caller);
     check_hp_prior(optz_opts.hp_sig2_f_val_prior, "OptzOptions::hp_sig2_f_val_prior", caller);
-    if (hp_optz_layout.noise_request == NoiseRequest::NoiseFree && !hp_optz_layout.is_hp_sig2_k_fixed
+    if (hp_optz_layout.is_noise_free() && !hp_optz_layout.is_hp_sig2_k_fixed
         && is_hp_prior_set(optz_opts.hp_sig2_k_prior))
         throw ErrorInvalidInput(
                 error_prefix(caller, "OptzOptions::hp_sig2_k_prior")

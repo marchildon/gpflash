@@ -69,6 +69,11 @@ inline arma::vec calc_train_nugget_noise_vec(
 
 inline LeaveOneOutResult calc_leave_one_out_precompute(
         const kernel::KernelBase& kern_fun, const PosteriorPrecompute& post_precompute) {
+    if (post_precompute.has_f_grad)
+        throw ErrorInvalidInput(
+                error_prefix("GpPosterior::calc_leave_one_out", "the posterior")
+                + " is gradient-enhanced, whose points each own n_dim + 1 rows; leave-one-out of a gradient-enhanced "
+                  "posterior is not supported.");
     check_has_variance_data(
             post_precompute,
             "GpPosterior::calc_leave_one_out",

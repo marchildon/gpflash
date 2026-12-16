@@ -28,8 +28,7 @@ struct MllOptzResult {
     HpVal hp_val_struct;         // every fitted hyperparameter, closed-form ones included
     ModelOptions model_options;  // the options the fit ran with
     double optimality = -1.0;    // projected gradient norm at the winner
-    // At the winner, as eval_mll reports them (MllResult). Not for a noise-free fit with hp_sig2_k_fixed: eval_mll at
-    // this result's hyperparameters re-solves hp_sig2_k in closed form, so its weights and ln|Sigma| differ from these.
+    // At the winner, as eval_mll reports them (MllResult), with hold_hp_sig2_k = is_hp_sig2_k_fixed().
     arma::vec hp_beta_vec;      // (n_basis) the mean model weights
     double ln_det_sigma = 0.0;  // ln|Sigma|, the kernel nugget included
     // The kernel nugget, on K's diagonal in Sigma = hp_sig2_k (K + kmat_eta W) + V; positive for n_train > 1.
@@ -53,8 +52,9 @@ struct MllOptzResult {
     int n_ind_optz_run() const { return multistart_result.n_ind_optz_run(); }
     int idx_best() const { return multistart_result.idx_best(); }
     LocalOptzResult build_best_local_optz_result() const { return multistart_result.build_best_local_optz_result(); }
-    // The MLL plus the log prior: what a fit with priors maximizes, and the MLL without them. For a noise-free fit with
-    // hp_sig2_k_fixed, eval_mll at hp_val_struct re-solves hp_sig2_k in closed form and so does not reproduce mll().
+    // Whether OptzOptions::hp_sig2_k_fixed held hp_sig2_k: eval_mll's hold_hp_sig2_k, to reproduce this fit.
+    bool is_hp_sig2_k_fixed() const { return hp_optz_layout().is_hp_sig2_k_fixed; }
+    // The MLL plus the log prior: what a fit with priors maximizes, and the MLL without them.
     double mll_plus_ln_prior() const { return -multistart_result.best_objective_val(); }
     double mll() const { return mll_plus_ln_prior() - ln_prior_val; }
     int calc_n_failed_start() const { return multistart_result.calc_n_failed_start(); }

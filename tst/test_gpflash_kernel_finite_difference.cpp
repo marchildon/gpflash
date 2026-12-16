@@ -224,8 +224,12 @@ bool test_hp_gamma_grad_vs_fd(
     // radial kernel are the training points themselves.
     arma::vec hp_kern_extra_vec;
     if (kern_fun.n_hp_kern_extra(n_dim) > 0) hp_kern_extra_vec = arma::vec(1).fill(hp_kern_extra_val);
-    const auto hp_grad_inputs =
-            gpflash::kernel::make_hp_grad_inputs(X_ndim_ntrain_mat, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
+    const auto hp_grad_inputs = gpflash::kernel::make_hp_grad_inputs(
+            X_ndim_ntrain_mat,
+            X_ndim_ntrain_mat,
+            hp_gamma_vec,
+            hp_kern_extra_vec,
+            /*has_f_grad=*/false);
     arma::vec d_sum_d_hp_gamma_vec(n_dim, arma::fill::zeros);
 
     const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
@@ -278,8 +282,12 @@ bool test_rat_quad_shape_grad_vs_fd(const char* name, const double hp_rho, const
     const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
     const arma::vec hp_kern_extra_vec{hp_rho};
     const gpflash::kernel::KernelBase& rat_quad = gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::RatQuad);
-    const auto hp_grad_inputs =
-            gpflash::kernel::make_hp_grad_inputs(X_ndim_ntrain_mat, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
+    const auto hp_grad_inputs = gpflash::kernel::make_hp_grad_inputs(
+            X_ndim_ntrain_mat,
+            X_ndim_ntrain_mat,
+            hp_gamma_vec,
+            hp_kern_extra_vec,
+            /*has_f_grad=*/false);
 
     const auto kern_sum = [&](const double rho) {
         double total = 0.0;

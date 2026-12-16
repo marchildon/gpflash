@@ -44,8 +44,8 @@ static bool test_search_space_checks(const char* name) {
     gpflash::OptzOptions optz_opts;
 
     // One extra and estimated noise: [hp_gamma (n_dim)] [extra (1)] [sigma_k^2] [sigma_f^2].
-    const HpOptzLayout hp_optz_layout_estimated =
-            build_hp_optz_layout(n_dim, 1, NoiseRequest::Estimate, /*is_hp_sig2_k_fixed=*/false, "test");
+    const HpOptzLayout hp_optz_layout_estimated = build_hp_optz_layout(
+            n_dim, 1, NoiseRequest::Estimate, NoiseRequest::NoiseFree, /*is_hp_sig2_k_fixed=*/false, "test");
     const bool estimated_layout = hp_optz_layout_estimated.offset(gpflash::HpBlock::Gamma) == 0
             && hp_optz_layout_estimated.offset(gpflash::HpBlock::KernExtra) == n_dim
             && hp_optz_layout_estimated.offset(gpflash::HpBlock::Sig2K) == n_dim + 1
@@ -55,8 +55,8 @@ static bool test_search_space_checks(const char* name) {
             && hp_optz_layout_estimated.n_hp_optz() == n_dim + 3;
 
     // Fixed noise searches sigma_k^2 but not sigma_f^2.
-    const HpOptzLayout hp_optz_layout_fixed =
-            build_hp_optz_layout(n_dim, 1, NoiseRequest::Fixed, /*is_hp_sig2_k_fixed=*/false, "test");
+    const HpOptzLayout hp_optz_layout_fixed = build_hp_optz_layout(
+            n_dim, 1, NoiseRequest::Fixed, NoiseRequest::NoiseFree, /*is_hp_sig2_k_fixed=*/false, "test");
     const bool fixed_layout = hp_optz_layout_fixed.offset(gpflash::HpBlock::Sig2K) == n_dim + 1
             && !hp_optz_layout_fixed.is_searched(gpflash::HpBlock::Sig2FVal)
             && hp_optz_layout_fixed.width(gpflash::HpBlock::Sig2FVal) == 0
@@ -64,15 +64,15 @@ static bool test_search_space_checks(const char* name) {
             && hp_optz_layout_fixed.n_hp_optz() == n_dim + 2;
 
     // Noise-free with no extras leaves all three slots absent, not zero-width at an offset.
-    const HpOptzLayout hp_optz_layout_bare =
-            build_hp_optz_layout(n_dim, 0, NoiseRequest::NoiseFree, /*is_hp_sig2_k_fixed=*/false, "test");
+    const HpOptzLayout hp_optz_layout_bare = build_hp_optz_layout(
+            n_dim, 0, NoiseRequest::NoiseFree, NoiseRequest::NoiseFree, /*is_hp_sig2_k_fixed=*/false, "test");
     const bool bare_layout = hp_optz_layout_bare.offset(gpflash::HpBlock::KernExtra) == -1
             && hp_optz_layout_bare.offset(gpflash::HpBlock::Sig2K) == -1
             && hp_optz_layout_bare.offset(gpflash::HpBlock::Sig2FVal) == -1 && hp_optz_layout_bare.n_hp_optz() == n_dim;
 
     // A fixed hp_sig2_k leaves its block out, and sigma_f^2 takes its place.
-    const HpOptzLayout hp_optz_layout_sig2_k_fixed =
-            build_hp_optz_layout(n_dim, 1, NoiseRequest::Estimate, /*is_hp_sig2_k_fixed=*/true, "test");
+    const HpOptzLayout hp_optz_layout_sig2_k_fixed = build_hp_optz_layout(
+            n_dim, 1, NoiseRequest::Estimate, NoiseRequest::NoiseFree, /*is_hp_sig2_k_fixed=*/true, "test");
     const bool sig2_k_fixed_layout = !hp_optz_layout_sig2_k_fixed.is_searched(gpflash::HpBlock::Sig2K)
             && hp_optz_layout_sig2_k_fixed.offset(gpflash::HpBlock::Sig2K) == -1
             && hp_optz_layout_sig2_k_fixed.offset(gpflash::HpBlock::Sig2FVal) == n_dim + 1
@@ -101,13 +101,33 @@ static bool test_search_space_checks(const char* name) {
             && gpflash::detail::to_hp_val(hp_optz_layout_bare, arma::vec(n_dim, arma::fill::ones)).hp_sig2_k < 0.0;
 
     // What the layout cannot derive, so still checks: its own arguments.
-    const bool arguments_rejected =
-            rejects([&] { build_hp_optz_layout(0, 0, NoiseRequest::NoiseFree, /*is_hp_sig2_k_fixed=*/false, "test"); })
+    const bool arguments_rejected = rejects([&] {
+                                        build_hp_optz_layout(
+                                                0,
+                                                0,
+                                                NoiseRequest::NoiseFree,
+                                                NoiseRequest::NoiseFree,
+                                                /*is_hp_sig2_k_fixed=*/false,
+                                                "test");
+                                    })
             && rejects([&] {
-                   build_hp_optz_layout(n_dim, -1, NoiseRequest::Estimate, /*is_hp_sig2_k_fixed=*/false, "test");
-               })
-            && rejects(
-                    [&] { build_hp_optz_layout(n_dim, 0, NoiseRequest::End, /*is_hp_sig2_k_fixed=*/false, "test"); });
+                                        build_hp_optz_layout(
+                                                n_dim,
+                                                -1,
+                                                NoiseRequest::Estimate,
+                                                NoiseRequest::NoiseFree,
+                                                /*is_hp_sig2_k_fixed=*/false,
+                                                "test");
+                                    })
+            && rejects([&] {
+                                        build_hp_optz_layout(
+                                                n_dim,
+                                                0,
+                                                NoiseRequest::End,
+                                                NoiseRequest::NoiseFree,
+                                                /*is_hp_sig2_k_fixed=*/false,
+                                                "test");
+                                    });
 
     // The objective derives those arguments rather than accepting them, so the extras width is the kernel's and the
     // noise case is the data's. An empty X is the malformed input a caller most easily supplies.
@@ -160,7 +180,12 @@ static bool test_search_space_checks(const char* name) {
         const int n_dim_named = 2;
         const int n_extra = 2;
         const HpOptzLayout hp_optz_layout_named = build_hp_optz_layout(
-                n_dim_named, n_extra, NoiseRequest::Estimate, /*is_hp_sig2_k_fixed=*/false, "test");
+                n_dim_named,
+                n_extra,
+                NoiseRequest::Estimate,
+                NoiseRequest::NoiseFree,
+                /*is_hp_sig2_k_fixed=*/false,
+                "test");
         const int idx_extra = hp_optz_layout_named.offset(HpBlock::KernExtra);
         const int n_hp_optz_named = hp_optz_layout_named.n_hp_optz();
 
@@ -254,7 +279,12 @@ static bool test_optz_seeding(const char* name) {
     const arma::vec x_center_vec = arma::zeros<arma::vec>(n_dim);
     gpflash::OptzOptions optz_opts;
     const gpflash::HpOptzLayout hp_optz_layout = build_hp_optz_layout(
-            n_dim, 0, gpflash::NoiseRequest::Fixed, /*is_hp_sig2_k_fixed=*/false, "test_optz_seeding");
+            n_dim,
+            0,
+            NoiseRequest::Fixed,
+            NoiseRequest::NoiseFree,
+            /*is_hp_sig2_k_fixed=*/false,
+            "test_optz_seeding");
     const gpflash::OptzRegion optz_region_default = build_optz_region(
             train_data,
             x_center_vec,
@@ -361,7 +391,12 @@ static bool test_optz_seeding(const char* name) {
     // The extras band is [init / factor, init * factor] around hp_kern_extra_init, on the extras block only. A
     // non-unit init, since log(1) = 0 would hide a band that ignores it.
     const gpflash::HpOptzLayout hp_optz_layout_extra = build_hp_optz_layout(
-            n_dim, 1, gpflash::NoiseRequest::Fixed, /*is_hp_sig2_k_fixed=*/false, "test_optz_seeding");
+            n_dim,
+            1,
+            NoiseRequest::Fixed,
+            NoiseRequest::NoiseFree,
+            /*is_hp_sig2_k_fixed=*/false,
+            "test_optz_seeding");
     gpflash::OptzOptions optz_opts_extra = optz_opts;
     optz_opts_extra.hp_kern_extra_init = 2.5;
     gpflash::OptzSeeding optz_seeding_extra;

@@ -337,27 +337,27 @@ bool test_beta_and_lin_sol_residual(const char* name, const int n_train, const i
     const arma::mat Basis_ntrain_nbasis_mat = gpflash_test::build_mean_model_basis_ref_mat(
             X_ndim_ntrain_mat, /*has_mean_model_constant=*/true, mean_model_degree_vec);
 
-    const arma::vec lin_sol_L_f_val_train_vec =
+    const arma::vec lin_sol_L_f_data_train_vec =
             gpflash::detail::solve_chol_forward_vec(one_case.L_mat_lower, f_val_train_vec);
     const arma::mat lin_sol_L_Basis_ntrain_nbasis_mat =
             gpflash::detail::solve_chol_forward_mat(one_case.L_mat_lower, Basis_ntrain_nbasis_mat);
     const arma::vec hp_beta_vec = gpflash::mean::detail::calc_mean_model_weights(
-                                          lin_sol_L_f_val_train_vec,
+                                          lin_sol_L_f_data_train_vec,
                                           lin_sol_L_Basis_ntrain_nbasis_mat,
                                           cond_max,
                                           gpflash::EigMaxUbMethod::Trace)
                                           .hp_beta_vec;
     const arma::vec lin_sol_L_residual_vec = gpflash::mean::detail::calc_lin_sol_L_residual_vec(
-            lin_sol_L_f_val_train_vec, lin_sol_L_Basis_ntrain_nbasis_mat, hp_beta_vec);
+            lin_sol_L_f_data_train_vec, lin_sol_L_Basis_ntrain_nbasis_mat, hp_beta_vec);
 
     const arma::mat Sigma_inv_mat = arma::inv_sympd(one_case.Sigma_mat);
     const arma::mat lin_sol_sigma_Basis_ntrain_nbasis_mat = Sigma_inv_mat * Basis_ntrain_nbasis_mat;
-    const arma::vec lin_sol_sigma_f_val_train_vec = Sigma_inv_mat * f_val_train_vec;
+    const arma::vec lin_sol_sigma_f_data_train_vec = Sigma_inv_mat * f_val_train_vec;
     const arma::vec hp_beta_ref_vec = gpflash_test::calc_hp_beta_ref_vec(
-            Basis_ntrain_nbasis_mat, lin_sol_sigma_Basis_ntrain_nbasis_mat, lin_sol_sigma_f_val_train_vec, cond_max);
+            Basis_ntrain_nbasis_mat, lin_sol_sigma_Basis_ntrain_nbasis_mat, lin_sol_sigma_f_data_train_vec, cond_max);
     const double hp_beta_err = rel_err(hp_beta_vec, hp_beta_ref_vec);
-    const arma::vec f_val_train_residual_ref_vec = f_val_train_vec - Basis_ntrain_nbasis_mat * hp_beta_ref_vec;
-    const arma::vec residual_ref_vec = arma::solve(arma::trimatl(one_case.L_mat_lower), f_val_train_residual_ref_vec);
+    const arma::vec f_data_train_residual_ref_vec = f_val_train_vec - Basis_ntrain_nbasis_mat * hp_beta_ref_vec;
+    const arma::vec residual_ref_vec = arma::solve(arma::trimatl(one_case.L_mat_lower), f_data_train_residual_ref_vec);
     const double residual_err = rel_err(lin_sol_L_residual_vec, residual_ref_vec);
 
     char detail[kDetailLen];
@@ -378,18 +378,18 @@ bool test_beta_and_lin_sol_residual(const char* name, const int n_train, const i
 // sum to that weight shrunk by the nugget.
 bool test_duplicate_basis_columns_split_weight(const char* name) {
     const int n_train = 6;
-    const arma::vec lin_sol_L_f_val_train_vec = make_points(n_train, 1);
+    const arma::vec lin_sol_L_f_data_train_vec = make_points(n_train, 1);
     const arma::vec lin_sol_L_basis_col_vec = make_points(n_train, 1) + 1.0;
     const arma::mat lin_sol_L_Basis_ntrain_nbasis_mat =
             arma::join_horiz(lin_sol_L_basis_col_vec, lin_sol_L_basis_col_vec);
-    const double hp_beta_single_ref = arma::dot(lin_sol_L_f_val_train_vec, lin_sol_L_basis_col_vec)
+    const double hp_beta_single_ref = arma::dot(lin_sol_L_f_data_train_vec, lin_sol_L_basis_col_vec)
             / arma::dot(lin_sol_L_basis_col_vec, lin_sol_L_basis_col_vec);
 
     bool raised = false;
     gpflash::mean::detail::MeanModelWeights mean_model_weights;
     try {
         mean_model_weights = gpflash::mean::detail::calc_mean_model_weights(
-                lin_sol_L_f_val_train_vec,
+                lin_sol_L_f_data_train_vec,
                 lin_sol_L_Basis_ntrain_nbasis_mat,
                 gpflash::COND_MAX_DEFAULT,
                 gpflash::EigMaxUbMethod::Trace);
@@ -420,13 +420,13 @@ bool test_duplicate_basis_columns_split_weight(const char* name) {
 // non-finite weight, on the one-weight division and on the preconditioned solve.
 bool test_underflowing_basis_rejected(const char* name) {
     const int n_train = 6;
-    const arma::vec lin_sol_L_f_val_train_vec = make_points(n_train, 1) + 1.0;
+    const arma::vec lin_sol_L_f_data_train_vec = make_points(n_train, 1) + 1.0;
     // Each entry squares to 1e-400, below the smallest subnormal double.
     const arma::vec lin_sol_L_tiny_basis_col_vec = 1e-200 * (make_points(n_train, 1) + 1.0);
     const auto raises_numerical_failure = [&](const arma::mat& lin_sol_L_Basis_ntrain_nbasis_mat) {
         try {
             gpflash::mean::detail::calc_mean_model_weights(
-                    lin_sol_L_f_val_train_vec,
+                    lin_sol_L_f_data_train_vec,
                     lin_sol_L_Basis_ntrain_nbasis_mat,
                     gpflash::COND_MAX_DEFAULT,
                     gpflash::EigMaxUbMethod::Trace);
@@ -438,7 +438,7 @@ bool test_underflowing_basis_rejected(const char* name) {
         return false;
     };
     const arma::mat lin_sol_L_two_col_Basis_mat =
-            arma::join_horiz(lin_sol_L_tiny_basis_col_vec, lin_sol_L_f_val_train_vec + 1.0);
+            arma::join_horiz(lin_sol_L_tiny_basis_col_vec, lin_sol_L_f_data_train_vec + 1.0);
     const bool one_weight_raised = raises_numerical_failure(lin_sol_L_tiny_basis_col_vec);
     const bool two_weights_raised = raises_numerical_failure(lin_sol_L_two_col_Basis_mat);
     char detail[kDetailLen];
@@ -452,7 +452,8 @@ bool test_underflowing_basis_rejected(const char* name) {
 }
 
 // make_reserved_chol_factor_in_buffer keeps the factor written through view_leading_entries, and it solves as the
-// original. Exact: the move copies doubles, and both solves are one BLAS call on the same values.
+// original. The factor is exact, since the move copies doubles. The solves agree to rounding: the reserved factor's
+// leading dimension is larger, and a BLAS may block a solve differently by it.
 bool test_factor_moves_into_reserve(const char* name, const int n_train, const int n_row_room) {
     const CholCase one_case = make_chol_case(n_train);
     const arma::uword n_row = static_cast<arma::uword>(n_train);
@@ -475,7 +476,8 @@ bool test_factor_moves_into_reserve(const char* name, const int n_train, const i
     arma::vec lin_sol_reference_vec = lin_sol_vec;
     gpflash::detail::solve_chol_forward_vec_inplace(chol_factor, lin_sol_vec);
     solve_chol_forward_vec_inplace(one_case.L_mat_lower, lin_sol_reference_vec);
-    const bool same_solve = arma::approx_equal(lin_sol_vec, lin_sol_reference_vec, "absdiff", 0.0);
+    const bool same_solve = arma::abs(lin_sol_vec - lin_sol_reference_vec).max()
+            <= gpflash_test::kTolExact * arma::abs(lin_sol_reference_vec).max();
 
     // Grown twice past the room, each copying the factor across unchanged.
     gpflash::detail::ReservedCholFactor grown_factor = chol_factor;

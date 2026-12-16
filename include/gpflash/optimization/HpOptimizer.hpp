@@ -42,7 +42,8 @@ namespace gpflash {
 namespace detail {
 
 // Every field, shape included, folded into one value the processes sharing a fit can compare. Not a cache key; it
-// only borrows the cache's hash.
+// only borrows the cache's hash. Unlike calc_posterior_input_hash, the gradient data fields are folded in whether or
+// not there is gradient data: no stored file compares against this value, so it need not equal an earlier release's.
 inline arma::u64 calc_training_data_hash(const TrainingData& train_data) {
     const arma::mat& X_mat = train_data.X_ndim_ntrain_mat;
     const arma::u64 n_dim = X_mat.n_rows;
@@ -54,9 +55,12 @@ inline arma::u64 calc_training_data_hash(const TrainingData& train_data) {
             train_data.f_val_train_vec.memptr(), train_data.f_val_train_vec.n_elem * sizeof(double), hash_val);
 
     hash_val = cache::detail::fnv1a_bytes(&train_data.sig2_f_val, sizeof(train_data.sig2_f_val), hash_val);
-
-    return cache::detail::fnv1a_bytes(
+    hash_val = cache::detail::fnv1a_bytes(
             train_data.sig2_f_val_vec.memptr(), train_data.sig2_f_val_vec.n_elem * sizeof(double), hash_val);
+
+    const arma::mat& f_grad_mat = train_data.f_grad_train_ndim_ntrain_mat;
+    hash_val = cache::detail::fnv1a_bytes(f_grad_mat.memptr(), f_grad_mat.n_elem * sizeof(double), hash_val);
+    return cache::detail::fnv1a_bytes(&train_data.sig2_f_grad, sizeof(train_data.sig2_f_grad), hash_val);
 }
 
 // The mean model degrees and their count in one value the processes sharing a fit can compare, as given rather than
@@ -238,16 +242,17 @@ inline MllOptzResult select_hp_with_max_mll(
 
         // 2. The region, with this kernel's seeding and its variances scaled by the residual variance the mean model
         // leaves in f_val_train. That variance is computed only when the bounds are scaled by it: its least-squares
-        // solve can raise, and calc_variance_scale ignores it otherwise.
+        // solve can raise, and calc_variance_scale ignores it otherwise. build_optz_region reads hp_sig2_f_grad's
+        // scale off the gradient data.
         double f_val_train_residual_var = 0.0;
         if (optz_opts.scale_variance_bounds_by_residual_var)
             f_val_train_residual_var = mean::detail::calc_least_squares_residual_var(
-                    optz_objective_ptr->Basis_ntrain_nbasis_mat(),
+                    detail::build_f_val_row_basis_mat(optz_objective_ptr->mll_train_inputs()),
                     train_data.f_val_train_vec,
                     optz_opts.model_options.has_mean_model_constant);
         optz_region = detail::build_optz_region(
                 train_data,
-                optz_objective_ptr->x_center_vec(),
+                optz_objective_ptr->mll_train_inputs().x_center_vec,
                 f_val_train_residual_var,
                 optz_opts,
                 kern_fun.calc_optz_seeding(train_data.X_ndim_ntrain_mat),

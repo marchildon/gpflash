@@ -11,11 +11,15 @@
  * build_kern_assembly runs step 1 itself, so it can read the squared norms off the Gram diagonal before step 3
  * replaces it. calc_kmat_lower runs all three, for the tests.
  *
+ * For a gradient-enhanced model, fill_kmat_with_f_grad_lower_tri does all of this in one function, since each pair's
+ * block is built from differences and not from a Gram cross term.
+ *
  * K comes out raw, with no nugget and no noise. A caller that goes on to factorize conditions it first.
  */
 #pragma once
 
 #include <armadillo>
+#include <cstddef>  // std::ptrdiff_t
 
 #include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, OMP constants
 #include "gpflash/kernels/KernelBase.hpp"            // kernel::KernelBase
@@ -70,6 +74,43 @@ inline arma::mat calc_gram_mat_lower(const arma::mat& Ydot_nfeature_ntrain_mat) 
     fill_inner_prod_self_lower_tri(Ydot_nfeature_ntrain_mat, Gram_mat_lower);
 
     return Gram_mat_lower;
+}
+
+// K for a gradient-enhanced model: one point column at a time, so the kernel forms each pair's block from its
+// one exponential. Where store_hp_grad_factors asks, the factors go to the strict upper triangle. Each thread's scratch
+// is allocated before the region opens, because an exception escaping an OpenMP block terminates.
+//
+// K_mat_lower, (n_row, n_row), lower with diag memory: IN: unread, OUT: K
+// K_mat_lower strict upper memory: IN: unread, OUT: the factors where stored, otherwise unwritten
+inline void fill_kmat_with_f_grad_lower_tri(
+        const kernel::KernelBase& kern_fun,
+        const arma::mat& Ydot_nfeature_ntrain_mat,
+        const arma::vec& hp_gamma_vec,
+        const double* hp_kern_extra_ptr,
+        const bool store_hp_grad_factors,
+        arma::mat& K_mat_lower) {
+    const int n_train = static_cast<int>(Ydot_nfeature_ntrain_mat.n_cols);
+    const int n_row = static_cast<int>(K_mat_lower.n_rows);
+    const int n_feature = static_cast<int>(Ydot_nfeature_ntrain_mat.n_rows);
+    const std::ptrdiff_t n_scratch = static_cast<std::ptrdiff_t>(n_train) * (n_feature + 3);  // the kernel's contract
+    const arma::mat Ydot_ntrain_nfeature_mat = Ydot_nfeature_ntrain_mat.t();
+
+    const int n_thread = (n_row >= PERF_OMP_MIN_N_POINT) ? GPFLASH_OMP_MAX_THREADS() : 1;
+    arma::vec scratch_thread_vec(static_cast<arma::uword>(n_thread * n_scratch), arma::fill::none);
+    double* scratch_thread_ptr = scratch_thread_vec.memptr();
+    double* buffer_ptr = K_mat_lower.memptr();
+
+#pragma omp parallel for schedule( \
+        dynamic, gpflash::PERF_OMP_POINT_COL_CHUNK) if (n_row >= gpflash::PERF_OMP_MIN_N_POINT) num_threads(n_thread)
+    for (int i_col = 0; i_col < n_train; ++i_col)
+        kern_fun.calc_kmat_point_column_with_f_grad_inplace(
+                Ydot_ntrain_nfeature_mat,
+                hp_gamma_vec,
+                i_col,
+                hp_kern_extra_ptr,
+                buffer_ptr,
+                scratch_thread_ptr + static_cast<std::ptrdiff_t>(GPFLASH_OMP_THREAD_NUM()) * n_scratch,
+                store_hp_grad_factors);
 }
 
 /**

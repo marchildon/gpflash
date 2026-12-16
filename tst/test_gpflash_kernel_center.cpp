@@ -172,6 +172,7 @@ arma::mat build_kmat_lower(const gpflash::kernel::KernelBase& kern_fun, const ar
             gpflash::ModelOptions().cond_max,
             gpflash::EigMaxUbMethod::Gershgorin,
             /*n_post_cond_obs_max=*/0,
+            /*has_f_grad=*/false,
             /*eval_grad=*/false,
             /*kern_diag_noise_vec=*/arma::vec());
     return arma::trimatl(kern_assembly.Buffer_mat);

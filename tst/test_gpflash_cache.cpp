@@ -18,9 +18,11 @@
 //  11) mean_only_roundtrip          a file saved without variance data reproduces the mean and its gradient
 //  12) mean_only_refuses_variance   both variance quantities and the joint posterior are refused, the mean is not
 //  13) load_mean_only_file         a load serves a file saved without variance data, refusing the variance
-//  14) save_refuses_foreign_destination  a non-cache or unreadable file at the destination survives; the save
+//  14) save_refuses_foreign_destination  a non-cache or unreadable file at the destination, or an HDF5 file that
+//                                  shares the header's name beside data of its own, survives; the save
 //                                  throws. A file at <path>.tmp survives a save
-//  15) verified_raises_on_stale_file  a file built from other inputs is reported, left intact, replaceable
+//  15) verified_raises_on_stale_file  a file built from other inputs is reported, left intact, replaceable; an invalid
+//                                  input is named as one
 //  16) model_info_survives_resave  a loaded posterior re-saves with the original fit's identity, not zeros
 //  17) bound_method_round_trip     non-default eig_max bound methods survive a save and a resave
 //  18) summary_reports_mean_model_constant  to_summary_string puts every field on its own line, the mean model
@@ -48,9 +50,11 @@
 //                                  model or Linear, is refused, since this build places that noise differently;
 //                                  noise-free, it loads
 //  28) concurrent_cache_calls      loads, peeks and a save on several threads at once give what serial calls give
-//  29) reserve_header_refusals     a corrupt reserve is refused: too large for BLAS, to allocate, or for an int
-//  30) noise_in_K_corr_as_built    a loaded posterior's has_noise_in_K_corr is its build's, with one noise value or
-//                                  one per point
+//  29) reserve_header_refusals     a corrupt reserve is refused: on a gradient-enhanced file, which no build writes,
+//                                  too large for BLAS, too large to allocate, or too large for an int
+//  30) noise_in_K_corr_as_built    a loaded posterior's has_noise_in_K_corr is its build's, gradient-enhanced or not
+//  31) changed_value_is_refused    a value changed after the save, in an array, the factor or the header, fails the
+//                                  content hash; without the hash, as before format 1.2, it loads
 //
 // Every stored array is derived from the fit, so the file carries an input hash. load_posterior skips that
 // check, for when the raw dataset is gone; load_posterior_verified makes it.
@@ -75,7 +79,8 @@ int main() {
 #include <dirent.h>        // opendir, to find a save's scratch files whatever their suffix
 #include <sys/resource.h>  // setrlimit, the file-size limit that fails a save part way through
 #include <sys/stat.h>      // chmod, for an unreadable destination
-#include <unistd.h>        // geteuid: root reads a file of any mode
+#include <sys/wait.h>      // waitpid, for the failed save's child process
+#include <unistd.h>        // geteuid: root reads a file of any mode; fork, _exit
 #include <csignal>         // SIGXFSZ, which the limit would otherwise raise
 #endif
 
@@ -947,16 +952,30 @@ bool test_save_refuses_foreign_destination() {
     gpf_fs::remove(sibling_path);
     gpf_fs::remove(path);
 
-    const bool pass = refused && intact && unreadable_refused && sibling_kept;
+    // An HDF5 file of the caller's that shares the cache's header name, beside data of its own, is foreign too. The
+    // header's name alone once let a save replace it, and the caller's data with it.
+    const arma::vec callers_data_vec{1.0, 2.0, 3.0};
+    arma::u64_vec(3, arma::fill::ones).save(arma::hdf5_name(path, "header_u64"), arma::hdf5_binary);
+    callers_data_vec.save(arma::hdf5_name(path, "callers_data", arma::hdf5_opts::append), arma::hdf5_binary);
+    const bool shared_name_refused = throws_naming("save_precompute", [&] { posterior.save_precompute(path); });
+    arma::vec reread_vec;
+    const bool shared_name_intact = reread_vec.load(arma::hdf5_name(path, "callers_data"), arma::hdf5_binary)
+            && arma::approx_equal(reread_vec, callers_data_vec, "absdiff", 0.0);
+    gpf_fs::remove(path);
+
+    const bool pass =
+            refused && intact && unreadable_refused && sibling_kept && shared_name_refused && shared_name_intact;
     char detail[gpflash_test::kDetailLen];
     std::snprintf(
             detail,
             sizeof(detail),
-            "refused %d  intact %d  unreadable_refused %d  sibling_kept %d",
+            "refused %d  intact %d  unreadable_refused %d  sibling_kept %d  shared_name refused %d intact %d",
             refused ? 1 : 0,
             intact ? 1 : 0,
             unreadable_refused ? 1 : 0,
-            sibling_kept ? 1 : 0);
+            sibling_kept ? 1 : 0,
+            shared_name_refused ? 1 : 0,
+            shared_name_intact ? 1 : 0);
     report("save_refuses_foreign_destination", pass, detail);
 
     return pass;
@@ -968,9 +987,22 @@ bool test_save_refuses_foreign_destination() {
 // file lets the header arrays through and fails a later array's write; one just short of the full file lets every
 // write through and fails only a close, which Armadillo does not report. Skipped on Windows, which has no such limit,
 // and on HDF5 1.10 (GPFLASH_HDF5_CLOSES_AFTER_FAILED_WRITE).
+//
+// The saves run in a child process that ends by _exit, which skips HDF5's shutdown. The failed writes leave HDF5
+// holding memory it cannot free, which its shutdown reports: HDF5 1.14.0 to 1.14.3 by an error that recurses until the
+// stack overflows (CVE-2024-32609), later versions by printing "infinite loop closing library". This process's HDF5
+// never sees the failures, so it shuts down cleanly on any version. The child returns its checks as its exit code.
 #if !defined(_WIN32) && GPFLASH_HDF5_CLOSES_AFTER_FAILED_WRITE
-bool test_failed_save_removes_scratch_file() {
-    const GpPosterior posterior = make_fitted_posterior();
+struct FailedSaveChecks {
+    bool raised = false;
+    bool scratch_removed = false;
+    bool destination_absent = false;
+    bool files_closed = false;
+    bool caller_file_kept = false;
+};
+
+// The failed saves themselves, run in the child.
+static FailedSaveChecks run_failed_saves(const GpPosterior& posterior) {
     const std::string path = "test_cache_failed_save.h5";
     const std::string temp_prefix = path + ".tmp";  // the scratch file's name, before its random suffix
     gpf_fs::remove(path);
@@ -980,37 +1012,67 @@ bool test_failed_save_removes_scratch_file() {
     // Before the size limit, so the limit does not fail its create.
     const std::string caller_path = "test_cache_failed_save_caller.h5";
     const hid_t caller_file_id = H5Fcreate(caller_path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+    // Counted against those already there, so a scratch file an interrupted earlier run left does not fail this one.
+    const int n_scratch_before = gpf_fs::count_with_prefix(temp_prefix);
 
     // Ignored, so a write past the limit fails with EFBIG instead of ending the process.
-    const auto previous_handler = std::signal(SIGXFSZ, SIG_IGN);
+    std::signal(SIGXFSZ, SIG_IGN);
     rlimit original_limit;
     getrlimit(RLIMIT_FSIZE, &original_limit);
-    bool raised = true;
-    bool scratch_removed = true;
-    bool destination_absent = true;
+    FailedSaveChecks checks;
+    checks.raised = checks.scratch_removed = checks.destination_absent = true;
     for (const std::streamsize file_size_limit : {full_file_size / 2, full_file_size - 100}) {
         rlimit short_file_limit = original_limit;
         short_file_limit.rlim_cur = static_cast<rlim_t>(file_size_limit);
         setrlimit(RLIMIT_FSIZE, &short_file_limit);
-        raised = raised && throws_naming("save_precompute", [&] { posterior.save_precompute(path); });
+        checks.raised = checks.raised && throws_naming("save_precompute", [&] { posterior.save_precompute(path); });
         setrlimit(RLIMIT_FSIZE, &original_limit);
-        scratch_removed = scratch_removed && gpf_fs::count_with_prefix(temp_prefix) == 0;
-        destination_absent = destination_absent && !std::ifstream(path).good();
+        checks.scratch_removed = checks.scratch_removed && gpf_fs::count_with_prefix(temp_prefix) == n_scratch_before;
+        checks.destination_absent = checks.destination_absent && !std::ifstream(path).good();
     }
-    std::signal(SIGXFSZ, previous_handler);
 
-    const bool caller_file_kept = caller_file_id >= 0 && H5Iis_valid(caller_file_id) > 0;
-    const bool files_closed = H5Fget_obj_count(H5F_OBJ_ALL, H5F_OBJ_FILE) == 1;  // the caller's alone
-    if (caller_file_kept) H5Fclose(caller_file_id);
+    checks.caller_file_kept = caller_file_id >= 0 && H5Iis_valid(caller_file_id) > 0;
+    checks.files_closed = H5Fget_obj_count(H5F_OBJ_ALL, H5F_OBJ_FILE) == 1;  // the caller's alone
+    if (checks.caller_file_kept) H5Fclose(caller_file_id);
     gpf_fs::remove(caller_path);
     gpf_fs::remove(path);
+    return checks;
+}
 
-    const bool pass = raised && scratch_removed && destination_absent && files_closed && caller_file_kept;
+bool test_failed_save_removes_scratch_file() {
+    const GpPosterior posterior = make_fitted_posterior();
+    std::fflush(nullptr);  // so the child, which shares the buffers, writes nothing this process has not
+    const pid_t child_pid = fork();
+    if (child_pid == 0) {
+        int exit_code = 0;
+        try {
+            const FailedSaveChecks checks = run_failed_saves(posterior);
+            exit_code = (checks.raised ? 1 : 0) | (checks.scratch_removed ? 2 : 0) | (checks.destination_absent ? 4 : 0)
+                    | (checks.files_closed ? 8 : 0) | (checks.caller_file_kept ? 16 : 0);
+        } catch (...) {
+            exit_code = 0;
+        }
+        _exit(exit_code);
+    }
+    int child_status = 0;
+    const bool child_exited =
+            child_pid > 0 && waitpid(child_pid, &child_status, 0) == child_pid && WIFEXITED(child_status);
+    const int exit_code = child_exited ? WEXITSTATUS(child_status) : 0;
+    const bool raised = (exit_code & 1) != 0;
+    const bool scratch_removed = (exit_code & 2) != 0;
+    const bool destination_absent = (exit_code & 4) != 0;
+    const bool files_closed = (exit_code & 8) != 0;
+    const bool caller_file_kept = (exit_code & 16) != 0;
+
+    const bool pass =
+            child_exited && raised && scratch_removed && destination_absent && files_closed && caller_file_kept;
     char detail[gpflash_test::kDetailLen];
     std::snprintf(
             detail,
             sizeof(detail),
-            "raised %d  scratch_removed %d  destination_absent %d  files_closed %d  caller_file_kept %d",
+            "child_exited %d  raised %d  scratch_removed %d  destination_absent %d  files_closed %d  caller_file_kept "
+            "%d",
+            child_exited ? 1 : 0,
             raised ? 1 : 0,
             scratch_removed ? 1 : 0,
             destination_absent ? 1 : 0,
@@ -1052,23 +1114,32 @@ bool test_verified_raises_on_stale_file() {
     });
     const bool file_intact = gpf_fs::file_size(path) > 0;
 
+    // An invalid input is named as that, as make_posterior names it, not reported as a file built from other inputs.
+    HpVal unset_sig2_k_hp_val = fit_inputs.hp_val_struct;
+    unset_sig2_k_hp_val.hp_sig2_k = -1.0;
+    const std::string invalid_input_message = calc_error_message(
+            [&] { load_posterior_verified(path, fit_inputs.train_data, unset_sig2_k_hp_val, fit_inputs.model_opts); });
+    const bool invalid_input_named = invalid_input_message.find("HpVal::hp_sig2_k") != std::string::npos;
+
     // A save replaces it, and the replacement answers to the inputs that wrote it.
     make_posterior(changed.train_data, changed.hp_val_struct, changed.model_opts).save_precompute(path);
     const bool replacement_loads = !throws(
             [&] { load_posterior_verified(path, changed.train_data, changed.hp_val_struct, changed.model_opts); });
     gpf_fs::remove(path);
 
-    const bool pass = file_written && hit_is_silent && kernel_kept && stale_raises && file_intact && replacement_loads;
+    const bool pass = file_written && hit_is_silent && kernel_kept && stale_raises && file_intact && invalid_input_named
+            && replacement_loads;
     char detail[gpflash_test::kDetailLen];
     std::snprintf(
             detail,
             sizeof(detail),
-            "written %d  hit_silent %d  kernel_kept %d  stale_raises %d  intact %d  replaced %d",
+            "written %d  hit_silent %d  kernel_kept %d  stale_raises %d  intact %d  invalid_named %d  replaced %d",
             file_written ? 1 : 0,
             hit_is_silent ? 1 : 0,
             kernel_kept ? 1 : 0,
             stale_raises ? 1 : 0,
             file_intact ? 1 : 0,
+            invalid_input_named ? 1 : 0,
             replacement_loads ? 1 : 0);
     report("verified_raises_on_stale_file", pass, detail);
 
@@ -1166,8 +1237,8 @@ bool test_bound_method_round_trip() {
 }
 
 // -----------------------------------------------------------------------
-// Test 18: the summary puts every field on its own labelled line, with the variance data and mean model constant
-// lines in both states and the symmetry line for each kind.
+// Test 18: the summary puts every field on its own labelled line, with the variance data, mean model constant and
+// gradient data lines in both states and the symmetry line for each kind.
 bool test_summary_reports_mean_model_constant() {
     cache::CacheInfo cache_info;
     // The summary names the kernel and both bound methods.
@@ -1186,12 +1257,16 @@ bool test_summary_reports_mean_model_constant() {
     cache_info.post_model_info.sig2_f_val = 0.25;
     cache_info.post_model_info.cond_max = 1e6;
     cache_info.post_model_info.input_hash = 0xabc;
-    // The two yes/no lines in opposite states in each summary, so one flag printed from the other shows.
+    // The yes/no lines in opposite states in each summary, so one flag printed from the other shows; the gradient
+    // line carries the gradient noise only where there is gradient data.
     cache_info.has_variance_data = false;
     cache_info.has_mean_model_constant = true;
+    cache_info.has_f_grad = false;
     const std::string constant_summary_str = cache::to_summary_string(cache_info);
     cache_info.has_variance_data = true;
     cache_info.has_mean_model_constant = false;
+    cache_info.has_f_grad = true;
+    cache_info.post_model_info.sig2_f_grad = 0.5;
     const std::string zero_summary_str = cache::to_summary_string(cache_info);
     // The block PosteriorModelInfo contributes: the kernel and the two bound methods, set to different values above
     // so a swap of the two method lines shows.
@@ -1219,6 +1294,8 @@ bool test_summary_reports_mean_model_constant() {
                     != std::string::npos;
     const bool mean_model_constant_ok = constant_summary_str.find("  mean model constant yes\n") != std::string::npos
             && zero_summary_str.find("  mean model constant no\n") != std::string::npos;
+    const bool f_grad_ok = constant_summary_str.find("  gradient data       no\n") != std::string::npos
+            && zero_summary_str.find("  gradient data       yes, noise variance 0.5\n") != std::string::npos;
 
     // The symmetry line names the kind the file records.
     cache_info.symmetry_kind = cache::SymmetryKind::Even;
@@ -1232,18 +1309,19 @@ bool test_summary_reports_mean_model_constant() {
             && none_summary_str.find("  symmetry            none\n") != std::string::npos;
 
     const bool pass = mean_model_constant_ok && model_block_ok && shape_ok && version_ok && signal_variance_ok
-            && variance_data_ok && symmetry_named;
+            && variance_data_ok && f_grad_ok && symmetry_named;
     char detail[gpflash_test::kDetailLen];
     std::snprintf(
             detail,
             sizeof(detail),
-            "constant %d  model %d  shape %d  version %d  sig2_k %d  variance_data %d  symmetry %d",
+            "constant %d  model %d  shape %d  version %d  sig2_k %d  variance_data %d  f_grad %d  symmetry %d",
             mean_model_constant_ok ? 1 : 0,
             model_block_ok ? 1 : 0,
             shape_ok ? 1 : 0,
             version_ok ? 1 : 0,
             signal_variance_ok ? 1 : 0,
             variance_data_ok ? 1 : 0,
+            f_grad_ok ? 1 : 0,
             symmetry_named ? 1 : 0);
     report("summary_reports_mean_model_constant", pass, detail);
     return pass;
@@ -1306,6 +1384,9 @@ bool is_header_slot_layout_pinned(const HeaderFlagCase& flag_case) {
             static_cast<arma::u64>(flag_case.mean_model_eig_max_ub_method);
     integer_header_vec(cache::slot_symmetry_kind) = static_cast<arma::u64>(cache::SymmetryKind::Odd);
     integer_header_vec(cache::slot_n_post_cond_obs_max) = 3;
+    integer_header_vec(cache::slot_has_f_grad) = 1;
+    integer_header_vec(cache::slot_is_sig2_f_val_estimated) = 1;
+    integer_header_vec(cache::slot_is_sig2_f_grad_estimated) = 1;
     arma::vec real_header_vec(cache::n_cache_real_slots, arma::fill::zeros);
     real_header_vec(cache::slot_hp_sig2_k) = 2.7;
     real_header_vec(cache::slot_mll) = -1.0;
@@ -1313,6 +1394,7 @@ bool is_header_slot_layout_pinned(const HeaderFlagCase& flag_case) {
     real_header_vec(cache::slot_cond_max) = 1e10;
     real_header_vec(cache::slot_kmat_eta) = 3e-9;
     real_header_vec(cache::slot_mean_model_eta) = 4e-11;
+    real_header_vec(cache::slot_sig2_f_grad) = 0.021;
     cd::save_array(path, cd::header_u64_name, integer_header_vec, "test");
     cd::save_array(path, cd::header_real_name, real_header_vec, "test");
     cd::save_string(path, cd::note_name, "layout", "test");
@@ -1333,8 +1415,39 @@ bool is_header_slot_layout_pinned(const HeaderFlagCase& flag_case) {
             && post_model_info.mean_model_eig_max_ub_method == flag_case.mean_model_eig_max_ub_method
             && cache_info.symmetry_kind == cache::SymmetryKind::Odd && cache_info.hp_sig2_k == 2.7
             && post_model_info.mll == -1.0 && post_model_info.sig2_f_val == 0.013 && post_model_info.cond_max == 1e10
-            && post_model_info.kmat_eta == 3e-9 && post_model_info.mean_model_eta == 4e-11
-            && post_model_info.n_post_cond_obs_max == 3 && cache_info.note == "layout";
+            && post_model_info.kmat_eta == 3e-9 && post_model_info.mean_model_eta == 4e-11 && cache_info.has_f_grad
+            && post_model_info.sig2_f_grad == 0.021 && post_model_info.n_post_cond_obs_max == 3
+            && post_model_info.is_sig2_f_val_estimated && post_model_info.is_sig2_f_grad_estimated
+            && cache_info.note == "layout";
+}
+
+// A 1.0 header, which ends before the slots 1.1 and 1.2 appended, reads as a gradient-free model with no gradient
+// noise and no nuggets.
+bool is_version_1_0_header_read_as_gradient_free() {
+    namespace cd = cache::detail;
+    const std::string path = "test_cache_header_version_1_0.h5";
+    gpf_fs::remove(path);
+    const cache::CacheHeaderLengths& header_lengths = cache::cache_header_lengths_by_minor_version[0];
+    arma::u64_vec integer_header_vec(header_lengths.n_integer_slots, arma::fill::zeros);
+    integer_header_vec(cache::slot_format_version) = 1;
+    integer_header_vec(cache::slot_kernel_id) = static_cast<arma::u64>(gpflash::kernel::KernelId::SqExp);
+    integer_header_vec(cache::slot_n_dim) = 2;
+    integer_header_vec(cache::slot_n_train) = 5;
+    integer_header_vec(cache::slot_n_feature) = 2;
+    arma::vec real_header_vec(header_lengths.n_real_slots, arma::fill::zeros);
+    real_header_vec(cache::slot_hp_sig2_k) = 1.0;
+    real_header_vec(cache::slot_cond_max) = 1e10;
+    cd::save_array(path, cd::header_u64_name, integer_header_vec, "test");
+    cd::save_array(path, cd::header_real_name, real_header_vec, "test");
+    cd::save_string(path, cd::note_name, "", "test");
+
+    const cache::CacheInfo cache_info = cd::load_cache_info(path, "test");
+    gpf_fs::remove(path);
+    return cache_info.format_version == 1 && cache_info.format_minor_version == 0 && !cache_info.has_f_grad
+            && cache_info.post_model_info.sig2_f_grad == 0.0 && cache_info.post_model_info.kmat_eta == 0.0
+            && cache_info.post_model_info.mean_model_eta == 0.0 && cache_info.post_model_info.n_post_cond_obs_max == 0
+            && !cache_info.post_model_info.is_sig2_f_val_estimated
+            && !cache_info.post_model_info.is_sig2_f_grad_estimated && cache_info.n_train == 5;
 }
 
 bool test_header_slot_layout_is_pinned() {
@@ -1366,15 +1479,19 @@ bool test_header_slot_layout_is_pinned() {
             && cache::slot_mean_model_eig_max_ub_method == 13 && cache::slot_symmetry_kind == 14
             && cache::slot_format_minor_version == 15 && cache::slot_has_sig2_f_val_vec == 16
             && cache::slot_n_post_cond_obs_max == 17 && cache::slot_has_mean_model_var_data == 18
-            && cache::n_cache_integer_slots == 19;
+            && cache::slot_has_f_grad == 19 && cache::slot_is_sig2_f_val_estimated == 20
+            && cache::slot_is_sig2_f_grad_estimated == 21 && cache::slot_content_hash == 22
+            && cache::n_cache_integer_slots == 23;
     const bool is_real_layout_pinned = cache::slot_hp_sig2_k == 0 && cache::slot_mll == 1 && cache::slot_sig2_f_val == 2
             && cache::slot_cond_max == 3 && cache::slot_kmat_eta == 4 && cache::slot_mean_model_eta == 5
-            && cache::n_cache_real_slots == 6;
+            && cache::slot_sig2_f_grad == 6 && cache::n_cache_real_slots == 7;
     // Each minor version's header lengths, fixed because files of that version exist.
     const bool is_header_lengths_pinned = cache::cache_header_lengths_by_minor_version[0].n_integer_slots == 15
             && cache::cache_header_lengths_by_minor_version[0].n_real_slots == 4
             && cache::cache_header_lengths_by_minor_version[1].n_integer_slots == 19
-            && cache::cache_header_lengths_by_minor_version[1].n_real_slots == 6;
+            && cache::cache_header_lengths_by_minor_version[1].n_real_slots == 6
+            && cache::cache_header_lengths_by_minor_version[2].n_integer_slots == 23
+            && cache::cache_header_lengths_by_minor_version[2].n_real_slots == 7;
     const bool is_header_name_pinned = std::string(cd::header_u64_name) == "header_u64";
 
     // Across the three headers, with format_version 1 in each: format_version 111, has_variance_data 100,
@@ -1402,21 +1519,24 @@ bool test_header_slot_layout_is_pinned() {
         if (!is_case_pinned && idx_first_bad_case < 0) idx_first_bad_case = idx_case;
     }
 
+    const bool is_version_1_0_read = is_version_1_0_header_read_as_gradient_free();
+
     const bool pass = is_every_slot_visited_once && is_integer_layout_pinned && is_real_layout_pinned
-            && is_header_lengths_pinned && is_header_name_pinned && idx_first_bad_case < 0;
+            && is_header_lengths_pinned && is_header_name_pinned && idx_first_bad_case < 0 && is_version_1_0_read;
     char detail[gpflash_test::kDetailLen];
     std::snprintf(
             detail,
             sizeof(detail),
-            "every_slot_visited_once=%d integer_layout=%d real_layout=%d header_lengths=%d header_name=%d n_case=%d "
-            "first_bad_case=%d",
+            "slots_visited_once=%d integer=%d real=%d header_lengths=%d header_name=%d n_case=%d "
+            "first_bad_case=%d version_1_0_read=%d",
             static_cast<int>(is_every_slot_visited_once),
             static_cast<int>(is_integer_layout_pinned),
             static_cast<int>(is_real_layout_pinned),
             static_cast<int>(is_header_lengths_pinned),
             static_cast<int>(is_header_name_pinned),
             n_case,
-            idx_first_bad_case);
+            idx_first_bad_case,
+            static_cast<int>(is_version_1_0_read));
     report("header_slot_layout_is_pinned", pass, detail);
     return pass;
 }
@@ -1703,7 +1823,8 @@ bool test_lower_minor_version_loads() {
                            obs_data.X_ndim_ntrain_mat, arma::vec(2, arma::fill::zeros));
                });
 
-    // One slot short of the current format, whose minor version it states.
+    // One slot short of the current format, whose minor version it states; the real header back at its length.
+    real_header_vec.save(arma::hdf5_name(path, cd::header_real_name, arma::hdf5_opts::replace), arma::hdf5_binary);
     const arma::u64_vec header_short_vec = integer_header_vec.head(cache::n_cache_integer_slots - 1);
     header_short_vec.save(arma::hdf5_name(path, cd::header_u64_name, arma::hdf5_opts::replace), arma::hdf5_binary);
     const std::string current_format_name = "of format " + std::to_string(cache::cache_format_version) + "."
@@ -1853,11 +1974,34 @@ bool test_concurrent_cache_calls() {
     return pass;
 }
 
-// Training data with known noise per point at make_fit_inputs' points.
-TrainingData make_noise_per_point_train_data(const FitInputs& fit_inputs) {
+// A gradient-free file whose header claims gradient data is refused: its arrays do not have that model's n_row rows.
+bool test_gradient_flag_on_gradient_free_file_is_refused() {
+    namespace cd = cache::detail;
+    const FitInputs fit_inputs = make_fit_inputs();
+    const GpPosterior posterior =
+            make_posterior(fit_inputs.train_data, fit_inputs.hp_val_struct, fit_inputs.model_opts);
+    const std::string path = "test_cache_gradient_flag.h5";
+    posterior.save_precompute(path);
+
+    arma::u64_vec integer_header_vec;
+    integer_header_vec.load(arma::hdf5_name(path, cd::header_u64_name), arma::hdf5_binary);
+    integer_header_vec(cache::slot_has_f_grad) = 1;
+    integer_header_vec.save(arma::hdf5_name(path, cd::header_u64_name, arma::hdf5_opts::replace), arma::hdf5_binary);
+
+    const bool is_refused = gpflash_test::rejects([&] { gpflash::load_posterior(path); });
+    gpf_fs::remove(path);
+
+    report("gradient_flag_on_gradient_free_file_is_refused", is_refused);
+    return is_refused;
+}
+
+// Training data with gradients at make_fit_inputs' points, with gradient noise sig2_f_grad.
+TrainingData make_gradient_train_data(const FitInputs& fit_inputs, const double sig2_f_grad) {
+    std::mt19937_64 rng(43);
     TrainingData train_data = fit_inputs.train_data;
-    train_data.sig2_f_val = 0.0;
-    train_data.sig2_f_val_vec = arma::linspace(0.01, 0.02, train_data.f_val_train_vec.n_elem);
+    train_data.f_grad_train_ndim_ntrain_mat =
+            draw_uniform_mat(rng, train_data.X_ndim_ntrain_mat.n_rows, train_data.X_ndim_ntrain_mat.n_cols, -1.0, 1.0);
+    train_data.sig2_f_grad = sig2_f_grad;
     return train_data;
 }
 
@@ -1879,25 +2023,49 @@ bool is_reserve_header_refused(
     return is_refused;
 }
 
-// A corrupt reserve is refused: one too large for BLAS to index, one BLAS can index but too large to allocate, and one
-// past an int, which must not wrap to a small count.
+// A corrupt reserve is refused: one on a gradient-enhanced file, which no build writes, one too large for BLAS to
+// index, one BLAS can index but too large to allocate, and one past an int, which must not wrap to a small count.
 bool test_reserve_header_refusals() {
+    const FitInputs fit_inputs = make_fit_inputs();
+    const GpPosterior gradient_posterior =
+            make_posterior(make_gradient_train_data(fit_inputs, 0.02), fit_inputs.hp_val_struct, fit_inputs.model_opts);
+    const bool is_gradient_reserve_refused = is_reserve_header_refused(gradient_posterior, 2);
     const GpPosterior posterior = make_fitted_posterior();
     const bool is_blas_reserve_refused = is_reserve_header_refused(posterior, (arma::u64(1) << 31) - 1);
     const bool is_alloc_reserve_refused = is_reserve_header_refused(posterior, arma::u64(2000000000));
     const bool is_wrapped_reserve_refused =
             is_reserve_header_refused(posterior, arma::u64(1) << 32, /*is_header_range_refusal=*/true);
+    char detail[96];
+    std::snprintf(
+            detail,
+            sizeof(detail),
+            "gradient-enhanced %d  blas %d  alloc %d  wrapped %d",
+            static_cast<int>(is_gradient_reserve_refused),
+            static_cast<int>(is_blas_reserve_refused),
+            static_cast<int>(is_alloc_reserve_refused),
+            static_cast<int>(is_wrapped_reserve_refused));
     return report(
             "reserve_header_refusals",
-            is_blas_reserve_refused && is_alloc_reserve_refused && is_wrapped_reserve_refused);
+            is_gradient_reserve_refused && is_blas_reserve_refused && is_alloc_reserve_refused
+                    && is_wrapped_reserve_refused,
+            detail);
 }
 
 // A load sets has_noise_in_K_corr, which conditioning reads, as the build did.
 bool test_noise_in_K_corr_as_built() {
     const FitInputs fit_inputs = make_fit_inputs();
     const kernel::KernelBase& kern_fun = kernel::kernel_by_id(fit_inputs.model_opts.kernel_id);
-    // One noise value on a unit diagonal, and per-point noise.
-    const TrainingData train_data_cases[] = {fit_inputs.train_data, make_noise_per_point_train_data(fit_inputs)};
+    TrainingData noise_per_point_data = fit_inputs.train_data;
+    noise_per_point_data.sig2_f_val = 0.0;
+    noise_per_point_data.sig2_f_val_vec = arma::linspace(0.01, 0.02, noise_per_point_data.f_val_train_vec.n_elem);
+    TrainingData noise_free_gradient_data = make_gradient_train_data(fit_inputs, 0.0);
+    noise_free_gradient_data.sig2_f_val = 0.0;
+    // One noise value on a unit diagonal, per-point noise, and gradient-enhanced noisy and noise-free.
+    const TrainingData train_data_cases[] = {
+            fit_inputs.train_data,
+            noise_per_point_data,
+            make_gradient_train_data(fit_inputs, 0.02),
+            noise_free_gradient_data};
     const std::string path = "test_cache_noise_in_K_corr.h5";
     bool pass = true;
     int n_flag_set = 0;
@@ -1912,8 +2080,74 @@ bool test_noise_in_K_corr_as_built() {
                         == built_contents.post_precompute.has_noise_in_K_corr;
         n_flag_set += built_contents.post_precompute.has_noise_in_K_corr ? 1 : 0;
     }
-    // Set for the per-point case alone, so both values are compared.
-    return report("noise_in_K_corr_as_built", pass && n_flag_set == 1);
+    // Set for the per-point and the noisy gradient-enhanced cases alone, so both values are compared.
+    return report("noise_in_K_corr_as_built", pass && n_flag_set == 2);
+}
+
+// A value changed after the save, finite and of the right shape so every other check passes, is refused by the content
+// hash: in a named array, in the packed factor and in the header. With the hash slot cleared, as in a file before 1.2,
+// the same edit loads unchecked.
+bool test_changed_value_is_refused() {
+    namespace cd = cache::detail;
+    const std::string path = "test_cache_changed_value.h5";
+    const GpPosterior posterior = make_fitted_posterior();
+    const auto edit_and_load = [&](const auto& edit) {
+        gpf_fs::remove(path);
+        posterior.save_precompute(path, "note");
+        edit();
+        const std::string message = calc_error_message([&path] { load_posterior(path); });
+        gpf_fs::remove(path);
+        return message;
+    };
+    const auto scale_array = [&path](const char* array_name) {
+        arma::vec data_vec;
+        data_vec.load(arma::hdf5_name(path, array_name), arma::hdf5_binary);
+        data_vec *= 1.5;
+        data_vec.save(arma::hdf5_name(path, array_name, arma::hdf5_opts::replace), arma::hdf5_binary);
+    };
+    const auto is_hash_refusal = [](const std::string& message) {
+        return message.find("does not hold what was saved") != std::string::npos;
+    };
+
+    const bool is_saved_with_hash = [&] {
+        gpf_fs::remove(path);
+        posterior.save_precompute(path);
+        const bool has_hash = cache::peek_info(path).content_hash != 0;
+        gpf_fs::remove(path);
+        return has_hash;
+    }();
+    const bool is_array_refused = is_hash_refusal(edit_and_load([&] { scale_array("lin_sol_sigma_residual_vec"); }));
+    const bool is_factor_refused = is_hash_refusal(edit_and_load([&] { scale_array(cd::L_Sigma_packed_name); }));
+    const bool is_header_refused = is_hash_refusal(edit_and_load([&] {
+        arma::vec real_header_vec;
+        real_header_vec.load(arma::hdf5_name(path, cd::header_real_name), arma::hdf5_binary);
+        real_header_vec(cache::slot_mll) += 1.0;
+        real_header_vec.save(arma::hdf5_name(path, cd::header_real_name, arma::hdf5_opts::replace), arma::hdf5_binary);
+    }));
+    const bool is_unhashed_loaded =
+            edit_and_load([&] {
+                scale_array("lin_sol_sigma_residual_vec");
+                arma::u64_vec integer_header_vec;
+                integer_header_vec.load(arma::hdf5_name(path, cd::header_u64_name), arma::hdf5_binary);
+                integer_header_vec(cache::slot_content_hash) = 0;
+                integer_header_vec.save(
+                        arma::hdf5_name(path, cd::header_u64_name, arma::hdf5_opts::replace), arma::hdf5_binary);
+            }).empty();
+
+    char detail[gpflash_test::kDetailLen];
+    std::snprintf(
+            detail,
+            sizeof(detail),
+            "hashed %d  array %d  factor %d  header %d  unhashed loads %d",
+            static_cast<int>(is_saved_with_hash),
+            static_cast<int>(is_array_refused),
+            static_cast<int>(is_factor_refused),
+            static_cast<int>(is_header_refused),
+            static_cast<int>(is_unhashed_loaded));
+    return report(
+            "changed_value_is_refused",
+            is_saved_with_hash && is_array_refused && is_factor_refused && is_header_refused && is_unhashed_loaded,
+            detail);
 }
 
 }  // namespace
@@ -1961,8 +2195,10 @@ int main() {
     ok &= test_minor_version_0_noise_placement("minor_version_0_noise_placement/symmetry", /*has_mirror=*/true);
     ok &= test_minor_version_0_noise_placement("minor_version_0_noise_placement/linear", /*has_mirror=*/false);
     ok &= test_concurrent_cache_calls();
+    ok &= test_gradient_flag_on_gradient_free_file_is_refused();
     ok &= test_reserve_header_refusals();
     ok &= test_noise_in_K_corr_as_built();
+    ok &= test_changed_value_is_refused();
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
 
     return ok ? 0 : 1;

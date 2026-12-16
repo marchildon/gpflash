@@ -33,7 +33,7 @@ namespace detail {
 
 // Two counts, which are not the same: how many processes the fit is spread over, which is the context's, and how
 // many of them optimize, which is this one. max_parallel_ind_optz caps the workers only: every process still reaches
-// every collective, the ones past the cap with zeros to contribute, and holds its own (n_train, n_train) buffer.
+// every collective, the ones past the cap with zeros to contribute, and holds its own (n_row, n_row) buffer.
 inline int calc_n_optz_process(
         const OptzOptions& optz_opts, const ParallelContext& parallel_context, const int n_ind_optz) {
     return std::min(std::min(parallel_context.n_process(), optz_opts.max_parallel_ind_optz), n_ind_optz);

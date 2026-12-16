@@ -49,7 +49,8 @@ bool test_mll_hp_gamma_grad_vs_fd(
     const double hp_sig2_k = is_noise_free ? 1.0 : 2.3;
 
     // The checked entry point takes structs, and only hp_gamma varies below, so gather the rest once.
-    const gpflash::TrainingData train_data = gpflash::TrainingData{X_ndim_ntrain_mat, f_val_train_vec, sig2_f_val};
+    const gpflash::TrainingData train_data =
+            gpflash_test::make_train_data(X_ndim_ntrain_mat, f_val_train_vec, sig2_f_val);
     gpflash::ModelOptions model_opts;
     model_opts.cond_max = 1.0e4;
     model_opts.kmat_eig_max_ub_method = kmat_eig_max_ub_method;

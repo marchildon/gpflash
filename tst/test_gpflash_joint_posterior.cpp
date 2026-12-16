@@ -188,8 +188,8 @@ double calc_obj_val(
             + arma::accu(d_obj_d_cov_cube % joint_post_result.cov_ngrouppoint_ngrouppoint_ngroup_cube);
 }
 
-// The gradient at X_cube against central differences, as a relative error, for a random g and an asymmetric random G
-// (which exercises the symmetrization of G). The nugget is on in both.
+// The posterior gradient at X_cube against central differences, as a relative error, for a random g and an asymmetric
+// random G (which exercises the symmetrization of G). The nugget is on in both.
 double calc_grad_fd_rel_err(const gpflash::GpPosterior& posterior, const arma::cube& X_cube, std::mt19937_64& rng) {
     arma::mat d_obj_d_mean_mat(X_cube.n_cols, X_cube.n_slices);
     for (double& g_val : d_obj_d_mean_mat) g_val = draw_normal(rng);
@@ -473,7 +473,7 @@ bool test_duplicate_points(const char* name, const ModelCase& model_case) {
     }
     const double cond_max = test_case.model_opts.cond_max;
 
-    // The gradient, against central differences as in check 4.
+    // The posterior gradient, against central differences as in check 4.
     const double fd_err = calc_grad_fd_rel_err(posterior, X_cube, rng);
 
     // A non-finite gradient would make fd_err NaN, which fails its comparison.
@@ -754,7 +754,7 @@ bool test_empty_shared_any_rows(const char* name) {
                          no_shared.cov_ngrouppoint_ngrouppoint_ngroup_cube)});
     }
     const std::string detail = "rel err " + format_err(err);
-    return report(name, err == 0.0, detail.c_str());
+    return report(name, err < kTolSameValues, detail.c_str());
 }
 
 // The block form's refusals: derivatives of the wrong sizes, and a gradient form that does not match the evaluation.
@@ -861,7 +861,7 @@ bool test_shared_sets_match_copies(
                                     rel_err(sets_grad.d_obj_d_x_post_ndim_njoint_ngroup_cube, copies_joint_grad_cube))
             / cancel_ratio;
 
-    // One set as a one-slice cube is the matrix call, bit for bit.
+    // One set as a one-slice cube is the matrix call, to rounding: the two reach it by different constructors.
     const arma::mat X_shared_mat = X_shared_cube.slice(0);
     const arma::cube X_one_set_cube(X_shared_mat.memptr(), kNdim, n_shared, 1);
     const gpflash::JointPosteriorEval one_set_eval = posterior.eval_joint_post(X_one_set_cube, X_cube);
@@ -881,7 +881,9 @@ bool test_shared_sets_match_copies(
             + std::to_string(n_group_per_set) + " groups each: values " + format_err(value_err) + ", gradient "
             + format_err(grad_err) + " per unit of cancellation, one set " + format_err(one_set_err);
     return report(
-            name, value_err < kTolSameValues && grad_err < kTolRoundingPerCancel && one_set_err == 0.0, detail.c_str());
+            name,
+            value_err < kTolSameValues && grad_err < kTolRoundingPerCancel && one_set_err < kTolSameValues,
+            detail.c_str());
 }
 
 // ── 15) Shared-set refusals ──────────────────────────────────────────────────

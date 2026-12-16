@@ -26,6 +26,7 @@
 // exception. Every case asserts the throw and its type: ErrorInvalidInput says a caller passed something impossible,
 // ErrorNumericalFailure that the arithmetic failed on well-formed input.
 #include <armadillo>
+#include <cmath>  // std::nextafter
 #include <cstdio>
 #include <random>
 #include <string>
@@ -278,7 +279,10 @@ bool test_mean_model_train_basis(const char* name) {
     static constexpr int n_dim = 3;
     const auto build_train_basis_at = [](const arma::uvec& mean_model_degree_vec, const arma::mat& X_ndim_ntrain_mat) {
         return gpflash::mean::calc_train_basis_mat(
-                make_mean_model_for(true, mean_model_degree_vec, n_dim), X_ndim_ntrain_mat, "test");
+                make_mean_model_for(true, mean_model_degree_vec, n_dim),
+                X_ndim_ntrain_mat,
+                /*has_f_grad=*/false,
+                "test");
     };
 
     // Dependent columns: equal x_0 and x_1 give equal columns, and on one level x_0^2 is a multiple of 1.
@@ -329,8 +333,8 @@ bool test_mean_model_train_basis(const char* name) {
     return report(name, basis_ok && basis_rejected, detail);
 }
 
-// Asserts check_model_options rejects a kernel_id outside the enum, and accepts cond_max only where the nugget
-// formula is defined: finite and strictly above 1.
+// Asserts check_model_options rejects a kernel_id outside the enum, and accepts cond_max only from COND_MAX_MIN to
+// COND_MAX_LIMIT, where the nugget regularizes rather than replaces the kernel.
 bool test_model_options(const char* name) {
     using gpflash::detail::check_model_options;
 
@@ -339,10 +343,12 @@ bool test_model_options(const char* name) {
         model_opts.cond_max = cond_max;
         check_model_options(model_opts, "test");
     };
-    const bool good_ok = accepts([&] { checked(1.0e10); }) && accepts([&] { checked(2.0); })
-            && accepts([&] { checked(gpflash::COND_MAX_LIMIT); });  // the limit itself is usable
-    // eta = bound / (cond_max - 1), so 1 divides by zero and below 1 flips its sign.
-    const bool rejected = rejects([&] { checked(1.0); }) && rejects([&] { checked(0.5); })
+    const bool good_ok = accepts([&] { checked(1.0e10); }) && accepts([&] { checked(gpflash::COND_MAX_MIN); })
+            && accepts([&] { checked(gpflash::COND_MAX_LIMIT); });  // both limits are usable
+    // eta = bound / (cond_max - 1): just above 1 the nugget swamps the kernel, 1 divides by zero and below 1 flips
+    // its sign.
+    const bool rejected = rejects([&] { checked(std::nextafter(gpflash::COND_MAX_MIN, 0.0)); })
+            && rejects([&] { checked(1.0 + 1e-9); }) && rejects([&] { checked(1.0); }) && rejects([&] { checked(0.5); })
             && rejects([&] { checked(-10.0); }) && rejects([&] { checked(arma::datum::inf); })
             && rejects([&] { checked(arma::datum::nan); });
     // Past the limit eta lands at the rounding floor of the sum it is added to, so the factorization every
@@ -487,7 +493,12 @@ bool test_optz_options(const char* name) {
     const int n_dim = 3;
     // The widest active layout, so every group below is reached: both variances searched, and an extras block.
     const gpflash::HpOptzLayout hp_optz_layout_all_active = build_hp_optz_layout(
-            n_dim, /*n_hp_kern_extra=*/n_dim, gpflash::NoiseRequest::Estimate, /*is_hp_sig2_k_fixed=*/false, "test");
+            n_dim,
+            /*n_hp_kern_extra=*/n_dim,
+            gpflash::NoiseRequest::Estimate,
+            gpflash::NoiseRequest::NoiseFree,
+            /*is_hp_sig2_k_fixed=*/false,
+            "test");
     const auto check_all_active = [&](const gpflash::OptzOptions& optz_opts) {
         check_optz_options(optz_opts, hp_optz_layout_all_active, "test");
     };
@@ -581,7 +592,12 @@ bool test_optz_options(const char* name) {
     gpflash::OptzOptions bad_hp_kern_extra;
     bad_hp_kern_extra.hp_kern_extra_lb_vec = arma::vec{-1.0};
     const gpflash::HpOptzLayout hp_optz_layout_bare = build_hp_optz_layout(
-            n_dim, /*n_hp_kern_extra=*/0, gpflash::NoiseRequest::NoiseFree, /*is_hp_sig2_k_fixed=*/false, "test");
+            n_dim,
+            /*n_hp_kern_extra=*/0,
+            gpflash::NoiseRequest::NoiseFree,
+            gpflash::NoiseRequest::NoiseFree,
+            /*is_hp_sig2_k_fixed=*/false,
+            "test");
     const bool inactive_ignored = accepts([&] { check_optz_options(bad_hp_kern_extra, hp_optz_layout_bare, "test"); })
             && rejects([&] { check_all_active(bad_hp_kern_extra); });
 
@@ -879,6 +895,35 @@ bool test_post_points(const char* name) {
     const auto eval_mat_unchecked = [&] { posterior.eval(X_inf_mat, post_opts_unchecked); };
     const bool unchecked_skipped = !rejects_naming("x_post_vec", eval_vec_unchecked)
             && !rejects_naming("X_ndim_npost_mat", eval_mat_unchecked);
+    // A non-finite point in a batch gets NaN in every field, and the finite points beside it are unchanged.
+    gpflash::PosteriorOptions all_fields_unchecked = post_opts_unchecked;
+    all_fields_unchecked.return_mean_gradient = true;
+    all_fields_unchecked.return_var_gradient = true;
+    gpflash::PosteriorOptions all_fields_checked = all_fields_unchecked;
+    all_fields_checked.check_query_finite = true;
+    arma::mat X_mixed_mat = X_good_mat;
+    X_mixed_mat(0, 0) = arma::datum::nan;
+    const gpflash::PosteriorResult mixed_result = posterior.eval(X_mixed_mat, all_fields_unchecked);
+    const gpflash::PosteriorResult finite_result =
+            posterior.eval(arma::mat(X_good_mat.cols(1, X_good_mat.n_cols - 1)), all_fields_checked);
+    const arma::uword n_finite = X_good_mat.n_cols - 1;
+    const bool non_finite_is_nan = std::isnan(mixed_result.mean_post_vec(0)) && std::isnan(mixed_result.var_post_vec(0))
+            && mixed_result.d_mean_post_d_x_post_ndim_npost_mat.col(0).has_nan()
+            && mixed_result.d_var_post_d_x_post_ndim_npost_mat.col(0).has_nan()
+            && std::isnan(posterior.eval(x_nan_vec, post_opts_unchecked).mean_post_vec(0));
+    // The rest of the batch matches the same points queried alone. A different batch width may take another BLAS
+    // path, so rounding: the mean k_*^T v cancels near the data, measured 1.3e-13 of its size with Armadillo 9.900's
+    // products, so kTolAltPath; the variance against the prior variance, since this close to the data it is near zero,
+    // where a relative error would only measure the cancellation.
+    const bool finite_beside_kept = arma::approx_equal(
+                                            arma::vec(mixed_result.mean_post_vec.tail(n_finite)),
+                                            finite_result.mean_post_vec,
+                                            "absdiff",
+                                            gpflash_test::kTolAltPath * arma::abs(finite_result.mean_post_vec).max())
+            && arma::approx_equal(arma::vec(mixed_result.var_post_vec.tail(n_finite)),
+                                  finite_result.var_post_vec,
+                                  "absdiff",
+                                  gpflash_test::kTolExact * hp_val_struct.hp_sig2_k);
     gpflash::PosteriorOptions empty_opts_unchecked = post_opts_unchecked;
     empty_opts_unchecked.return_mean = false;
     empty_opts_unchecked.return_var = false;
@@ -894,18 +939,19 @@ bool test_post_points(const char* name) {
     std::snprintf(
             detail,
             sizeof(detail),
-            "good %d  dimension rejected %d  non-finite rejected %d  unchecked same %d  unchecked skipped %d  "
-            "unchecked dimension rejected %d",
+            "good %d  width %d  non-finite %d  unchecked: same %d  skipped %d  width %d  NaN %d  rest kept %d",
             static_cast<int>(good_ok),
             static_cast<int>(dimension_rejected),
             static_cast<int>(non_finite_rejected),
             static_cast<int>(unchecked_same),
             static_cast<int>(unchecked_skipped),
-            static_cast<int>(unchecked_dimension_rejected));
+            static_cast<int>(unchecked_dimension_rejected),
+            static_cast<int>(non_finite_is_nan),
+            static_cast<int>(finite_beside_kept));
     return report(
             name,
             good_ok && dimension_rejected && non_finite_rejected && unchecked_same && unchecked_skipped
-                    && unchecked_dimension_rejected,
+                    && unchecked_dimension_rejected && non_finite_is_nan && finite_beside_kept,
             detail);
 }
 

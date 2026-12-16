@@ -95,7 +95,7 @@ bool test_kernel_self_consistency(const KernelBase& kern_fun) {
     guarded_hp_kern_extra_vec(hp_kern_extra_vec.n_elem) = arma::datum::nan;
     arma::vec guarded_val_vec = kern_input_vec;
     kern_fun.calc_kern_val_inplace(guarded_val_vec.memptr(), kNtrain, guarded_hp_kern_extra_vec.memptr());
-    // The gradient path's loop is separate code, so it is probed on the same guard.
+    // The MLL gradient path's loop is separate code, so it is probed on the same guard.
     arma::vec guarded_val_and_rdot_vec = kern_input_vec;
     arma::vec guarded_kern_common_rdot_vec(kNtrain);
     kern_fun.calc_kern_val_and_common_rdot_inplace(

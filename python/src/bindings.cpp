@@ -36,6 +36,7 @@
 #include "gpflash/posterior_cache/CacheInputHash.hpp"
 #include "gpflash/posterior_cache/PosteriorCache.hpp"
 #include "gpflash/posterior_eval/GpPosterior.hpp"
+#include "gpflash/preconditioning/EtaResult.hpp"
 #include "gpflash/training/EvalMllDispatch.hpp"
 
 namespace py = pybind11;
@@ -50,7 +51,13 @@ using F64ArrayF = py::array_t<double, py::array::f_style | py::array::forcecast>
 // obj as an array of Array's dtype and layout (a copy when it is not one already), with n_dim dimensions.
 template <class Array>
 Array ensure_array(const py::handle& obj, const int n_dim, const char* field_name) {
-    const Array arr = Array::ensure(obj);
+    // A cast would drop a complex array's imaginary part without an error, so it is refused first. An array passes
+    // through ensure uncopied, and a list is converted once, here.
+    const py::array raw_arr = py::array::ensure(obj);
+    if (raw_arr && raw_arr.dtype().kind() == 'c')
+        throw py::type_error(
+                std::string(field_name) + " must be real; got complex values, whose imaginary part a cast would drop.");
+    const Array arr = raw_arr ? Array::ensure(raw_arr) : Array::ensure(obj);
     if (!arr) throw py::type_error(std::string(field_name) + " must be convertible to a numeric array.");
     if (arr.ndim() != n_dim)
         throw py::value_error(
@@ -378,6 +385,7 @@ PYBIND11_MODULE(_core, m) {
     m.attr("__version__") = gpflash::version_string();
     m.attr("COND_MAX_DEFAULT") = gpflash::COND_MAX_DEFAULT;
     m.attr("COND_MAX_LIMIT") = gpflash::COND_MAX_LIMIT;
+    m.attr("COND_MAX_MIN") = gpflash::COND_MAX_MIN;
     m.attr("MEAN_MODEL_DEGREE_MAX") = static_cast<int>(gpflash::MEAN_MODEL_DEGREE_MAX);
 
     // ── Exceptions ───────────────────────────────────────────────────────────
@@ -465,14 +473,32 @@ PYBIND11_MODULE(_core, m) {
     training_data.def_readwrite(
             "sig2_f_val",
             &gpflash::TrainingData::sig2_f_val,
-            "Noise variance: 0 noise-free, > 0 known and fixed, < 0 estimated by the fit.");
+            "Noise variance on the values: 0 noise-free, > 0 known and fixed, < 0 estimated by the fit.");
     def_array_rw(
             training_data,
             "sig2_f_val_vec",
             &gpflash::TrainingData::sig2_f_val_vec,
             "(n_train) known noise variances, one per evaluation, each >= 0, in place of sig2_f_val, which must then "
             "be 0. Empty by default.");
+    def_array_rw(
+            training_data,
+            "f_grad_train_ndim_ntrain_mat",
+            &gpflash::TrainingData::f_grad_train_ndim_ntrain_mat,
+            "(n_dim, n_train) gradients of the target function at those points. Empty for a gradient-free model.");
+    training_data.def_readwrite(
+            "sig2_f_grad",
+            &gpflash::TrainingData::sig2_f_grad,
+            "Noise variance on the gradient data, by sig2_f_val's sign rule. Must be 0 without gradient data.");
     training_data.def("__repr__", [](const gpflash::TrainingData& data) {
+        if (!data.f_grad_train_ndim_ntrain_mat.is_empty() && !data.sig2_f_val_vec.is_empty())
+            return py::str("TrainingData(n_dim={}, n_train={}, sig2_f_val_vec=(n_train), sig2_f_grad={})")
+                    .format(data.X_ndim_ntrain_mat.n_rows, data.X_ndim_ntrain_mat.n_cols, data.sig2_f_grad);
+        if (!data.f_grad_train_ndim_ntrain_mat.is_empty())
+            return py::str("TrainingData(n_dim={}, n_train={}, sig2_f_val={}, sig2_f_grad={})")
+                    .format(data.X_ndim_ntrain_mat.n_rows,
+                            data.X_ndim_ntrain_mat.n_cols,
+                            data.sig2_f_val,
+                            data.sig2_f_grad);
         if (!data.sig2_f_val_vec.is_empty())
             return py::str("TrainingData(n_dim={}, n_train={}, sig2_f_val_vec=(n_train))")
                     .format(data.X_ndim_ntrain_mat.n_rows, data.X_ndim_ntrain_mat.n_cols);
@@ -487,7 +513,12 @@ PYBIND11_MODULE(_core, m) {
     hp_val.def_readwrite(
             "hp_sig2_f_val",
             &gpflash::HpVal::hp_sig2_f_val,
-            "Estimated noise variance, set only when TrainingData.sig2_f_val < 0; negative means unset.");
+            "Estimated noise variance on the values, set only when TrainingData.sig2_f_val < 0; negative means unset.");
+    hp_val.def_readwrite(
+            "hp_sig2_f_grad",
+            &gpflash::HpVal::hp_sig2_f_grad,
+            "Estimated noise variance on the gradient data, set only when TrainingData.sig2_f_grad < 0; negative means "
+            "unset.");
     def_array_rw(
             hp_val,
             "hp_gamma_vec",
@@ -499,6 +530,14 @@ PYBIND11_MODULE(_core, m) {
             &gpflash::HpVal::hp_kern_extra_vec,
             "(n_hp_kern_extra) the kernel's extra hyperparameters, or empty.");
     hp_val.def("__repr__", [](const gpflash::HpVal& hp) {
+        if (hp.hp_sig2_f_grad >= 0.0)
+            return py::str("HpVal(hp_sig2_k={}, hp_sig2_f_val={}, hp_sig2_f_grad={}, hp_gamma_vec={}, "
+                           "hp_kern_extra_vec={})")
+                    .format(hp.hp_sig2_k,
+                            hp.hp_sig2_f_val,
+                            hp.hp_sig2_f_grad,
+                            to_numpy(hp.hp_gamma_vec).attr("tolist")(),
+                            to_numpy(hp.hp_kern_extra_vec).attr("tolist")());
         return py::str("HpVal(hp_sig2_k={}, hp_sig2_f_val={}, hp_gamma_vec={}, hp_kern_extra_vec={})")
                 .format(hp.hp_sig2_k,
                         hp.hp_sig2_f_val,
@@ -616,8 +655,11 @@ PYBIND11_MODULE(_core, m) {
     optz_options.def_readwrite("hp_sig2_k_ub", &gpflash::OptzOptions::hp_sig2_k_ub);
     optz_options.def_readwrite("hp_sig2_f_val_lb", &gpflash::OptzOptions::hp_sig2_f_val_lb);
     optz_options.def_readwrite("hp_sig2_f_val_ub", &gpflash::OptzOptions::hp_sig2_f_val_ub);
+    optz_options.def_readwrite("hp_sig2_f_grad_lb", &gpflash::OptzOptions::hp_sig2_f_grad_lb);
+    optz_options.def_readwrite("hp_sig2_f_grad_ub", &gpflash::OptzOptions::hp_sig2_f_grad_ub);
     optz_options.def_readwrite("hp_sig2_k_init", &gpflash::OptzOptions::hp_sig2_k_init);
     optz_options.def_readwrite("hp_sig2_f_val_init", &gpflash::OptzOptions::hp_sig2_f_val_init);
+    optz_options.def_readwrite("hp_sig2_f_grad_init", &gpflash::OptzOptions::hp_sig2_f_grad_init);
     optz_options.def_readwrite("hp_kern_extra_init", &gpflash::OptzOptions::hp_kern_extra_init);
     optz_options.def_readwrite(
             "hp_val_init_struct",
@@ -655,7 +697,8 @@ PYBIND11_MODULE(_core, m) {
     posterior_options.def_readwrite(
             "check_query_finite",
             &gpflash::PosteriorOptions::check_query_finite,
-            "Check that every query coordinate is finite; the row count is always checked.");
+            "Refuse a query with a coordinate that is not finite; cleared, such a point gives NaN in every field. "
+            "The row count is always checked.");
 
     py::class_<gpflash::PosteriorSampleOptions> posterior_sample_options(
             m, "PosteriorSampleOptions", "How a posterior is sampled.");
@@ -681,7 +724,7 @@ PYBIND11_MODULE(_core, m) {
             &gpflash::SamplePathOptions::n_fourier_term,
             "Random Fourier features in each path's prior draw; the paths' covariance error is of order "
             "sigma_k^2 n_fourier_term^(-1/2), so where the posterior variance is far below sigma_k^2 their variance "
-            "runs low.");
+            "is unreliable, low or high.");
     def_copy_protocol(sample_path_options);
 
     py::class_<gpflash::JointPosteriorOptions> joint_posterior_options(
@@ -716,6 +759,7 @@ PYBIND11_MODULE(_core, m) {
             "(n_hp_kern_extra), or empty.");
     mll_hp_grad.def_readonly("d_mll_d_hp_sig2_k", &gpflash::MllHpGrad::d_mll_d_hp_sig2_k);
     mll_hp_grad.def_readonly("d_mll_d_hp_sig2_f_val", &gpflash::MllHpGrad::d_mll_d_hp_sig2_f_val);
+    mll_hp_grad.def_readonly("d_mll_d_hp_sig2_f_grad", &gpflash::MllHpGrad::d_mll_d_hp_sig2_f_grad);
 
     py::class_<gpflash::MllResult> mll_result(m, "MllResult", "What eval_mll returns.");
     mll_result.def_readonly("mll", &gpflash::MllResult::mll);
@@ -773,6 +817,7 @@ PYBIND11_MODULE(_core, m) {
             "(n_hp_kern_extra), 1 or 0; 0 at a fixed component; empty when the kernel has no extras.");
     hp_at_bound.def_readonly("hp_sig2_k_at_bound", &gpflash::HpAtBound::hp_sig2_k_at_bound);
     hp_at_bound.def_readonly("hp_sig2_f_val_at_bound", &gpflash::HpAtBound::hp_sig2_f_val_at_bound);
+    hp_at_bound.def_readonly("hp_sig2_f_grad_at_bound", &gpflash::HpAtBound::hp_sig2_f_grad_at_bound);
     hp_at_bound.def("has_any", &gpflash::HpAtBound::has_any);
     hp_at_bound.def("to_summary_string", [](const gpflash::HpAtBound& at_bound) {
         return gpflash::to_summary_string(at_bound);
@@ -814,6 +859,10 @@ PYBIND11_MODULE(_core, m) {
     mll_optz_result.def("n_ind_optz_run", &gpflash::MllOptzResult::n_ind_optz_run);
     mll_optz_result.def("idx_best", &gpflash::MllOptzResult::idx_best);
     mll_optz_result.def("calc_n_failed_start", &gpflash::MllOptzResult::calc_n_failed_start);
+    mll_optz_result.def(
+            "is_hp_sig2_k_fixed",
+            &gpflash::MllOptzResult::is_hp_sig2_k_fixed,
+            "Whether hp_sig2_k_fixed held hp_sig2_k; pass it as eval_mll's hold_hp_sig2_k to reproduce the fit.");
     mll_optz_result.def("n_total_mll_eval", &gpflash::MllOptzResult::n_total_mll_eval);
     mll_optz_result.def("n_total_mll_grad_eval", &gpflash::MllOptzResult::n_total_mll_grad_eval);
     mll_optz_result.def(
@@ -1018,12 +1067,26 @@ PYBIND11_MODULE(_core, m) {
     post_model_info.def_readonly("input_hash", &gpflash::cache::PosteriorModelInfo::input_hash);
     post_model_info.def_readonly("mll", &gpflash::cache::PosteriorModelInfo::mll);
     post_model_info.def_readonly(
-            "sig2_f_val", &gpflash::cache::PosteriorModelInfo::sig2_f_val, "The noise variance the fit used.");
+            "sig2_f_val",
+            &gpflash::cache::PosteriorModelInfo::sig2_f_val,
+            "The noise variance on the values the fit used.");
     def_array_ro(
             post_model_info,
             "sig2_f_val_vec",
             &gpflash::cache::PosteriorModelInfo::sig2_f_val_vec,
             "(n_train) the per-point noise variances the fit used, where those were given; empty otherwise.");
+    post_model_info.def_readonly(
+            "sig2_f_grad",
+            &gpflash::cache::PosteriorModelInfo::sig2_f_grad,
+            "The noise variance on the gradient data the fit used; 0 without gradient data.");
+    post_model_info.def_readonly(
+            "is_sig2_f_val_estimated",
+            &gpflash::cache::PosteriorModelInfo::is_sig2_f_val_estimated,
+            "Whether the fit estimated sig2_f_val rather than being given it; false from a file before format 1.2.");
+    post_model_info.def_readonly(
+            "is_sig2_f_grad_estimated",
+            &gpflash::cache::PosteriorModelInfo::is_sig2_f_grad_estimated,
+            "Whether the fit estimated sig2_f_grad rather than being given it; false from a file before format 1.2.");
     post_model_info.def_readonly("cond_max", &gpflash::cache::PosteriorModelInfo::cond_max);
     post_model_info.def_readonly(
             "kmat_eta",
@@ -1049,6 +1112,9 @@ PYBIND11_MODULE(_core, m) {
         if (!info.sig2_f_val_vec.is_empty())
             return py::str("PosteriorModelInfo(kernel_id={}, mll={}, sig2_f_val_vec=(n_train), cond_max={})")
                     .format(py::cast(info.kernel_id), info.mll, info.cond_max);
+        if (info.sig2_f_grad != 0.0)
+            return py::str("PosteriorModelInfo(kernel_id={}, mll={}, sig2_f_val={}, sig2_f_grad={}, cond_max={})")
+                    .format(py::cast(info.kernel_id), info.mll, info.sig2_f_val, info.sig2_f_grad, info.cond_max);
         return py::str("PosteriorModelInfo(kernel_id={}, mll={}, sig2_f_val={}, cond_max={})")
                 .format(py::cast(info.kernel_id), info.mll, info.sig2_f_val, info.cond_max);
     });
@@ -1079,6 +1145,8 @@ PYBIND11_MODULE(_core, m) {
             "saved_unix_time_s", &gpflash::cache::CacheInfo::saved_unix_time_s, "Seconds since the Unix epoch.");
     cache_info.def_readonly("hp_sig2_k", &gpflash::cache::CacheInfo::hp_sig2_k);
     cache_info.def_readonly("has_mean_model_constant", &gpflash::cache::CacheInfo::has_mean_model_constant);
+    cache_info.def_readonly(
+            "has_f_grad", &gpflash::cache::CacheInfo::has_f_grad, "True for a gradient-enhanced model's file.");
     cache_info.def_readonly("symmetry_kind", &gpflash::cache::CacheInfo::symmetry_kind);
     cache_info.def_readonly("note", &gpflash::cache::CacheInfo::note, "What the writer passed to save_precompute.");
     cache_info.def(
@@ -1292,6 +1360,11 @@ PYBIND11_MODULE(_core, m) {
             .def("hp_kern_extra_vec", locked_array_getter(&gpflash::GpPosterior::hp_kern_extra_vec))
             .def("hp_beta_vec", locked_array_getter(&gpflash::GpPosterior::hp_beta_vec))
             .def("hp_sig2_k", locked_getter(&gpflash::GpPosterior::hp_sig2_k))
+            .def("lin_sol_sigma_residual_vec",
+                 locked_array_getter(&gpflash::GpPosterior::lin_sol_sigma_residual_vec),
+                 "(n_row) the posterior mean's weights v = Sigma^-1 (f_data_train - Basis hp_beta_vec), so "
+                 "mean(x) = basis(x)^T hp_beta_vec + hp_sig2_k k_*^T v. Gradient-enhanced, each point owns n_dim + 1 "
+                 "consecutive rows: its value, then its gradient.")
             .def("has_variance_data",
                  locked_getter(&gpflash::GpPosterior::has_variance_data),
                  "False for a posterior loaded from a mean-only cache file.")
@@ -1367,14 +1440,57 @@ PYBIND11_MODULE(_core, m) {
 
     // ── Computations ─────────────────────────────────────────────────────────
     m.def("eval_mll",
-          py::overload_cast<const gpflash::TrainingData&, const gpflash::HpVal&, const gpflash::ModelOptions&, bool>(
-                  &gpflash::eval_mll),
+          py::overload_cast<
+                  const gpflash::TrainingData&,
+                  const gpflash::HpVal&,
+                  const gpflash::ModelOptions&,
+                  bool,
+                  bool>(&gpflash::eval_mll),
           py::arg("train_data"),
           py::arg("hp_val_struct"),
           py::arg("model_opts"),
           py::arg("return_mll_gradient") = false,
+          py::kw_only(),
+          py::arg("hold_hp_sig2_k") = false,
           py::call_guard<py::gil_scoped_release>(),
-          "The marginal log likelihood, and its gradient when asked.");
+          "The marginal log likelihood, and the MLL gradient when asked. On noise-free data hp_sig2_k is solved in "
+          "closed form unless hold_hp_sig2_k is set, as for a fit with hp_sig2_k_fixed "
+          "(MllOptzResult.is_hp_sig2_k_fixed()).");
+
+    py::class_<gpflash::EtaResult> eta_result(
+            m, "EtaResult", "The nugget make_eta_result sizes for a matrix M, and the row that sets it.");
+    eta_result.def_readonly("eta", &gpflash::EtaResult::eta, "The nugget: M + eta P P, P = diag(sqrt(diag(M))).");
+    eta_result.def_readonly(
+            "eig_max_ub_M_precon",
+            &gpflash::EtaResult::eig_max_ub_M_precon,
+            "The bound on lambda_max(P^-1 M P^-1) eta was sized from, before the margin.");
+    eta_result.def_readonly(
+            "idx_M_precon_max_abs_row_sum",
+            &gpflash::EtaResult::idx_M_precon_max_abs_row_sum,
+            "The row that sets Gershgorin's bound; -1 for the trace bound or a matrix of one row.");
+    def_array_ro(
+            eta_result,
+            "active_row_M_precon_vec",
+            &gpflash::EtaResult::active_row_M_precon_vec,
+            "(n_row) P^-1 M P^-1 along that row, zero at its own entry; empty where no row sets the bound.");
+    def_array_ro(eta_result, "precon_scale_vec", &gpflash::EtaResult::precon_scale_vec, "(n_row) sqrt(diag(M)).");
+
+    m.def(
+            "make_eta_result",
+            [](const py::handle& M_mat,
+               const double cond_max,
+               const gpflash::EigMaxUbMethod eig_max_ub_method,
+               const double eig_max_ub_margin) {
+                const arma::mat M_arma_mat = from_numpy<arma::mat>(M_mat, "M_mat");
+                py::gil_scoped_release release;
+                return gpflash::make_eta_result(M_arma_mat, cond_max, eig_max_ub_method, eig_max_ub_margin);
+            },
+            py::arg("M_mat"),
+            py::arg("cond_max") = gpflash::COND_MAX_DEFAULT,
+            py::arg_v("eig_max_ub_method", gpflash::EigMaxUbMethod::Gershgorin, "EigMaxUbMethod.Gershgorin"),
+            py::arg("eig_max_ub_margin") = 0.0,
+            "The nugget GpFlash adds to the symmetric matrix M_mat (only its lower triangle is read), by the rule "
+            "its fits use, with the row that sets it.");
 
     m.def(
             "select_hp_with_max_mll",

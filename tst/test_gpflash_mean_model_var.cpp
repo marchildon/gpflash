@@ -639,7 +639,8 @@ bool test_refusals() {
     const bool conditioned_ok = refuses_term(cond_posterior) && serves_without_term(cond_posterior)
             && cond_posterior.eval(X_ndim_npost_mat, mean_only_opts).mean_post_vec.n_elem == 3;
 
-    // A file whose header says it holds no L_Sigma^-1 Basis, as one saved again from a format 1.0 file is.
+    // A file whose header says it holds no L_Sigma^-1 Basis, as one saved again from a format 1.0 file is. The edit
+    // would fail the content hash, which a file before format 1.2 does not have, so that is cleared too.
     bool file_ok = true;
 #if GPFLASH_HAVE_POSTERIOR_CACHE
     namespace cache = gpflash::cache;
@@ -650,6 +651,7 @@ bool test_refusals() {
     arma::u64_vec integer_header_vec;
     integer_header_vec.load(arma::hdf5_name(path, cd::header_u64_name), arma::hdf5_binary);
     integer_header_vec(cache::slot_has_mean_model_var_data) = 0;
+    integer_header_vec(cache::slot_content_hash) = 0;
     integer_header_vec.save(arma::hdf5_name(path, cd::header_u64_name, arma::hdf5_opts::replace), arma::hdf5_binary);
     const gpflash::GpPosterior unflagged_posterior = gpflash::load_posterior(path);
     std::remove(path.c_str());

@@ -75,7 +75,8 @@ PostCase make_post_case(
 
     test_case.model_opts.kernel_id = kernel_id;
     test_case.model_opts.cond_max = 1.0e6;
-    // Away from the training points, so the gradients are not near zero where a relative check is meaningless.
+    // Away from the training points, so the posterior gradients are not near zero where a relative check is
+    // meaningless.
     test_case.x_post_vec = 0.35 + 0.25 * make_points(n_dim, 1).col(0);
 
     return test_case;
@@ -177,8 +178,8 @@ bool test_posterior_grad_vs_fd(const char* name, const PostCase& test_case, cons
                 std::fabs(grad_result.d_var_post_d_x_post_ndim_npost_mat(i_dim, 0) - fd_var)
                         / std::max(std::fabs(fd_var), kFdScaleFloor));
     }
-    // The gradient must be reported in raw input space, so its height is the query width even where the kernel
-    // is evaluated on wider features.
+    // The posterior gradient must be reported in raw input space, so its height is the query width even where the
+    // kernel is evaluated on wider features.
     const bool shape_ok = grad_result.d_mean_post_d_x_post_ndim_npost_mat.n_rows == static_cast<arma::uword>(n_dim)
             && grad_result.d_var_post_d_x_post_ndim_npost_mat.n_rows == static_cast<arma::uword>(n_dim);
 

@@ -14,9 +14,11 @@ import numpy.typing
 __all__: list[str] = [
     "COND_MAX_DEFAULT",
     "COND_MAX_LIMIT",
+    "COND_MAX_MIN",
     "MEAN_MODEL_DEGREE_MAX",
     "CacheInfo",
     "EigMaxUbMethod",
+    "EtaResult",
     "GpPosterior",
     "HpAtBound",
     "HpPrior",
@@ -58,6 +60,7 @@ __all__: list[str] = [
     "kernel_name",
     "load_posterior",
     "load_posterior_verified",
+    "make_eta_result",
     "make_posterior",
     "make_posterior_from_fit",
     "n_hp_kern_extra",
@@ -162,6 +165,13 @@ class TrainingData:
     @X_ndim_ntrain_mat.setter
     def X_ndim_ntrain_mat(self, arg1: typing.Any) -> None: ...
     @property
+    def f_grad_train_ndim_ntrain_mat(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_dim, n_train) gradients of the target function at those points. Empty for a gradient-free model.
+        """
+    @f_grad_train_ndim_ntrain_mat.setter
+    def f_grad_train_ndim_ntrain_mat(self, arg1: typing.Any) -> None: ...
+    @property
     def f_val_train_vec(self) -> numpy.typing.NDArray[numpy.float64]:
         """
         (n_train) values of the target function at those points.
@@ -169,9 +179,16 @@ class TrainingData:
     @f_val_train_vec.setter
     def f_val_train_vec(self, arg1: typing.Any) -> None: ...
     @property
+    def sig2_f_grad(self) -> float:
+        """
+        Noise variance on the gradient data, by sig2_f_val's sign rule. Must be 0 without gradient data.
+        """
+    @sig2_f_grad.setter
+    def sig2_f_grad(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None: ...
+    @property
     def sig2_f_val(self) -> float:
         """
-        Noise variance: 0 noise-free, > 0 known and fixed, < 0 estimated by the fit.
+        Noise variance on the values: 0 noise-free, > 0 known and fixed, < 0 estimated by the fit.
         """
     @sig2_f_val.setter
     def sig2_f_val(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None: ...
@@ -213,9 +230,16 @@ class HpVal:
     @hp_kern_extra_vec.setter
     def hp_kern_extra_vec(self, arg1: typing.Any) -> None: ...
     @property
+    def hp_sig2_f_grad(self) -> float:
+        """
+        Estimated noise variance on the gradient data, set only when TrainingData.sig2_f_grad < 0; negative means unset.
+        """
+    @hp_sig2_f_grad.setter
+    def hp_sig2_f_grad(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None: ...
+    @property
     def hp_sig2_f_val(self) -> float:
         """
-        Estimated noise variance, set only when TrainingData.sig2_f_val < 0; negative means unset.
+        Estimated noise variance on the values, set only when TrainingData.sig2_f_val < 0; negative means unset.
         """
     @hp_sig2_f_val.setter
     def hp_sig2_f_val(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None: ...
@@ -432,6 +456,18 @@ class OptzOptions:
     @hp_kern_extra_ub_vec.setter
     def hp_kern_extra_ub_vec(self, arg1: typing.Any) -> None: ...
     @property
+    def hp_sig2_f_grad_init(self) -> float: ...
+    @hp_sig2_f_grad_init.setter
+    def hp_sig2_f_grad_init(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None: ...
+    @property
+    def hp_sig2_f_grad_lb(self) -> float: ...
+    @hp_sig2_f_grad_lb.setter
+    def hp_sig2_f_grad_lb(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None: ...
+    @property
+    def hp_sig2_f_grad_ub(self) -> float: ...
+    @hp_sig2_f_grad_ub.setter
+    def hp_sig2_f_grad_ub(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None: ...
+    @property
     def hp_sig2_f_val_init(self) -> float: ...
     @hp_sig2_f_val_init.setter
     def hp_sig2_f_val_init(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None: ...
@@ -562,7 +598,8 @@ class PosteriorOptions:
     @property
     def check_query_finite(self) -> bool:
         """
-        Check that every query coordinate is finite; the row count is always checked.
+        Refuse a query with a coordinate that is not finite; cleared, such a point gives NaN in every field. The row
+        count is always checked.
         """
     @check_query_finite.setter
     def check_query_finite(self, arg0: bool) -> None: ...
@@ -620,7 +657,8 @@ class SamplePathOptions:
     def n_fourier_term(self) -> int:
         """
         Random Fourier features in each path's prior draw; the paths' covariance error is of order sigma_k^2
-        n_fourier_term^(-1/2), so where the posterior variance is far below sigma_k^2 their variance runs low.
+        n_fourier_term^(-1/2), so where the posterior variance is far below sigma_k^2 their variance is unreliable,
+        low or high.
         """
     @n_fourier_term.setter
     def n_fourier_term(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None: ...
@@ -684,6 +722,8 @@ class MllHpGrad:
         """
         (n_hp_kern_extra), or empty.
         """
+    @property
+    def d_mll_d_hp_sig2_f_grad(self) -> float: ...
     @property
     def d_mll_d_hp_sig2_f_val(self) -> float: ...
     @property
@@ -781,6 +821,8 @@ class HpAtBound:
         (n_hp_kern_extra), 1 or 0; 0 at a fixed component; empty when the kernel has no extras.
         """
     @property
+    def hp_sig2_f_grad_at_bound(self) -> bool: ...
+    @property
     def hp_sig2_f_val_at_bound(self) -> bool: ...
     @property
     def hp_sig2_k_at_bound(self) -> bool: ...
@@ -821,6 +863,10 @@ class MllOptzResult:
         Whether a searched hyperparameter had a prior, so the fit maximized the MLL plus the log prior.
         """
     def idx_best(self) -> int: ...
+    def is_hp_sig2_k_fixed(self) -> bool:
+        """
+        Whether hp_sig2_k_fixed held hp_sig2_k; pass it as eval_mll's hold_hp_sig2_k to reproduce the fit.
+        """
     def mll(self) -> float: ...
     def mll_plus_ln_prior(self) -> float:
         """
@@ -1057,6 +1103,16 @@ class PosteriorModelInfo:
     @property
     def input_hash(self) -> int: ...
     @property
+    def is_sig2_f_grad_estimated(self) -> bool:
+        """
+        Whether the fit estimated sig2_f_grad rather than being given it; false from a file before format 1.2.
+        """
+    @property
+    def is_sig2_f_val_estimated(self) -> bool:
+        """
+        Whether the fit estimated sig2_f_val rather than being given it; false from a file before format 1.2.
+        """
+    @property
     def kernel_id(self) -> KernelId: ...
     @property
     def kmat_eig_max_ub_method(self) -> EigMaxUbMethod: ...
@@ -1082,9 +1138,14 @@ class PosteriorModelInfo:
         The observations its kernel nugget leaves room for; 0 from a file of format 1.0.
         """
     @property
+    def sig2_f_grad(self) -> float:
+        """
+        The noise variance on the gradient data the fit used; 0 without gradient data.
+        """
+    @property
     def sig2_f_val(self) -> float:
         """
-        The noise variance the fit used.
+        The noise variance on the values the fit used.
         """
     @property
     def sig2_f_val_vec(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -1103,6 +1164,11 @@ class CacheInfo:
     def format_minor_version(self) -> int: ...
     @property
     def format_version(self) -> int: ...
+    @property
+    def has_f_grad(self) -> bool:
+        """
+        True for a gradient-enhanced model's file.
+        """
     @property
     def has_mean_model_constant(self) -> bool: ...
     @property
@@ -1277,6 +1343,12 @@ class GpPosterior:
     def hp_sig2_k(self) -> float: ...
     def input_hash(self) -> int: ...
     def kernel_id(self) -> KernelId: ...
+    def lin_sol_sigma_residual_vec(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_row) the posterior mean's weights v = Sigma^-1 (f_data_train - Basis hp_beta_vec), so mean(x) = basis(x)^T
+        hp_beta_vec + hp_sig2_k k_*^T v. Gradient-enhanced, each point owns n_dim + 1 consecutive rows: its value, then
+        its gradient.
+        """
     def make_sample_paths(
         self,
         n_path: typing.SupportsInt | typing.SupportsIndex,
@@ -1310,16 +1382,52 @@ class GpPosterior:
         Save to an HDF5 cache file that load_posterior, in Python or C++, reads back.
         """
 
+class EtaResult:
+    """
+    The nugget make_eta_result sizes for a matrix M, and the row that sets it.
+    """
+    @property
+    def active_row_M_precon_vec(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_row) P^-1 M P^-1 along that row, zero at its own entry; empty where no row sets the bound.
+        """
+    @property
+    def eig_max_ub_M_precon(self) -> float:
+        """
+        The bound on lambda_max(P^-1 M P^-1) eta was sized from, before the margin.
+        """
+    @property
+    def eta(self) -> float:
+        """
+        The nugget: M + eta P P, P = diag(sqrt(diag(M))).
+        """
+    @property
+    def idx_M_precon_max_abs_row_sum(self) -> int:
+        """
+        The row that sets Gershgorin's bound; -1 for the trace bound or a matrix of one row.
+        """
+    @property
+    def precon_scale_vec(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_row) sqrt(diag(M)).
+        """
+
 def calc_default_cache_path(kernel_id: KernelId, train_data: TrainingData, directory: str = "") -> str:
     """
     A readable cache filename from the kernel and the training set's shape.
     """
 
 def eval_mll(
-    train_data: TrainingData, hp_val_struct: HpVal, model_opts: ModelOptions, return_mll_gradient: bool = False
+    train_data: TrainingData,
+    hp_val_struct: HpVal,
+    model_opts: ModelOptions,
+    return_mll_gradient: bool = False,
+    *,
+    hold_hp_sig2_k: bool = False,
 ) -> MllResult:
     """
-    The marginal log likelihood, and its gradient when asked.
+    The marginal log likelihood, and the MLL gradient when asked. On noise-free data hp_sig2_k is solved in closed form
+    unless hold_hp_sig2_k is set, as for a fit with hp_sig2_k_fixed (MllOptzResult.is_hp_sig2_k_fixed()).
     """
 
 def fit_and_make_posterior(train_data: TrainingData, optz_opts: OptzOptions = ...) -> GpPosterior:
@@ -1346,6 +1454,17 @@ def load_posterior_verified(
 ) -> GpPosterior:
     """
     Load a posterior, refusing a file these inputs did not produce.
+    """
+
+def make_eta_result(
+    M_mat: typing.Any,
+    cond_max: typing.SupportsFloat | typing.SupportsIndex = 10000000000.0,
+    eig_max_ub_method: EigMaxUbMethod = ...,
+    eig_max_ub_margin: typing.SupportsFloat | typing.SupportsIndex = 0.0,
+) -> EtaResult:
+    """
+    The nugget GpFlash adds to the symmetric matrix M_mat (only its lower triangle is read), by the rule its fits use,
+    with the row that sets it.
     """
 
 def make_posterior(
@@ -1412,5 +1531,6 @@ def to_multistart_report_string(mll_optz_result: MllOptzResult, label: str = "")
 
 COND_MAX_DEFAULT: float = 10000000000.0
 COND_MAX_LIMIT: float = 10000000000000.0
+COND_MAX_MIN: float = 10.0
 MEAN_MODEL_DEGREE_MAX: int = 2
 __version__: str

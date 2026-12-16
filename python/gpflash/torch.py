@@ -105,29 +105,35 @@ def eval_mll(
     hp_sig2_k: Tensor,
     hp_sig2_f_val: Tensor | None = None,
     hp_kern_extra_vec: Tensor | None = None,
+    hp_sig2_f_grad: Tensor | None = None,
 ) -> Tensor:
     """The marginal log likelihood of train_data at these hyperparameters, a 0-dim tensor differentiable in each, for
     a fit or a sampler in torch such as NUTS. The priors are the caller's to add.
 
-    hp_gamma_vec is (n_dim), and hp_kern_extra_vec (n_hp_kern_extra) for a kernel with extras. hp_sig2_f_val is
-    required where train_data asks the noise variance estimated (sig2_f_val < 0 with no sig2_f_val_vec), and must be
-    None otherwise. On noise-free data hp_sig2_k takes its closed form: the tensor's value is not read and its gradient
-    is 0, so the MLL is flat in it. gpflash.eval_mll(...).hp_sig2_k is that closed form, the value make_posterior
-    needs."""
+    hp_gamma_vec is (n_dim), and hp_kern_extra_vec (n_hp_kern_extra) for a kernel with extras. A noise variance is
+    required where train_data asks it estimated (sig2_f_val < 0 with no sig2_f_val_vec; sig2_f_grad < 0 with gradient
+    data), and must be None otherwise. On noise-free data hp_sig2_k takes its closed form: the tensor's value is not
+    read and its gradient is 0, so the MLL is flat in it. gpflash.eval_mll(...).hp_sig2_k is that closed form, the
+    value make_posterior needs."""
     _check_hp_tensor(hp_gamma_vec, 1, "hp_gamma_vec")
     _check_hp_tensor(hp_sig2_k, 0, "hp_sig2_k")
     is_sig2_f_val_estimated = train_data.sig2_f_val < 0.0 and len(train_data.sig2_f_val_vec) == 0
-    if is_sig2_f_val_estimated and hp_sig2_f_val is None:
-        raise ValueError("train_data asks its noise variance estimated, so hp_sig2_f_val is a hyperparameter: pass it.")
-    if not is_sig2_f_val_estimated and hp_sig2_f_val is not None:
-        raise ValueError("train_data gives its noise variance, so hp_sig2_f_val is not a hyperparameter: pass None.")
-    if hp_sig2_f_val is not None:
-        _check_hp_tensor(hp_sig2_f_val, 0, "hp_sig2_f_val")
+    is_sig2_f_grad_estimated = train_data.sig2_f_grad < 0.0 and train_data.f_grad_train_ndim_ntrain_mat.size > 0
+    for hp_tensor, is_estimated, name in (
+        (hp_sig2_f_val, is_sig2_f_val_estimated, "hp_sig2_f_val"),
+        (hp_sig2_f_grad, is_sig2_f_grad_estimated, "hp_sig2_f_grad"),
+    ):
+        if is_estimated and hp_tensor is None:
+            raise ValueError(f"train_data asks its noise variance estimated, so {name} is a hyperparameter: pass it.")
+        if not is_estimated and hp_tensor is not None:
+            raise ValueError(f"train_data gives its noise variance, so {name} is not a hyperparameter: pass None.")
+        if hp_tensor is not None:
+            _check_hp_tensor(hp_tensor, 0, name)
     if hp_kern_extra_vec is None:
         hp_kern_extra_vec = hp_gamma_vec.new_zeros(0)
     else:
         _check_hp_tensor(hp_kern_extra_vec, 1, "hp_kern_extra_vec")
-    hp_tensor_tuple = (hp_gamma_vec, hp_kern_extra_vec, hp_sig2_k, hp_sig2_f_val)
+    hp_tensor_tuple = (hp_gamma_vec, hp_kern_extra_vec, hp_sig2_k, hp_sig2_f_val, hp_sig2_f_grad)
     needs_grad = any(hp_tensor is not None and _needs_grad(hp_tensor) for hp_tensor in hp_tensor_tuple)
     return _MarginalLogLikelihood.apply(*hp_tensor_tuple, train_data, model_opts, needs_grad)
 
@@ -400,6 +406,7 @@ class _MarginalLogLikelihood(torch.autograd.Function):
         hp_kern_extra_vec: Tensor,
         hp_sig2_k: Tensor,
         hp_sig2_f_val: Tensor | None,
+        hp_sig2_f_grad: Tensor | None,
         train_data: _core.TrainingData,
         model_opts: _core.ModelOptions,
         needs_grad: bool,
@@ -410,11 +417,13 @@ class _MarginalLogLikelihood(torch.autograd.Function):
         hp_val_struct.hp_sig2_k = hp_sig2_k.item()
         if hp_sig2_f_val is not None:
             hp_val_struct.hp_sig2_f_val = hp_sig2_f_val.item()
+        if hp_sig2_f_grad is not None:
+            hp_val_struct.hp_sig2_f_grad = hp_sig2_f_grad.item()
         mll_result = _core.eval_mll(train_data, hp_val_struct, model_opts, return_mll_gradient=needs_grad)
         if needs_grad:
             ctx.mll_hp_grad_struct = mll_result.mll_hp_grad_struct
             # Each gradient goes to its own input's dtype and device.
-            hp_tensor_tuple = (hp_gamma_vec, hp_kern_extra_vec, hp_sig2_k, hp_sig2_f_val)
+            hp_tensor_tuple = (hp_gamma_vec, hp_kern_extra_vec, hp_sig2_k, hp_sig2_f_val, hp_sig2_f_grad)
             ctx.like_list = [None if hp_tensor is None else hp_tensor.new_empty(0) for hp_tensor in hp_tensor_tuple]
         return torch.tensor(mll_result.mll, dtype=hp_gamma_vec.dtype, device=hp_gamma_vec.device)
 
@@ -434,6 +443,7 @@ class _MarginalLogLikelihood(torch.autograd.Function):
             scaled(mll_hp_grad_struct.d_mll_d_hp_kern_extra_vec, 1),
             scaled(mll_hp_grad_struct.d_mll_d_hp_sig2_k, 2),
             scaled(mll_hp_grad_struct.d_mll_d_hp_sig2_f_val, 3),
+            scaled(mll_hp_grad_struct.d_mll_d_hp_sig2_f_grad, 4),
             None,
             None,
             None,

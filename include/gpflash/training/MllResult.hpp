@@ -7,6 +7,7 @@
 #pragma once
 
 #include <armadillo>
+#include <string>
 
 #include "gpflash/core/Errors.hpp"         // the field checks below compose
 #include "gpflash/inputs/HpVal.hpp"        // HpVal, which fill_closed_form_hp_inplace writes into
@@ -50,6 +51,24 @@ inline void check_mll_result(const MllResult& mll_result, const char* caller) {
     check_finite_non_negative_val(mll_result.mean_model_eta, "MllResult::mean_model_eta", caller);
 
     check_mll_hp_grad(mll_result.mll_hp_grad_struct, caller);
+}
+
+// Every build, not only with GPFLASH_DEBUG_CHECKS: an MLL or MLL gradient that is not finite is a numerical failure of
+// this evaluation, raised as one, so a fit counts the start as failed instead of passing a NaN to the optimizer or
+// reporting an input error about the hyperparameters. A gradient not asked for is zero, so it passes.
+inline void check_mll_finite(const MllResult& mll_result, const char* caller) {
+    const MllHpGrad& mll_hp_grad_struct = mll_result.mll_hp_grad_struct;
+    const bool is_mll_finite = is_finite_val(mll_result.mll);
+    const bool is_grad_finite = mll_hp_grad_struct.d_mll_d_hp_gamma_vec.is_finite()
+            && mll_hp_grad_struct.d_mll_d_hp_kern_extra_vec.is_finite()
+            && is_finite_val(mll_hp_grad_struct.d_mll_d_hp_sig2_k)
+            && is_finite_val(mll_hp_grad_struct.d_mll_d_hp_sig2_f_val)
+            && is_finite_val(mll_hp_grad_struct.d_mll_d_hp_sig2_f_grad);
+    if (!is_mll_finite || !is_grad_finite)
+        throw ErrorNumericalFailure(
+                std::string("gpflash::") + caller + ": the " + (is_mll_finite ? "MLL gradient" : "MLL")
+                + " is not finite (MLL = " + to_val_string(mll_result.mll)
+                + "), so the factorization lost its precision at these inputs.");
 }
 
 // Whatever this evaluation resolved in closed form rather than reading from its inputs, copied into a fitted HpVal.

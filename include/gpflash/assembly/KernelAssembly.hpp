@@ -21,6 +21,7 @@
 #include "gpflash/inputs/EigMaxUbMethod.hpp"                // EigMaxUbMethod
 #include "gpflash/inputs/HpVal.hpp"                         // calc_hp_kern_extra_ptr
 #include "gpflash/inputs/SymmetrySpec.hpp"                  // SymmetrySpec
+#include "gpflash/inputs/TrainingData.hpp"                  // calc_n_row
 #include "gpflash/kernels/KernelBase.hpp"                   // the kernel contract
 #include "gpflash/linear_algebra/InnerProducts.hpp"         // fill_inner_prod_self_lower_tri
 #include "gpflash/preconditioning/ConditionedCholesky.hpp"  // build_eta_terms
@@ -31,7 +32,12 @@ namespace detail {
 
 // Everything assembly produces, returned by value rather than through out-params.
 struct KernelAssembly {
-    // The one n_train by n_train buffer: K_corr on return, then overwritten in place by the later stages, which
+    // The points, and whether the model is gradient-enhanced, which gives each point n_dim + 1 rows of the buffer.
+    int n_train = 0;
+    int n_dim = 0;
+    bool has_f_grad = false;
+
+    // The one n_row by n_row buffer: K_corr on return, then overwritten in place by the later stages, which
     // differ by path. No _lower suffix: both triangles are live. Those stages write below the diagonal, while the
     // strict upper holds the kernel's c^(rdot) when the MLL gradient follows, so lower-triangle work must leave it
     // intact.
@@ -54,8 +60,17 @@ struct KernelAssembly {
 inline void check_kernel_assembly(const KernelAssembly& kern_assembly, const char* caller) {
     check_mat_not_empty(kern_assembly.Buffer_mat, "KernelAssembly::Buffer_mat", caller);
     check_mat_is_square(kern_assembly.Buffer_mat, "KernelAssembly::Buffer_mat", caller);
+    check_positive_count(kern_assembly.n_train, "KernelAssembly::n_train", caller);
+    check_positive_count(kern_assembly.n_dim, "KernelAssembly::n_dim", caller);
+    check_mat_n_rows(
+            kern_assembly.Buffer_mat,
+            static_cast<arma::uword>(calc_n_row(kern_assembly.n_train, kern_assembly.n_dim, kern_assembly.has_f_grad)),
+            "KernelAssembly::Buffer_mat",
+            caller,
+            "One row per point, or n_dim + 1 in a gradient-enhanced model.");
 
-    const arma::uword n_train = kern_assembly.Buffer_mat.n_rows;
+    // The arrays below hold one entry per training point, not per row.
+    const arma::uword n_train = static_cast<arma::uword>(kern_assembly.n_train);
 
     // One column per training point, or the MLL gradient's map derivative reads past the points it was built from.
     // Y is empty where the kernel runs no map, or where no MLL gradient follows.
@@ -65,7 +80,7 @@ inline void check_kernel_assembly(const KernelAssembly& kern_assembly, const cha
     check_mat_n_cols(
             kern_assembly.Ydot_nfeature_ntrain_mat, n_train, "KernelAssembly::Ydot_nfeature_ntrain_mat", caller);
 
-    // One norm per training point, which is Buffer_mat's square side.
+    // One norm per training point.
     check_vec_len(kern_assembly.ydot_train_sq_norm_vec, n_train, "KernelAssembly::ydot_train_sq_norm_vec", caller);
 
     // Empty without symmetry, or without an MLL gradient to read it; present, it spans the lower triangle exactly.
@@ -83,9 +98,11 @@ inline void check_kernel_assembly(const KernelAssembly& kern_assembly, const cha
     check_eta_terms(kern_assembly.kmat_eta_terms, caller);
 }
 
-// Whether K has a unit diagonal: a symmetry sum varies it whatever the base kernel's own diagonal is.
-inline bool is_model_kern_diag_unity(const kernel::KernelBase& kern_fun, const SymmetrySpec& symmetry_spec) {
-    return kern_fun.is_kern_diag_unity() && !symmetry_spec.is_on();
+// Whether K has a unit diagonal: a symmetry sum varies it whatever the base kernel's own diagonal is, and so do
+// gradient rows, at f_grad_diag_scale gamma_d^2.
+inline bool is_model_kern_diag_unity(
+        const kernel::KernelBase& kern_fun, const SymmetrySpec& symmetry_spec, const bool has_f_grad) {
+    return kern_fun.is_kern_diag_unity() && !symmetry_spec.is_on() && !has_f_grad;
 }
 
 // calc_kern_diag_noise_vec under this model's diagonal rule (is_model_kern_diag_unity). A posterior keeps its build's
@@ -93,15 +110,18 @@ inline bool is_model_kern_diag_unity(const kernel::KernelBase& kern_fun, const S
 inline arma::vec calc_model_kern_diag_noise_vec(
         const kernel::KernelBase& kern_fun,
         const SymmetrySpec& symmetry_spec,
+        const bool has_f_grad,
         const arma::vec& noise_var_vec,
         const double hp_sig2_k) {
-    return calc_kern_diag_noise_vec(noise_var_vec, hp_sig2_k, is_model_kern_diag_unity(kern_fun, symmetry_spec));
+    return calc_kern_diag_noise_vec(
+            noise_var_vec, hp_sig2_k, is_model_kern_diag_unity(kern_fun, symmetry_spec, has_f_grad));
 }
 
 // Builds K_corr, K plus any kern_diag_noise_vec on its diagonal and scaled to a unit diagonal where needed, and the
-// nugget's terms on it. eval_grad keeps what only the MLL gradient reads. n_post_cond_obs_max widens the nugget's
-// bound by that many rows; a fit passes 0. buffer_ptr, if set, holds at least n_train^2 doubles that Buffer_mat
-// uses instead of allocating: a posterior's reserved factor buffer, or the buffer a fit's evaluations share.
+// nugget's terms on it. has_f_grad adds each point's gradient rows, so K_corr is (n_row, n_row). eval_grad keeps what
+// only the MLL gradient reads. n_post_cond_obs_max widens the nugget's bound by that many rows; a fit passes 0.
+// buffer_ptr, if set, holds at least n_row^2 doubles that Buffer_mat uses instead of allocating: a posterior's reserved
+// factor buffer, or the buffer a fit's evaluations share.
 inline KernelAssembly build_kern_assembly(
         const kernel::KernelBase& kern_fun,
         const arma::mat& X_ndim_ntrain_mat,
@@ -112,16 +132,21 @@ inline KernelAssembly build_kern_assembly(
         const double cond_max,
         const EigMaxUbMethod kmat_eig_max_ub_method,
         const int n_post_cond_obs_max,
+        const bool has_f_grad,
         const bool eval_grad,
         const arma::vec& kern_diag_noise_vec,
         double* const buffer_ptr = nullptr) {
     KernelAssembly kern_assembly;
-    const arma::uword n_train = X_ndim_ntrain_mat.n_cols;
+    kern_assembly.n_train = static_cast<int>(X_ndim_ntrain_mat.n_cols);
+    kern_assembly.n_dim = static_cast<int>(X_ndim_ntrain_mat.n_rows);
+    kern_assembly.has_f_grad = has_f_grad;
+    const arma::uword n_row =
+            static_cast<arma::uword>(calc_n_row(kern_assembly.n_train, kern_assembly.n_dim, has_f_grad));
     // Strict, so no fill below can reallocate it away from the caller's memory. Current Armadillo moves the view
     // itself; an older release may copy it here, so Buffer_mat is then a buffer of its own and a caller relying on the
     // view (build_posterior_precompute) checks for that.
     if (buffer_ptr != nullptr)
-        kern_assembly.Buffer_mat = arma::mat(buffer_ptr, n_train, n_train, /*copy_aux_mem=*/false, /*strict=*/true);
+        kern_assembly.Buffer_mat = arma::mat(buffer_ptr, n_row, n_row, /*copy_aux_mem=*/false, /*strict=*/true);
 
     // Same center and hyperparameters to both calls, so Ydot is the scaled form of this Y.
     if (eval_grad)
@@ -140,6 +165,17 @@ inline KernelAssembly build_kern_assembly(
                 kern_assembly.ydot_train_sq_norm_vec,
                 eval_grad ? &kern_assembly.kern_common_rdot_mirror_packed_vec : nullptr,
                 kern_assembly.Buffer_mat);
+    } else if (has_f_grad) {
+        // The fill takes differences and forms no norms, and the assembly's check requires them.
+        kern_assembly.ydot_train_sq_norm_vec = arma::sum(arma::square(kern_assembly.Ydot_nfeature_ntrain_mat), 0).t();
+        kern_assembly.Buffer_mat.set_size(n_row, n_row);
+        fill_kmat_with_f_grad_lower_tri(
+                kern_fun,
+                kern_assembly.Ydot_nfeature_ntrain_mat,
+                hp_gamma_vec,
+                hp_kern_extra_ptr,
+                /*store_hp_grad_factors=*/eval_grad,
+                kern_assembly.Buffer_mat);
     } else {
         // The norms are copied off the Gram diagonal before K's own diagonal replaces it, so a later query's k_*
         // reads the norms K was built from.
@@ -157,7 +193,9 @@ inline KernelAssembly build_kern_assembly(
     // A unit diagonal skips the scaling; test_gpflash_kernel_contract and build_eta_terms check that claim.
     const bool has_noise_in_K_corr = !kern_diag_noise_vec.is_empty();
     if (has_noise_in_K_corr) kern_assembly.Buffer_mat.diag() += kern_diag_noise_vec;
-    const bool is_kern_diag_unity = is_model_kern_diag_unity(kern_fun, symmetry_spec) && !has_noise_in_K_corr;
+
+    const bool is_kern_diag_unity =
+            is_model_kern_diag_unity(kern_fun, symmetry_spec, has_f_grad) && !has_noise_in_K_corr;
     kern_assembly.kmat_eta_terms = build_eta_terms(
             is_kern_diag_unity,
             kern_assembly.Buffer_mat,

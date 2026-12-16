@@ -236,7 +236,7 @@ bool test_condition_bound() {
                     const arma::vec kern_diag_noise_vec = gpflash::detail::calc_kern_diag_noise_vec(
                             noise_var_vec,
                             hp_sig2_k,
-                            gpflash::detail::is_model_kern_diag_unity(kern_fun, model.second));
+                            gpflash::detail::is_model_kern_diag_unity(kern_fun, model.second, /*has_f_grad=*/false));
                     gpflash::detail::KernelAssembly kern_assembly = gpflash::detail::build_kern_assembly(
                             kern_fun,
                             X_ndim_ntrain_mat,
@@ -247,6 +247,7 @@ bool test_condition_bound() {
                             cond_max,
                             eig_max_ub_method,
                             /*n_post_cond_obs_max=*/0,
+                            /*has_f_grad=*/false,
                             /*eval_grad=*/false,
                             kern_diag_noise_vec);
                     gpflash::detail::build_sigma_corr_inplace(

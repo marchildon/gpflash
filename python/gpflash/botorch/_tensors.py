@@ -45,6 +45,9 @@ def to_sig2_f_val_request(sig2_f_val_tensor: Tensor | None) -> Sig2FValRequest:
     one value when every point shares it, which keeps GpFlash's single-variance path; otherwise each point's."""
     if sig2_f_val_tensor is None:
         return -1.0
+    # The cast below would drop an imaginary part.
+    if sig2_f_val_tensor.is_complex():
+        raise TypeError(f"train_Yvar must be real; got {sig2_f_val_tensor.dtype}.")
     sig2_f_val_vec = sig2_f_val_tensor.detach().cpu().numpy().astype(np.float64).ravel()
     # Refused here, since one negative value shared by every point would read as a request to estimate the noise
     # variance.

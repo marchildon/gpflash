@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <algorithm>  // std::min
 #include <armadillo>
 #include <cmath>
 #include <cstddef>  // std::ptrdiff_t
@@ -122,33 +123,36 @@ inline void fill_eta_bound_data(
     const int n_row = static_cast<int>(M_precon_mat_lower.n_rows);
     if (n_row <= 1) return;  // already perfectly conditioned: no nugget, no active row
 
-    // Each row's off-diagonal absolute sum. One buffer per thread, allocated before the region opens because an
-    // exception escaping an OpenMP block terminates.
+    // Each row's off-diagonal absolute sum, one block of rows at a time: row i's entries left of the diagonal, read as
+    // the block's contiguous segment of each column j < i, then its column below the diagonal. A row's sum is formed
+    // by one thread in a fixed order, straight into its entry, so the sums, and with them eta, are the same at any
+    // thread count, with no scratch. The lower triangle is read twice, an O(n_row^2) cost beside the factorization's
+    // O(n_row^3). Every block reads about n_row times its width, so a static schedule balances them.
     const int n_thread = (n_row >= PERF_OMP_MIN_N_POINT) ? GPFLASH_OMP_MAX_THREADS() : 1;
-    arma::vec abs_row_sum_M_precon_thread_vec(static_cast<arma::uword>(n_thread) * n_row, arma::fill::zeros);
+    const int n_row_sum_chunk = (n_row + PERF_OMP_ROW_SUM_CHUNK - 1) / PERF_OMP_ROW_SUM_CHUNK;
     arma::vec abs_row_sum_M_precon_vec(n_row, arma::fill::zeros);
-#pragma omp parallel if (n_row >= PERF_OMP_MIN_N_POINT) num_threads(n_thread)
-    {
-        double* GPFLASH_RESTRICT abs_row_sum_M_precon_local_ptr = abs_row_sum_M_precon_thread_vec.memptr()
-                + static_cast<std::ptrdiff_t>(GPFLASH_OMP_THREAD_NUM()) * n_row;
-#pragma omp for schedule(dynamic, PERF_OMP_ROW_SUM_CHUNK) nowait
-        for (int i_col = 0; i_col < n_row; ++i_col) {
+    double* abs_row_sum_M_precon_ptr = abs_row_sum_M_precon_vec.memptr();
+#pragma omp parallel for schedule(static) if (n_row >= PERF_OMP_MIN_N_POINT) num_threads(n_thread)
+    for (int i_row_sum_chunk = 0; i_row_sum_chunk < n_row_sum_chunk; ++i_row_sum_chunk) {
+        const int i_row_begin = i_row_sum_chunk * PERF_OMP_ROW_SUM_CHUNK;
+        const int i_row_end = std::min(n_row, i_row_begin + PERF_OMP_ROW_SUM_CHUNK);
+        double* GPFLASH_RESTRICT chunk_sum_ptr = abs_row_sum_M_precon_ptr + i_row_begin;
+        // Left of the diagonal: column j holds rows max(j + 1, i_row_begin) to i_row_end - 1 of this block.
+        for (int i_col = 0; i_col + 1 < i_row_end; ++i_col) {
             const double* GPFLASH_RESTRICT col_ptr = M_precon_mat_lower.colptr(i_col);
-            double col_sum = 0.0;
-
-            GPFLASH_OMP_SIMD_REDUCTION(+ : col_sum)
-            for (int i_row = i_col + 1; i_row < n_row; ++i_row) {
-                const double abs_M_precon_ij = std::fabs(col_ptr[i_row]);
-                col_sum += abs_M_precon_ij;
-                abs_row_sum_M_precon_local_ptr[i_row] += abs_M_precon_ij;
-            }
-            abs_row_sum_M_precon_local_ptr[i_col] += col_sum;
+            const int i_row_first = std::max(i_col + 1, i_row_begin);
+            GPFLASH_OMP_SIMD
+            for (int i_row = i_row_first; i_row < i_row_end; ++i_row)
+                chunk_sum_ptr[i_row - i_row_begin] += std::fabs(col_ptr[i_row]);
         }
-    }
-    for (int i_thread = 0; i_thread < n_thread; ++i_thread) {
-        const double* GPFLASH_RESTRICT thread_ptr =
-                abs_row_sum_M_precon_thread_vec.memptr() + static_cast<std::ptrdiff_t>(i_thread) * n_row;
-        for (int i_row = 0; i_row < n_row; ++i_row) abs_row_sum_M_precon_vec(i_row) += thread_ptr[i_row];
+        // Below the diagonal: row i's entries right of it are column i's below it.
+        for (int i_row = i_row_begin; i_row < i_row_end; ++i_row) {
+            const double* GPFLASH_RESTRICT col_ptr = M_precon_mat_lower.colptr(i_row);
+            double col_sum = 0.0;
+            GPFLASH_OMP_SIMD_REDUCTION(+ : col_sum)
+            for (int i_below = i_row + 1; i_below < n_row; ++i_below) col_sum += std::fabs(col_ptr[i_below]);
+            chunk_sum_ptr[i_row - i_row_begin] += col_sum;
+        }
     }
 
     // The bound is max_i (M_ii + sum_{j != i} |M_ij|). Every M_ii of M_precon is 1, so it factors out of the

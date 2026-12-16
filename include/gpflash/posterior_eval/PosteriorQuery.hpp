@@ -14,12 +14,17 @@
  * routing a single query through the batch path's dgemm/dtrsm is slower than its own level-2 path. The resulting
  * _vec/_mat pair in each stage is intentional and must not be merged.
  *
- * post_opts selects the fields to fill; the work behind an unselected one is skipped, not computed and dropped.
+ * post_opts selects the fields to fill; the work behind an unselected one is skipped, not computed and dropped. A
+ * gradient-enhanced model asked for the mean alone leaves after its scaled point: that mean needs no k_*
+ * (PosteriorEval.hpp), whose n_row entries are the cost of every other stage.
  */
 #pragma once
 
+#include <algorithm>  // std::max, std::min
 #include <armadillo>
+#include <limits>   // quiet_NaN
 #include <utility>  // std::move
+#include <vector>
 
 #include "gpflash/assembly/PosteriorCovariance.hpp"         // calc_cross_kern_vec, calc_cross_kern_mat
 #include "gpflash/assembly/SymmetryMatrix.hpp"              // calc_mirrored_point_vec, calc_mirrored_points_mat
@@ -104,13 +109,15 @@ inline bool has_mean_model_var_term(const PosteriorOptions& post_opts, const Pos
 // ── The batch cross-covariance, which the joint posterior shares ────────────
 
 // The first stage of a batch query: the scaled query points, their squared norms, and the cross-covariance K_* against
-// the training points. c^(rdot), which only the posterior gradient reads, is formed only with keep_kern_common_rdot.
+// the training points. c^(rdot), which only the posterior gradient reads, is kept only with keep_kern_common_rdot, as
+// is c^(rdot2) for a gradient-enhanced model, whose K_* has its n_row rows.
 struct PostCrossCovBatch {
     arma::mat Ydot_nfeature_npost_mat;
     arma::vec ydot_post_sq_norm_vec;  // (n_post)
-    arma::mat K_ntrain_npost_mat;
+    arma::mat K_nrow_npost_mat;
     arma::mat kern_common_rdot_ntrain_npost_mat;         // empty without keep_kern_common_rdot
     arma::mat kern_common_rdot_mirror_ntrain_npost_mat;  // empty also without a symmetry model
+    arma::mat kern_common_rdot2_ntrain_npost_mat;        // empty also for a gradient-free model
 };
 
 inline PostCrossCovBatch build_post_cross_cov_batch(
@@ -121,19 +128,30 @@ inline PostCrossCovBatch build_post_cross_cov_batch(
     const double* hp_kern_extra_ptr = calc_hp_kern_extra_ptr(post_precompute.hp_kern_extra_vec);
     PostCrossCovBatch post_cross_cov;
 
-    // The squared norms are formed once: the cross-covariance reads them, and the variance again as the prior variance.
+    // The squared norms are formed once: the gradient-free cross-covariance reads them, and the variance reads them
+    // again as the prior variance.
     post_cross_cov.Ydot_nfeature_npost_mat = calc_scaled_post_points_mat(
             kern_fun, post_precompute, X_ndim_npost_mat, post_cross_cov.ydot_post_sq_norm_vec);
 
-    // The cross-covariance against the training points, with c^(rdot) where asked for.
-    post_cross_cov.K_ntrain_npost_mat = calc_cross_kern_mat(
-            kern_fun,
-            post_precompute.Ydot_nfeature_ntrain_mat,
-            post_precompute.ydot_train_sq_norm_vec,
-            post_cross_cov.Ydot_nfeature_npost_mat,
-            post_cross_cov.ydot_post_sq_norm_vec,
-            hp_kern_extra_ptr,
-            keep_kern_common_rdot ? &post_cross_cov.kern_common_rdot_ntrain_npost_mat : nullptr);
+    // The cross-covariance against the training points, with its factors where asked for.
+    if (post_precompute.has_f_grad) {
+        post_cross_cov.K_nrow_npost_mat = kern_fun.calc_cross_kern_with_f_grad_mat(
+                post_precompute.Ydot_ntrain_nfeature_mat,
+                post_cross_cov.Ydot_nfeature_npost_mat,
+                post_precompute.hp_gamma_vec,
+                hp_kern_extra_ptr,
+                keep_kern_common_rdot ? &post_cross_cov.kern_common_rdot_ntrain_npost_mat : nullptr,
+                keep_kern_common_rdot ? &post_cross_cov.kern_common_rdot2_ntrain_npost_mat : nullptr);
+    } else {
+        post_cross_cov.K_nrow_npost_mat = calc_cross_kern_mat(
+                kern_fun,
+                post_precompute.Ydot_nfeature_ntrain_mat,
+                post_precompute.ydot_train_sq_norm_vec,
+                post_cross_cov.Ydot_nfeature_npost_mat,
+                post_cross_cov.ydot_post_sq_norm_vec,
+                hp_kern_extra_ptr,
+                keep_kern_common_rdot ? &post_cross_cov.kern_common_rdot_ntrain_npost_mat : nullptr);
+    }
 
     // The mirrored term, against the query points' mirror images, whose squared norms are unchanged.
     if (post_precompute.symmetry_spec.is_on()) {
@@ -147,7 +165,7 @@ inline PostCrossCovBatch build_post_cross_cov_batch(
                 post_cross_cov.ydot_post_sq_norm_vec,
                 hp_kern_extra_ptr,
                 keep_kern_common_rdot ? &post_cross_cov.kern_common_rdot_mirror_ntrain_npost_mat : nullptr);
-        post_cross_cov.K_ntrain_npost_mat += post_precompute.symmetry_spec.parity_sign() * K_mirror_ntrain_npost_mat;
+        post_cross_cov.K_nrow_npost_mat += post_precompute.symmetry_spec.parity_sign() * K_mirror_ntrain_npost_mat;
     }
 
     return post_cross_cov;
@@ -212,19 +230,48 @@ inline PosteriorResult eval_precompute(
     // 1. cross-covariance k_* between the training points and this query, measured from the same center.
     const arma::vec ydot_post_vec = kern_fun.calc_scaled_feature_point_vec(
             x_post_vec, post_precompute.x_center_vec, post_precompute.hp_gamma_vec, post_precompute.hp_kern_extra_vec);
-    // Formed once: the cross-covariance reads it, and stage 3 reads it again as the prior variance.
+    // Formed once: the gradient-free cross-covariance reads it, and stage 3 reads it as the prior variance.
     const double ydot_post_sq_norm = arma::dot(ydot_post_vec, ydot_post_vec);
+    PosteriorResult post_result;
+    // A gradient-enhanced mean and its gradient, without the variance, form no k_* (PosteriorEval.hpp).
+    if (post_precompute.has_f_grad && !needs_solve) {
+        arma::vec d_mean_post_d_x_post_vec;
+        const double mean_post_val = calc_mean_post_val_with_f_grad(
+                kern_fun,
+                post_precompute,
+                x_post_vec,
+                ydot_post_vec,
+                ydot_post_sq_norm,
+                hp_kern_extra_ptr,
+                post_opts.return_mean_gradient ? &d_mean_post_d_x_post_vec : nullptr);
+        if (post_opts.return_mean) post_result.mean_post_vec = arma::vec{mean_post_val};
+        if (post_opts.return_mean_gradient) post_result.d_mean_post_d_x_post_ndim_npost_mat = d_mean_post_d_x_post_vec;
+        GPFLASH_CHECK(check_posterior_result(post_result, "eval_precompute"));
+        return post_result;
+    }
     arma::vec kern_common_rdot_post_vec;
-    // Null skips c^(rdot), which only the posterior gradient reads.
+    arma::vec kern_common_rdot2_post_vec;  // a gradient-enhanced model's
+    // Null skips c^(rdot) in a gradient-free model. A gradient-enhanced k_* reads it either way.
     arma::vec* kern_common_rdot_post_vec_out = needs_gradient ? &kern_common_rdot_post_vec : nullptr;
-    arma::vec k_post_vec = calc_cross_kern_vec(
-            kern_fun,
-            post_precompute.Ydot_ntrain_nfeature_mat,
-            post_precompute.ydot_train_sq_norm_vec,
-            ydot_post_vec,
-            ydot_post_sq_norm,
-            hp_kern_extra_ptr,
-            kern_common_rdot_post_vec_out);
+    arma::vec k_post_vec;
+    if (post_precompute.has_f_grad) {
+        k_post_vec = kern_fun.calc_cross_kern_with_f_grad_vec(
+                post_precompute.Ydot_ntrain_nfeature_mat,
+                ydot_post_vec,
+                post_precompute.hp_gamma_vec,
+                hp_kern_extra_ptr,
+                kern_common_rdot_post_vec_out,
+                needs_gradient ? &kern_common_rdot2_post_vec : nullptr);
+    } else {
+        k_post_vec = calc_cross_kern_vec(
+                kern_fun,
+                post_precompute.Ydot_ntrain_nfeature_mat,
+                post_precompute.ydot_train_sq_norm_vec,
+                ydot_post_vec,
+                ydot_post_sq_norm,
+                hp_kern_extra_ptr,
+                kern_common_rdot_post_vec_out);
+    }
     // The mirrored term, against the query point's mirror image, whose squared norm is unchanged.
     arma::vec kern_common_rdot_mirror_post_vec;
     if (post_precompute.symmetry_spec.is_on()) {
@@ -242,7 +289,6 @@ inline PosteriorResult eval_precompute(
     }
 
     // 2. mean: the prior mean at this query, plus one dot against the fit-time residual solve.
-    PosteriorResult post_result;
     if (post_opts.return_mean)
         post_result.mean_post_vec = arma::vec{calc_mean_post_val(post_precompute, x_post_vec, k_post_vec)};
 
@@ -275,7 +321,7 @@ inline PosteriorResult eval_precompute(
             // both.
             if (!mean_model_var_coef_vec.is_empty())
                 lin_sol_L_k_post_vec += (1.0 / post_precompute.hp_sig2_k)
-                        * (post_precompute.lin_sol_L_Basis_ntrain_nbasis_mat * mean_model_var_coef_vec);
+                        * (post_precompute.lin_sol_L_Basis_nrow_nbasis_mat * mean_model_var_coef_vec);
             // Dead after the variance dot, so the back solve runs in place: no second buffer.
             solve_chol_transpose_vec_inplace(post_precompute.L_Sigma_factor, lin_sol_L_k_post_vec);
             lin_sol_sigma_k_post_vec = std::move(lin_sol_L_k_post_vec);
@@ -290,7 +336,8 @@ inline PosteriorResult eval_precompute(
                 x_post_vec,
                 ydot_post_vec,
                 kern_common_rdot_post_vec,
-                kern_common_rdot_mirror_post_vec);
+                kern_common_rdot_mirror_post_vec,
+                kern_common_rdot2_post_vec);
     if (post_opts.return_var_gradient) {
         post_result.d_var_post_d_x_post_ndim_npost_mat = calc_d_var_post_d_x_post_vec(
                 kern_fun,
@@ -298,6 +345,7 @@ inline PosteriorResult eval_precompute(
                 ydot_post_vec,
                 kern_common_rdot_post_vec,
                 kern_common_rdot_mirror_post_vec,
+                kern_common_rdot2_post_vec,
                 lin_sol_sigma_k_post_vec);
         // The mean model variance's basis term, 2 d(basis(x')^T s)/d(x').
         if (!mean_model_var_coef_vec.is_empty())
@@ -309,26 +357,39 @@ inline PosteriorResult eval_precompute(
     return post_result;
 }
 
-// Batch counterpart, on DGEMM and DTRSM.
-inline PosteriorResult eval_precompute(
+// Whether a batch forms K_* and other (n_row, n_post) matrices. A mean-only request takes a path that does not
+// (PosteriorEval.hpp), except in a gradient-free symmetry model.
+inline bool forms_cross_cov_batch(const PosteriorOptions& post_opts, const PosteriorPrecompute& post_precompute) {
+    const bool needs_solve = post_opts.return_var || post_opts.return_var_gradient;
+    return needs_solve || (!post_precompute.has_f_grad && post_precompute.symmetry_spec.is_on());
+}
+
+// Batch counterpart, on DGEMM and DTRSM, for checked points, all at once.
+inline PosteriorResult eval_precompute_batch(
         const kernel::KernelBase& kern_fun,
         const PosteriorPrecompute& post_precompute,
         const arma::mat& X_ndim_npost_mat,
         const PosteriorOptions& post_opts) {
-    check_post_points(
-            X_ndim_npost_mat, post_precompute, post_opts.check_query_finite, "X_ndim_npost_mat", "GpPosterior::eval");
-    // Nothing asked for, nothing to build.
-    if (is_empty_request(post_opts)) return PosteriorResult{};
-    check_posterior_request(post_opts, post_precompute);
-
     const bool needs_gradient = post_opts.return_mean_gradient || post_opts.return_var_gradient;
     const bool needs_solve = post_opts.return_var || post_opts.return_var_gradient;
     const double* hp_kern_extra_ptr = calc_hp_kern_extra_ptr(post_precompute.hp_kern_extra_vec);
 
-    // Without the variance, the queries go in blocks (PosteriorEval.hpp), except for a symmetry model.
-    if (!needs_solve && !post_precompute.symmetry_spec.is_on()) {
-        PosteriorResult post_result;
+    PosteriorResult post_result;
+    // The mean-only paths: a gradient-free model's in blocks of queries, a gradient-enhanced one's without K_*.
+    if (!forms_cross_cov_batch(post_opts, post_precompute) && !post_precompute.has_f_grad) {
         arma::vec mean_post_vec = calc_mean_post_val_vec_in_blocks(
+                kern_fun,
+                post_precompute,
+                X_ndim_npost_mat,
+                hp_kern_extra_ptr,
+                post_opts.return_mean_gradient ? &post_result.d_mean_post_d_x_post_ndim_npost_mat : nullptr);
+        if (post_opts.return_mean) post_result.mean_post_vec = std::move(mean_post_vec);
+        GPFLASH_CHECK(check_posterior_result(post_result, "eval_precompute"));
+        return post_result;
+    }
+
+    if (!forms_cross_cov_batch(post_opts, post_precompute)) {
+        arma::vec mean_post_vec = calc_mean_post_val_vec_with_f_grad(
                 kern_fun,
                 post_precompute,
                 X_ndim_npost_mat,
@@ -346,26 +407,26 @@ inline PosteriorResult eval_precompute(
     const arma::vec& ydot_post_sq_norm_vec = post_cross_cov.ydot_post_sq_norm_vec;
     const arma::mat& kern_common_rdot_ntrain_npost_mat = post_cross_cov.kern_common_rdot_ntrain_npost_mat;
     const arma::mat& kern_common_rdot_mirror_ntrain_npost_mat = post_cross_cov.kern_common_rdot_mirror_ntrain_npost_mat;
-    arma::mat& K_ntrain_npost_mat = post_cross_cov.K_ntrain_npost_mat;
+    const arma::mat& kern_common_rdot2_ntrain_npost_mat = post_cross_cov.kern_common_rdot2_ntrain_npost_mat;
+    arma::mat& K_nrow_npost_mat = post_cross_cov.K_nrow_npost_mat;
 
     // 2. means: the prior mean at every query, plus one DGEMV.
-    PosteriorResult post_result;
     if (post_opts.return_mean)
-        post_result.mean_post_vec = calc_mean_post_val_vec(post_precompute, X_ndim_npost_mat, K_ntrain_npost_mat);
+        post_result.mean_post_vec = calc_mean_post_val_vec(post_precompute, X_ndim_npost_mat, K_nrow_npost_mat);
 
     // 3. variances, one triangular solve over all the columns.
-    arma::mat lin_sol_sigma_K_ntrain_npost_mat;
+    arma::mat lin_sol_sigma_K_nrow_npost_mat;
     // mean_model_var_coef_nbasis_npost_mat memory: IN L_Zt^-1 u, OUT s = Zt^-1 u, one column per query.
     arma::mat mean_model_var_coef_nbasis_npost_mat;
     if (needs_solve) {
-        // K_ntrain_npost_mat is dead once the means have read it, so it becomes the solve's buffer.
-        arma::mat lin_sol_L_K_ntrain_npost_mat = std::move(K_ntrain_npost_mat);
-        solve_chol_forward_mat_inplace(post_precompute.L_Sigma_factor, lin_sol_L_K_ntrain_npost_mat);
+        // K_nrow_npost_mat is dead once the means have read it, so it becomes the solve's buffer.
+        arma::mat lin_sol_L_K_nrow_npost_mat = std::move(K_nrow_npost_mat);
+        solve_chol_forward_mat_inplace(post_precompute.L_Sigma_factor, lin_sol_L_K_nrow_npost_mat);
         // The mean model variances, as in the single query.
         arma::vec mean_model_var_post_vec;
         if (has_mean_model_var_term(post_opts, post_precompute)) {
             mean_model_var_coef_nbasis_npost_mat = calc_lin_sol_L_mean_model_gram_basis_residual_mat(
-                    post_precompute, X_ndim_npost_mat, lin_sol_L_K_ntrain_npost_mat);
+                    post_precompute, X_ndim_npost_mat, lin_sol_L_K_nrow_npost_mat);
             mean_model_var_post_vec = arma::sum(arma::square(mean_model_var_coef_nbasis_npost_mat), 0).t();
             solve_chol_transpose_mat_inplace(
                     post_precompute.L_mean_model_gram_mat_lower, mean_model_var_coef_nbasis_npost_mat);
@@ -374,16 +435,16 @@ inline PosteriorResult eval_precompute(
             const arma::vec kern_diag_val_vec = calc_kern_diag_post_val_vec(
                     kern_fun, post_precompute, Ydot_nfeature_npost_mat, ydot_post_sq_norm_vec, hp_kern_extra_ptr);
             post_result.var_post_vec = calc_var_post_val_vec(
-                    post_precompute, kern_diag_val_vec, lin_sol_L_K_ntrain_npost_mat, mean_model_var_post_vec);
+                    post_precompute, kern_diag_val_vec, lin_sol_L_K_nrow_npost_mat, mean_model_var_post_vec);
         }
         if (post_opts.return_var_gradient) {
             // The mean model variance's training-point term joins the solve, as in the single query.
             if (!mean_model_var_coef_nbasis_npost_mat.is_empty())
-                lin_sol_L_K_ntrain_npost_mat += (1.0 / post_precompute.hp_sig2_k)
-                        * (post_precompute.lin_sol_L_Basis_ntrain_nbasis_mat * mean_model_var_coef_nbasis_npost_mat);
+                lin_sol_L_K_nrow_npost_mat += (1.0 / post_precompute.hp_sig2_k)
+                        * (post_precompute.lin_sol_L_Basis_nrow_nbasis_mat * mean_model_var_coef_nbasis_npost_mat);
             // In place: the forward half is dead once the variance above has read it.
-            solve_chol_transpose_mat_inplace(post_precompute.L_Sigma_factor, lin_sol_L_K_ntrain_npost_mat);
-            lin_sol_sigma_K_ntrain_npost_mat = std::move(lin_sol_L_K_ntrain_npost_mat);
+            solve_chol_transpose_mat_inplace(post_precompute.L_Sigma_factor, lin_sol_L_K_nrow_npost_mat);
+            lin_sol_sigma_K_nrow_npost_mat = std::move(lin_sol_L_K_nrow_npost_mat);
         }
     }
 
@@ -395,7 +456,8 @@ inline PosteriorResult eval_precompute(
                 X_ndim_npost_mat,
                 Ydot_nfeature_npost_mat,
                 kern_common_rdot_ntrain_npost_mat,
-                kern_common_rdot_mirror_ntrain_npost_mat);
+                kern_common_rdot_mirror_ntrain_npost_mat,
+                kern_common_rdot2_ntrain_npost_mat);
     if (post_opts.return_var_gradient) {
         post_result.d_var_post_d_x_post_ndim_npost_mat = calc_d_var_post_d_x_post_batch_mat(
                 kern_fun,
@@ -403,7 +465,8 @@ inline PosteriorResult eval_precompute(
                 Ydot_nfeature_npost_mat,
                 kern_common_rdot_ntrain_npost_mat,
                 kern_common_rdot_mirror_ntrain_npost_mat,
-                std::move(lin_sol_sigma_K_ntrain_npost_mat));
+                kern_common_rdot2_ntrain_npost_mat,
+                std::move(lin_sol_sigma_K_nrow_npost_mat));
         // The mean model variance's basis term, as in the single query.
         if (!mean_model_var_coef_nbasis_npost_mat.is_empty())
             post_precompute.mean_model.add_d_mean_model_var_basis_term_d_x_post_inplace(
@@ -413,6 +476,104 @@ inline PosteriorResult eval_precompute(
     }
 
     GPFLASH_CHECK(check_posterior_result(post_result, "eval_precompute"));
+    return post_result;
+}
+
+// Queries per block for a batch that forms (n_row_max, n_post) matrices, so each stays near PERF_POST_VAR_BLOCK_N_ELEM
+// entries rather than growing with n_post.
+inline arma::uword calc_n_post_block(const arma::uword n_row_max) {
+    return std::max<arma::uword>(
+            PERF_POST_VAR_QUERY_BLOCK_MIN,
+            static_cast<arma::uword>(PERF_POST_VAR_BLOCK_N_ELEM) / std::max<arma::uword>(n_row_max, 1));
+}
+
+// block_fn(idx_begin, idx_last) for each block of n_post_block queries in turn, the last one possibly shorter.
+template <class BlockFn>
+inline void for_each_post_block(const arma::uword n_post, const arma::uword n_post_block, BlockFn&& block_fn) {
+    for (arma::uword idx_begin = 0; idx_begin < n_post; idx_begin += n_post_block)
+        block_fn(idx_begin, std::min(idx_begin + n_post_block, n_post) - 1);
+}
+
+// The batch query on checked points, n_post_block queries at a time, each block by eval_precompute_batch.
+inline PosteriorResult eval_precompute_in_blocks(
+        const kernel::KernelBase& kern_fun,
+        const PosteriorPrecompute& post_precompute,
+        const arma::mat& X_ndim_npost_mat,
+        const PosteriorOptions& post_opts,
+        arma::uword n_post_block) {
+    const arma::uword n_post = X_ndim_npost_mat.n_cols;
+    PosteriorResult post_result;
+    const arma::uword n_dim = X_ndim_npost_mat.n_rows;
+    if (post_opts.return_mean) post_result.mean_post_vec.set_size(n_post);
+    if (post_opts.return_var) post_result.var_post_vec.set_size(n_post);
+    if (post_opts.return_mean_gradient) post_result.d_mean_post_d_x_post_ndim_npost_mat.set_size(n_dim, n_post);
+    if (post_opts.return_var_gradient) post_result.d_var_post_d_x_post_ndim_npost_mat.set_size(n_dim, n_post);
+    for_each_post_block(n_post, n_post_block, [&](const arma::uword idx_begin, const arma::uword idx_last) {
+        const PosteriorResult block_result = eval_precompute_batch(
+                kern_fun, post_precompute, arma::mat(X_ndim_npost_mat.cols(idx_begin, idx_last)), post_opts);
+        if (post_opts.return_mean) post_result.mean_post_vec.subvec(idx_begin, idx_last) = block_result.mean_post_vec;
+        if (post_opts.return_var) post_result.var_post_vec.subvec(idx_begin, idx_last) = block_result.var_post_vec;
+        if (post_opts.return_mean_gradient)
+            post_result.d_mean_post_d_x_post_ndim_npost_mat.cols(idx_begin, idx_last) =
+                    block_result.d_mean_post_d_x_post_ndim_npost_mat;
+        if (post_opts.return_var_gradient)
+            post_result.d_var_post_d_x_post_ndim_npost_mat.cols(idx_begin, idx_last) =
+                    block_result.d_var_post_d_x_post_ndim_npost_mat;
+    });
+    return post_result;
+}
+
+inline PosteriorResult eval_precompute(
+        const kernel::KernelBase& kern_fun,
+        const PosteriorPrecompute& post_precompute,
+        const arma::mat& X_ndim_npost_mat,
+        const PosteriorOptions& post_opts) {
+    check_post_points(
+            X_ndim_npost_mat, post_precompute, post_opts.check_query_finite, "X_ndim_npost_mat", "GpPosterior::eval");
+    // Nothing asked for, nothing to build.
+    if (is_empty_request(post_opts)) return PosteriorResult{};
+    check_posterior_request(post_opts, post_precompute);
+
+    const arma::uword n_post = X_ndim_npost_mat.n_cols;
+    const arma::uword n_post_block = calc_n_post_block(static_cast<arma::uword>(post_precompute.n_row()));
+    if (!forms_cross_cov_batch(post_opts, post_precompute) || n_post <= n_post_block)
+        return eval_precompute_batch(kern_fun, post_precompute, X_ndim_npost_mat, post_opts);
+    return eval_precompute_in_blocks(kern_fun, post_precompute, X_ndim_npost_mat, post_opts, n_post_block);
+}
+
+// The query with PosteriorOptions::check_query_finite cleared. A point that is not finite is evaluated at the kernel's
+// center, so no NaN reaches the arithmetic or the postcondition, then its fields are overwritten with NaN: evaluated
+// as it is, a stationary kernel would give it the prior, which passes for a prediction. The points are copied only
+// when one is not finite.
+inline PosteriorResult eval_precompute_non_finite_as_nan(
+        const kernel::KernelBase& kern_fun,
+        const PosteriorPrecompute& post_precompute,
+        const arma::mat& X_ndim_npost_mat,
+        const PosteriorOptions& post_opts) {
+    std::vector<arma::uword> non_finite_idx_list;
+    for (arma::uword idx_post = 0; idx_post < X_ndim_npost_mat.n_cols; ++idx_post)
+        if (!X_ndim_npost_mat.col(idx_post).is_finite()) non_finite_idx_list.push_back(idx_post);
+    if (non_finite_idx_list.empty()) return eval_precompute(kern_fun, post_precompute, X_ndim_npost_mat, post_opts);
+
+    // The center has n_dim entries, so a query of the wrong width still reaches eval_precompute's own check.
+    arma::mat X_finite_ndim_npost_mat = X_ndim_npost_mat;
+    if (X_ndim_npost_mat.n_rows == post_precompute.x_center_vec.n_elem)
+        for (const arma::uword idx_post : non_finite_idx_list)
+            X_finite_ndim_npost_mat.col(idx_post) = post_precompute.x_center_vec;
+    // A single column goes through the single-query path, as the caller's vector would have.
+    PosteriorResult post_result = X_ndim_npost_mat.n_cols == 1
+            ? eval_precompute(kern_fun, post_precompute, arma::vec(X_finite_ndim_npost_mat.col(0)), post_opts)
+            : eval_precompute(kern_fun, post_precompute, X_finite_ndim_npost_mat, post_opts);
+
+    constexpr double nan_val = std::numeric_limits<double>::quiet_NaN();
+    for (const arma::uword idx_post : non_finite_idx_list) {
+        if (!post_result.mean_post_vec.is_empty()) post_result.mean_post_vec(idx_post) = nan_val;
+        if (!post_result.var_post_vec.is_empty()) post_result.var_post_vec(idx_post) = nan_val;
+        if (!post_result.d_mean_post_d_x_post_ndim_npost_mat.is_empty())
+            post_result.d_mean_post_d_x_post_ndim_npost_mat.col(idx_post).fill(nan_val);
+        if (!post_result.d_var_post_d_x_post_ndim_npost_mat.is_empty())
+            post_result.d_var_post_d_x_post_ndim_npost_mat.col(idx_post).fill(nan_val);
+    }
     return post_result;
 }
 

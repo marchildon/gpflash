@@ -9,7 +9,8 @@
 //   4) gradient_vs_fd        each path's gradient is its finite difference, with a mean model and under a mirror
 //   5) symmetry              an odd model's paths are odd and an even model's even, exactly
 //   6) eval_vs_paired        every path at every point is each point on its own path; a seed gives the same paths
-//   7) refusals              no paths for a kernel without a spectral draw; bad counts and path indices
+//   7) blocks_match          many points, which go in blocks, give what the same points give a few at a time
+//   8) refusals              no paths for a kernel without a spectral draw; bad counts and path indices
 #include <armadillo>
 #include <cmath>
 #include <cstdio>
@@ -282,6 +283,61 @@ bool test_eval_vs_paired(const char* name) {
     return report(name, err < gpflash_test::kTolAltPath && is_seed_same && is_other_seed_different, detail);
 }
 
+// With 20000 Fourier features a block holds 256 points, so 600 points go in three blocks; each block's values and
+// gradients match the same points evaluated in one call of fewer points, for eval and eval_paired alike. Rounding only:
+// a narrower call may take another BLAS path.
+bool test_blocks_match(const char* name) {
+    constexpr int kNFourierTerm = 20000;
+    constexpr arma::uword kNPost = 600;
+    constexpr arma::uword kNPostPart = 200;  // under one block
+    const gpflash::GpPosterior posterior = make_test_posterior(KernelId::SqExp);
+    const int n_path = 3;
+    const gpflash::PosteriorSamplePaths sample_paths =
+            posterior.make_sample_paths(n_path, 17, make_sample_path_opts(kNFourierTerm));
+    const arma::mat X_ndim_npost_mat = make_points(kNPost, 52);
+    arma::uvec idx_path_vec(kNPost);
+    for (arma::uword i_post = 0; i_post < kNPost; ++i_post) idx_path_vec(i_post) = i_post % n_path;
+
+    const arma::mat path_val_npost_npath_mat = sample_paths.eval(X_ndim_npost_mat);
+    const gpflash::SamplePathResult paired_result =
+            sample_paths.eval_paired(X_ndim_npost_mat, idx_path_vec, /*return_gradient=*/true);
+    double val_err = 0.0, paired_err = 0.0, grad_err = 0.0;
+    for (arma::uword idx_begin = 0; idx_begin < kNPost; idx_begin += kNPostPart) {
+        const arma::uword idx_last = idx_begin + kNPostPart - 1;
+        const arma::mat X_part_mat = X_ndim_npost_mat.cols(idx_begin, idx_last);
+        val_err = std::max(
+                val_err,
+                arma::abs(sample_paths.eval(X_part_mat) - path_val_npost_npath_mat.rows(idx_begin, idx_last)).max());
+        const gpflash::SamplePathResult part_result = sample_paths.eval_paired(
+                X_part_mat, arma::uvec(idx_path_vec.subvec(idx_begin, idx_last)), /*return_gradient=*/true);
+        paired_err = std::max(
+                paired_err,
+                arma::abs(part_result.path_val_vec - paired_result.path_val_vec.subvec(idx_begin, idx_last)).max());
+        grad_err = std::max(
+                grad_err,
+                arma::abs(
+                        part_result.d_path_val_d_x_post_ndim_npost_mat
+                        - paired_result.d_path_val_d_x_post_ndim_npost_mat.cols(idx_begin, idx_last))
+                        .max());
+    }
+    val_err /= arma::abs(path_val_npost_npath_mat).max();
+    paired_err /= arma::abs(paired_result.path_val_vec).max();
+    grad_err /= arma::abs(paired_result.d_path_val_d_x_post_ndim_npost_mat).max();
+    char detail[gpflash_test::kDetailLen];
+    std::snprintf(
+            detail,
+            sizeof(detail),
+            "eval %s  paired %s  gradient %s",
+            format_err(val_err).c_str(),
+            format_err(paired_err).c_str(),
+            format_err(grad_err).c_str());
+    return report(
+            name,
+            val_err < gpflash_test::kTolExact && paired_err < gpflash_test::kTolExact
+                    && grad_err < gpflash_test::kTolExact,
+            detail);
+}
+
 // Whether function threw ErrorNotImplemented.
 template <class Function>
 bool is_not_implemented(Function&& function) {
@@ -334,6 +390,7 @@ int main() {
     ok &= test_symmetry("symmetry: odd", TestModel::Odd);
     ok &= test_symmetry("symmetry: even", TestModel::Even);
     ok &= test_eval_vs_paired("eval_vs_paired");
+    ok &= test_blocks_match("blocks_match");
     ok &= test_refusals("refusals");
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
     return ok ? 0 : 1;

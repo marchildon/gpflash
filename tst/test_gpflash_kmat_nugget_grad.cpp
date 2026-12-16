@@ -77,8 +77,12 @@ bool test_eta_grad_vs_fd(const gpflash::kernel::KernelBase& kern_fun, const char
     const arma::vec active_row_kern_common_rdot_vec =
             harvest_active_row_kern_common_rdot(base_case.second, idx_K_corr_max_abs_row_sum);
 
-    const auto hp_grad_inputs =
-            gpflash::kernel::make_hp_grad_inputs(X_ndim_ntrain_mat, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
+    const auto hp_grad_inputs = gpflash::kernel::make_hp_grad_inputs(
+            X_ndim_ntrain_mat,
+            X_ndim_ntrain_mat,
+            hp_gamma_vec,
+            hp_kern_extra_vec,
+            /*has_f_grad=*/false);
     const arma::vec d_eta_d_hp_gamma_vec = gpflash::detail::calc_eta_term_hp_grad(
                                                    kern_fun,
                                                    hp_grad_inputs,
@@ -141,8 +145,12 @@ bool test_precon_scale_grad(
             /*eig_max_ub_margin=*/0.0,
             /*want_active_row=*/true);
 
-    const auto hp_grad_inputs =
-            gpflash::kernel::make_hp_grad_inputs(X_ndim_ntrain_mat, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
+    const auto hp_grad_inputs = gpflash::kernel::make_hp_grad_inputs(
+            X_ndim_ntrain_mat,
+            X_ndim_ntrain_mat,
+            hp_gamma_vec,
+            hp_kern_extra_vec,
+            /*has_f_grad=*/false);
 
     const arma::vec precon_scale_grad_vec = gpflash::detail::calc_eta_precon_scale_grad_vec(
             kern_fun.calc_d_kern_diag_d_hp_gamma_mat(hp_grad_inputs), kmat_eta_terms, n_dim);
@@ -173,8 +181,12 @@ bool test_extras_on_a_unit_diagonal_are_accepted(const char* name) {
     const arma::mat X_ndim_ntrain_mat = gpflash_test::make_points(n_dim, n_train);
     const arma::vec hp_gamma_vec(n_dim, arma::fill::ones);
     const arma::vec hp_kern_extra_vec{kRatQuadHpRho};
-    const auto hp_grad_inputs =
-            gpflash::kernel::make_hp_grad_inputs(X_ndim_ntrain_mat, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
+    const auto hp_grad_inputs = gpflash::kernel::make_hp_grad_inputs(
+            X_ndim_ntrain_mat,
+            X_ndim_ntrain_mat,
+            hp_gamma_vec,
+            hp_kern_extra_vec,
+            /*has_f_grad=*/false);
 
     gpflash::detail::EtaTerms kmat_eta_terms;
     kmat_eta_terms.cond_max = 1.0e4;

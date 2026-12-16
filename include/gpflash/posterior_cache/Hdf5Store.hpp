@@ -189,6 +189,34 @@ inline bool has_array(const std::string& path, const char* array_name) {
     return array_exists > 0;
 }
 
+// The names of every object at the top of the file, or false for a file that will not open or list.
+inline bool list_root_names(const std::string& path, std::vector<std::string>& names_out) {
+    names_out.clear();
+    const arma::hdf5_misc::hdf5_suspend_printing_errors quiet_hdf5;
+    const hid_t file_id = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    if (file_id < 0) return false;
+    H5G_info_t group_info;
+    bool is_listed = H5Gget_info(file_id, &group_info) >= 0;
+    for (hsize_t i_link = 0; is_listed && i_link < group_info.nlinks; ++i_link) {
+        const ssize_t n_char =
+                H5Lget_name_by_idx(file_id, ".", H5_INDEX_NAME, H5_ITER_INC, i_link, nullptr, 0, H5P_DEFAULT);
+        if (n_char < 0) {
+            is_listed = false;
+            break;
+        }
+        std::string name(static_cast<std::size_t>(n_char), '\0');
+        // The size counts the terminating null, which std::string keeps past its end.
+        if (H5Lget_name_by_idx(file_id, ".", H5_INDEX_NAME, H5_ITER_INC, i_link, &name[0], name.size() + 1, H5P_DEFAULT)
+            < 0) {
+            is_listed = false;
+            break;
+        }
+        names_out.push_back(name);
+    }
+    H5Fclose(file_id);
+    return is_listed;
+}
+
 // A dataset of doubles read straight into caller memory, which Armadillo cannot do without an array of its own.
 // n_expected entries in all, whatever the dataset's shape; any other count is refused before anything is written.
 inline void load_doubles_into(

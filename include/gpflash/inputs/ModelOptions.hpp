@@ -19,6 +19,10 @@ constexpr double COND_MAX_DEFAULT = 1.0e10;
 // Upper limit for the condition number that can be selected before an error is raised.
 constexpr double COND_MAX_LIMIT = 1.0e13;
 
+// Lower limit. The nugget eta is about lambda_max / (cond_max - 1), so as cond_max nears 1 it outweighs the kernel and
+// the posterior mean flattens to the prior's. At 10 it is a ninth of lambda_max.
+constexpr double COND_MAX_MIN = 10.0;
+
 // The highest power of an input dimension the mean model basis may carry: a supported limit, not one the basis code
 // needs. The mean model is for a constant, linear or quadratic trend, and the kernel models what remains.
 constexpr arma::uword MEAN_MODEL_DEGREE_MAX = 2;
@@ -49,13 +53,13 @@ namespace detail {
 // make_mean_model checks the mean model fields together, since their length check needs n_dim.
 inline void check_model_options(const ModelOptions& model_opts, const char* caller) {
     check_enum_val(model_opts.kernel_id, "KernelId", "ModelOptions::kernel_id", caller);
-    check_finite_in_range_val(
+    check_finite_in_closed_range_val(
             model_opts.cond_max,
-            1.0,
+            COND_MAX_MIN,
             COND_MAX_LIMIT,
             "ModelOptions::cond_max",
             caller,
-            "Past the limit the nuggets it sizes change the model rather than regularizing it.");
+            "Outside these limits the nuggets it sizes change the model rather than regularizing it.");
     check_enum_val(model_opts.kmat_eig_max_ub_method, "EigMaxUbMethod", "ModelOptions::kmat_eig_max_ub_method", caller);
     check_enum_val(
             model_opts.mean_model_eig_max_ub_method,

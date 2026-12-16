@@ -3,6 +3,50 @@
 Every release of GpFlash and what it changed. Version numbers follow
 [semantic versioning](https://semver.org); before 1.0, a minor release may change the interface.
 
+## 0.6.0 (2026-12-15)
+
+### Added
+
+- **Gradient-enhanced models**, for `sq_exp` and `matern_5_2`: training data may carry gradients
+  (`TrainingData::f_grad_train_ndim_ntrain_mat`), with a known or fitted noise variance (`sig2_f_grad`,
+  `HpVal::hp_sig2_f_grad`). Fitting, `eval_mll`, the posterior, its mean model variance and the cache all support
+  them; conditioning on more observations does not. A custom kernel that fits gradients implements
+  `KernelBase::calc_mean_post_sum_with_f_grad` and `calc_mean_post_sum_and_grad_factors_with_f_grad_inplace`, which
+  give the mean and its gradient without the cross-covariance. **Python:** `f_grad_train_mat` and `sig2_f_grad` on
+  `GaussianProcess`, and `hp_sig2_f_grad` on `gpflash.torch.eval_mll`. The BoTorch models take no gradient data.
+- `GpPosterior::lin_sol_sigma_residual_vec`, the weights of the posterior mean, and `make_eta_result`, the nugget
+  GpFlash adds to a symmetric matrix with the row that sets it, for code that builds its own kernel matrices.
+- `eval_mll`'s `hold_hp_sig2_k` and `MllOptzResult::is_hp_sig2_k_fixed()`, so the MLL of a noise-free fit with
+  `hp_sig2_k_fixed` can be reproduced. **Python:** `GaussianProcess.eval_mll` passes it when its options fix
+  `hp_sig2_k`.
+- **Python:** `GaussianProcess.fit` warns when the values are constant, or when `hp_gamma` ends on a default bound in
+  a way that points to the inputs' scale, and suggests `x_spread_method`.
+
+### Changed
+
+- **Cache format 1.2.** A file records whether the model is gradient-enhanced and which noise variances were
+  estimated, so a posterior loaded without its data reports them, and a hash of its contents, which every load
+  checks, so a file changed or damaged after the save is refused. Files of format 1.0 and 1.1 still load.
+- `ModelOptions::cond_max` must be at least `COND_MAX_MIN` (10); just above 1 the nugget swamped the kernel.
+- A batch query with the variance or on a symmetry model, and sample path evaluation, take their points in blocks, so
+  memory no longer grows with the number of points: at 4,000 training points and 20,000 queries with the variance,
+  0.03 GB rather than 0.64 GB, at the same speed.
+- The MLL gradient and the nugget no longer depend on the thread count for their rounding.
+
+### Fixed
+
+- The C++ library builds again with Armadillo 9.870, its stated minimum; 0.5.0 needed 10.6. The Python wheels were
+  not affected.
+- With `check_query_finite` off, a query with a NaN or infinite coordinate gives NaN, rather than the prior's mean
+  and variance.
+- A non-finite MLL or MLL gradient raises `ErrorNumericalFailure`, so a fit counts that start as failed, rather than
+  being returned.
+- A save no longer replaces a foreign HDF5 file that happens to share the cache's header name.
+- `load_posterior_verified` names an invalid input as such, rather than reporting a file built from other inputs.
+- **Python:** complex arrays are refused rather than silently cast to their real part.
+- The sample paths' documented accuracy: where the posterior variance is far below the prior's, their variance can be
+  off by a large factor either way, not only low by up to 20%.
+
 ## 0.5.0 (2026-12-11)
 
 ### Added

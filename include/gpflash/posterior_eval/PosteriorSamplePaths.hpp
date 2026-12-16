@@ -18,8 +18,9 @@
  * with ydot(x) = hp_gamma .* (x - x_center), the frequencies omega_t from the kernel's spectral density
  * (KernelBase::draw_spectral_var) and the phases uniform on [0, 2 pi). The paths' mean is exact; their covariance is
  * the posterior's up to the features' error, of order sigma_k^2 n_fourier_term^(-1/2). The error is at the prior's
- * scale, so where the posterior variance is far below sigma_k^2, as near dense data, the paths' variance runs low, by
- * up to about 20 percent at 1024 features, as any random Fourier feature path's does. A symmetry model's prior draw is
+ * scale, so where the posterior variance is far below sigma_k^2, as near dense data, the paths' variance can be off by
+ * a large factor, either way, as any random Fourier feature path's can: at 1024 features, from a few percent to a few
+ * times the posterior's where that is 1e-4 of sigma_k^2. A symmetry model's prior draw is
  * (f(x) + parity f(S x)) / sqrt(2), whose covariance is k(x, y) + parity k(S x, y), the symmetry kernel's.
  *
  * The paths share the frequencies and phases; each has its own w and eps. All are drawn from one std::mt19937_64 in a
@@ -28,6 +29,7 @@
  */
 #pragma once
 
+#include <algorithm>  // std::max, calc_n_post_block
 #include <armadillo>
 #include <cmath>   // std::sqrt
 #include <random>  // std::mt19937_64
@@ -47,8 +49,8 @@
 namespace gpflash {
 
 struct SamplePathOptions {
-    // Random Fourier features in the prior draw; the paths' covariance error is of order
-    // sigma_k^2 n_fourier_term^(-1/2), so where the posterior variance is far below sigma_k^2 their variance runs low.
+    // Random Fourier features in the prior draw; the paths' covariance error is of order sigma_k^2
+    // n_fourier_term^(-1/2), as the file comment above details.
     int n_fourier_term = 1024;
 };
 
@@ -71,6 +73,11 @@ class PosteriorSamplePaths {
             : kernel_id_(kern_fun.kernel_id()) {
         const char* caller = "GpPosterior::make_sample_paths";
         detail::check_positive_count(n_path, "n_path", caller);
+        if (post_precompute.has_f_grad)
+            throw ErrorInvalidInput(
+                    detail::error_prefix(caller, "the posterior")
+                    + " is gradient-enhanced, whose paths would need the gradient rows' features; sample paths of a "
+                      "gradient-enhanced posterior are not supported.");
         detail::check_positive_count(sample_path_opts.n_fourier_term, "SamplePathOptions::n_fourier_term", caller);
         detail::check_has_variance_data(
                 post_precompute, caller, "Sample paths solve against the factor: load a file with its variance data.");
@@ -134,11 +141,23 @@ class PosteriorSamplePaths {
                 /*check_finite=*/true,
                 "X_ndim_npost_mat",
                 "PosteriorSamplePaths::eval");
+        // Past one block of points, one call per block.
+        const arma::uword n_post = X_ndim_npost_mat.n_cols;
+        const arma::uword n_post_block = calc_n_post_block();
+        if (n_post > n_post_block) {
+            arma::mat path_val_npost_npath_mat(n_post, update_weight_ntrain_npath_mat_.n_cols);
+            detail::for_each_post_block(
+                    n_post, n_post_block, [&](const arma::uword idx_begin, const arma::uword idx_last) {
+                        path_val_npost_npath_mat.rows(idx_begin, idx_last) =
+                                eval(arma::mat(X_ndim_npost_mat.cols(idx_begin, idx_last)));
+                    });
+            return path_val_npost_npath_mat;
+        }
         const kernel::KernelBase& kern_fun = kernel::kernel_by_id(kernel_id_);
         const detail::PostCrossCovBatch post_cross_cov =
                 detail::build_post_cross_cov_batch(kern_fun, post_precompute_, X_ndim_npost_mat, false);
         arma::mat path_val_npost_npath_mat =
-                post_precompute_.hp_sig2_k * (post_cross_cov.K_ntrain_npost_mat.t() * update_weight_ntrain_npath_mat_);
+                post_precompute_.hp_sig2_k * (post_cross_cov.K_nrow_npost_mat.t() * update_weight_ntrain_npath_mat_);
         path_val_npost_npath_mat += calc_prior_val_all_path_mat(post_cross_cov.Ydot_nfeature_npost_mat);
         path_val_npost_npath_mat.each_col() +=
                 post_precompute_.mean_model.calc_prior_mean_val_vec(X_ndim_npost_mat, post_precompute_.hp_beta_vec);
@@ -157,6 +176,27 @@ class PosteriorSamplePaths {
             throw ErrorInvalidInput(
                     detail::error_prefix(caller, "idx_path_vec") + " holds a path index of "
                     + std::to_string(idx_path_vec.max()) + "; there are " + std::to_string(n_path()) + " paths.");
+        // Past one block of points, one call per block.
+        const arma::uword n_post = X_ndim_npost_mat.n_cols;
+        const arma::uword n_post_block = calc_n_post_block();
+        if (n_post > n_post_block) {
+            SamplePathResult sample_path_result;
+            sample_path_result.path_val_vec.set_size(n_post);
+            if (return_gradient)
+                sample_path_result.d_path_val_d_x_post_ndim_npost_mat.set_size(X_ndim_npost_mat.n_rows, n_post);
+            detail::for_each_post_block(
+                    n_post, n_post_block, [&](const arma::uword idx_begin, const arma::uword idx_last) {
+                        const SamplePathResult block_result = eval_paired(
+                                arma::mat(X_ndim_npost_mat.cols(idx_begin, idx_last)),
+                                arma::uvec(idx_path_vec.subvec(idx_begin, idx_last)),
+                                return_gradient);
+                        sample_path_result.path_val_vec.subvec(idx_begin, idx_last) = block_result.path_val_vec;
+                        if (return_gradient)
+                            sample_path_result.d_path_val_d_x_post_ndim_npost_mat.cols(idx_begin, idx_last) =
+                                    block_result.d_path_val_d_x_post_ndim_npost_mat;
+                    });
+            return sample_path_result;
+        }
         const kernel::KernelBase& kern_fun = kernel::kernel_by_id(kernel_id_);
         // Not const: the gradient below scales its c^(rdot) in place.
         detail::PostCrossCovBatch post_cross_cov =
@@ -174,7 +214,7 @@ class PosteriorSamplePaths {
         arma::vec& path_val_vec = sample_path_result.path_val_vec;
         path_val_vec = post_precompute_.hp_sig2_k
                 * calc_paired_col_dot_vec(
-                               post_cross_cov.K_ntrain_npost_mat, update_weight_ntrain_npath_mat_, idx_path_vec);
+                               post_cross_cov.K_nrow_npost_mat, update_weight_ntrain_npath_mat_, idx_path_vec);
         path_val_vec +=
                 post_precompute_.mean_model.calc_prior_mean_val_vec(X_ndim_npost_mat, post_precompute_.hp_beta_vec);
 
@@ -241,6 +281,11 @@ class PosteriorSamplePaths {
     }
 
    private:
+    // Points per block, for a query's (n_train, n_post) and (n_fourier_term, n_post) matrices.
+    arma::uword calc_n_post_block() const {
+        return detail::calc_n_post_block(std::max(update_weight_ntrain_npath_mat_.n_rows, phase_vec_.n_elem));
+    }
+
     kernel::KernelId kernel_id_;
     // The fields a mean query reads (build_post_cross_cov_batch, calc_q_Hr_prod_batch_mat, the mean model), without
     // the factor, which only the draws above solve against.

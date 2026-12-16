@@ -22,6 +22,7 @@ struct MllHpGrad {
     // d_mll_d_hp_sig2_f_val is the derivative with respect to a uniform shift of every noise variance.
     double d_mll_d_hp_sig2_k = 0.0;
     double d_mll_d_hp_sig2_f_val = 0.0;
+    double d_mll_d_hp_sig2_f_grad = 0.0;  // zero for a gradient-free model
 };
 
 namespace detail {
@@ -33,6 +34,7 @@ inline void check_mll_hp_grad(const MllHpGrad& mll_hp_grad_struct, const char* c
 
     check_finite_val(mll_hp_grad_struct.d_mll_d_hp_sig2_k, "MllHpGrad::d_mll_d_hp_sig2_k", caller);
     check_finite_val(mll_hp_grad_struct.d_mll_d_hp_sig2_f_val, "MllHpGrad::d_mll_d_hp_sig2_f_val", caller);
+    check_finite_val(mll_hp_grad_struct.d_mll_d_hp_sig2_f_grad, "MllHpGrad::d_mll_d_hp_sig2_f_grad", caller);
 }
 
 }  // namespace detail

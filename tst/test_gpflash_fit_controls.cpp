@@ -16,9 +16,10 @@
 //                                    log N(f; 0, hp_sig2_k (K + eta I))
 //   7) fixed_sig2_k_grad_vs_fd       the objective's gradient against differences, noise-free and noisy
 //   8) fixed_sig2_k_refusals         zero and non-finite hp_sig2_k_fixed
-//   9) fit_terms_reported            the fit's mean model weights, ln|Sigma| and two nuggets are eval_mll's at its
+//   9) fit_terms_reported            the fit's MLL, mean model weights, ln|Sigma| and two nuggets are eval_mll's at its
 //                                    hyperparameters, the nuggets also its posterior's, the mean model nugget 0 with
-//                                    one weight, noise-free and noisy
+//                                    one weight, noise-free and noisy, and with hp_sig2_k fixed, which eval_mll holds
+//                                    by hold_hp_sig2_k and on noise-free data needs to
 //  10) best_start_chosen             the solve starts at the lowest objective among the region's start, the default
 //                                    start and the sampled candidates, with a poor warm start among them, and every
 //                                    evaluation count includes the start candidates'
@@ -230,34 +231,57 @@ bool test_fit_terms_reported(const char* name, const double sig2_f_val) {
     const gpflash::TrainingData train_data = make_train_data(rng, sig2_f_val);
     double max_err = 0.0;
     bool is_sign_right = true;
+    bool is_hold_needed = true;
     for (const bool has_slope : {false, true}) {
-        gpflash::OptzOptions optz_opts = make_optz_opts();
-        if (has_slope) optz_opts.model_options.mean_model_degree_vec = {1, 1};
-        const gpflash::MllOptzResult mll_optz_result = gpflash::select_hp_with_max_mll(train_data, optz_opts);
-        const gpflash::MllResult mll_result =
-                gpflash::eval_mll(train_data, mll_optz_result.hp_val_struct, mll_optz_result.model_options);
-        const gpflash::GpPosterior posterior = gpflash::make_posterior_from_fit(train_data, mll_optz_result);
-        const gpflash::cache::PosteriorModelInfo& post_model_info = posterior.post_model_info();
+        for (const bool is_sig2_k_fixed : {false, true}) {
+            gpflash::OptzOptions optz_opts = make_optz_opts();
+            if (has_slope) optz_opts.model_options.mean_model_degree_vec = {1, 1};
+            // Away from the closed form, so a noise-free evaluation that solved it would differ.
+            if (is_sig2_k_fixed) optz_opts.hp_sig2_k_fixed = 0.7;
+            const gpflash::MllOptzResult mll_optz_result = gpflash::select_hp_with_max_mll(train_data, optz_opts);
+            const gpflash::MllResult mll_result = gpflash::eval_mll(
+                    train_data,
+                    mll_optz_result.hp_val_struct,
+                    mll_optz_result.model_options,
+                    /*return_mll_gradient=*/false,
+                    /*hold_hp_sig2_k=*/mll_optz_result.is_hp_sig2_k_fixed());
+            const gpflash::GpPosterior posterior = gpflash::make_posterior_from_fit(train_data, mll_optz_result);
+            const gpflash::cache::PosteriorModelInfo& post_model_info = posterior.post_model_info();
+            is_sign_right = is_sign_right && mll_optz_result.is_hp_sig2_k_fixed() == is_sig2_k_fixed;
+            // Without the hold, a noise-free evaluation solves hp_sig2_k and misses the fit.
+            if (is_sig2_k_fixed && sig2_f_val == 0.0)
+                is_hold_needed = is_hold_needed
+                        && std::fabs(
+                                   gpflash::eval_mll(
+                                           train_data, mll_optz_result.hp_val_struct, mll_optz_result.model_options)
+                                           .mll
+                                   - mll_optz_result.mll())
+                                > 1e-3 * std::fabs(mll_optz_result.mll());
 
-        max_err = std::max(max_err, rel_err(mll_optz_result.hp_beta_vec, mll_result.hp_beta_vec));
-        max_err =
-                std::max(max_err, rel_err(arma::vec{mll_optz_result.ln_det_sigma}, arma::vec{mll_result.ln_det_sigma}));
-        max_err = std::max(max_err, rel_err(arma::vec{mll_optz_result.kmat_eta}, arma::vec{mll_result.kmat_eta}));
-        max_err = std::max(max_err, rel_err(arma::vec{post_model_info.kmat_eta}, arma::vec{mll_result.kmat_eta}));
-        is_sign_right = is_sign_right && mll_optz_result.kmat_eta > 0.0;
-        if (has_slope) {
+            max_err = std::max(max_err, rel_err(arma::vec{mll_optz_result.mll()}, arma::vec{mll_result.mll}));
+            max_err = std::max(max_err, rel_err(mll_optz_result.hp_beta_vec, mll_result.hp_beta_vec));
             max_err = std::max(
-                    max_err, rel_err(arma::vec{mll_optz_result.mean_model_eta}, arma::vec{mll_result.mean_model_eta}));
-            max_err = std::max(
-                    max_err, rel_err(arma::vec{post_model_info.mean_model_eta}, arma::vec{mll_result.mean_model_eta}));
-            is_sign_right = is_sign_right && mll_optz_result.mean_model_eta > 0.0;
-        } else {
-            is_sign_right = is_sign_right && mll_optz_result.mean_model_eta == 0.0 && mll_result.mean_model_eta == 0.0
-                    && post_model_info.mean_model_eta == 0.0;
+                    max_err, rel_err(arma::vec{mll_optz_result.ln_det_sigma}, arma::vec{mll_result.ln_det_sigma}));
+            max_err = std::max(max_err, rel_err(arma::vec{mll_optz_result.kmat_eta}, arma::vec{mll_result.kmat_eta}));
+            max_err = std::max(max_err, rel_err(arma::vec{post_model_info.kmat_eta}, arma::vec{mll_result.kmat_eta}));
+            is_sign_right = is_sign_right && mll_optz_result.kmat_eta > 0.0;
+            if (has_slope) {
+                max_err = std::max(
+                        max_err,
+                        rel_err(arma::vec{mll_optz_result.mean_model_eta}, arma::vec{mll_result.mean_model_eta}));
+                max_err = std::max(
+                        max_err,
+                        rel_err(arma::vec{post_model_info.mean_model_eta}, arma::vec{mll_result.mean_model_eta}));
+                is_sign_right = is_sign_right && mll_optz_result.mean_model_eta > 0.0;
+            } else {
+                is_sign_right = is_sign_right && mll_optz_result.mean_model_eta == 0.0
+                        && mll_result.mean_model_eta == 0.0 && post_model_info.mean_model_eta == 0.0;
+            }
         }
     }
-    const std::string detail = "max rel err " + format_err(max_err) + ", signs " + (is_sign_right ? "right" : "wrong");
-    return report(name, max_err < gpflash_test::kTolAltPath && is_sign_right, detail.c_str());
+    const std::string detail = "max rel err " + format_err(max_err) + ", signs " + (is_sign_right ? "right" : "wrong")
+            + ", hold needed " + (is_hold_needed ? "yes" : "no");
+    return report(name, max_err < gpflash_test::kTolAltPath && is_sign_right && is_hold_needed, detail.c_str());
 }
 
 // ── 1) to 4) The warm start ──────────────────────────────────────────────────

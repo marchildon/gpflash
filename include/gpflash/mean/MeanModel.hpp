@@ -22,6 +22,7 @@
 #include "gpflash/core/Errors.hpp"          // ErrorInvalidInput, ErrorNumericalFailure, the field checks
 #include "gpflash/inputs/ModelOptions.hpp"  // ModelOptions, MEAN_MODEL_DEGREE_MAX
 #include "gpflash/inputs/SymmetrySpec.hpp"  // SymmetrySpec
+#include "gpflash/inputs/TrainingData.hpp"  // calc_n_row_per_point
 
 namespace gpflash {
 namespace mean {
@@ -46,6 +47,8 @@ struct MeanModel {
             if (X_ndim_npoint_mat.n_cols > 0) Basis_npoint_nbasis_mat.col(0).ones();
             i_basis = 1;
         }
+        // No points: a row of a matrix without columns is pointer arithmetic on null.
+        if (X_ndim_npoint_mat.n_cols == 0) return Basis_npoint_nbasis_mat;
 
         for (arma::uword i_dim = 0; i_dim < degree_vec.n_elem; ++i_dim) {
             if (degree_vec(i_dim) == 0) continue;
@@ -227,11 +230,48 @@ inline MeanModel make_mean_model(const ModelOptions& model_opts, const int n_dim
     return mean_model;
 }
 
-// The mean model basis at the training points, (n_train, n_basis), rejected where the mean model weights cannot be
-// solved for: more weights than training points, a power that overflows, or a column that is zero at every training
-// point. Nearly dependent columns are left to the mean model nugget.
+namespace detail {
+
+// The gradient-enhanced design matrix, (n_row, n_basis): row i_train * n_row_per_point holds basis(x_i), the value
+// row, and row i_train * n_row_per_point + 1 + i_dim holds d(basis)/d(x_i_dim) at x_i. The constant column is zero in
+// every gradient row; the column x_d^p is p x_d^(p - 1) in dimension d's gradient row and zero in the others.
+inline arma::mat calc_train_basis_with_f_grad_mat(
+        const MeanModel& mean_model, const arma::mat& X_ndim_ntrain_mat, const arma::mat& Basis_ntrain_nbasis_mat) {
+    const arma::uword n_row_per_point = static_cast<arma::uword>(
+            gpflash::detail::calc_n_row_per_point(static_cast<int>(X_ndim_ntrain_mat.n_rows), /*has_f_grad=*/true));
+    arma::mat Basis_nrow_nbasis_mat(
+            X_ndim_ntrain_mat.n_cols * n_row_per_point, Basis_ntrain_nbasis_mat.n_cols, arma::fill::zeros);
+    if (Basis_nrow_nbasis_mat.is_empty()) return Basis_nrow_nbasis_mat;  // the zero mean model has no columns to fill
+
+    for (arma::uword i_train = 0; i_train < X_ndim_ntrain_mat.n_cols; ++i_train)
+        Basis_nrow_nbasis_mat.row(i_train * n_row_per_point) = Basis_ntrain_nbasis_mat.row(i_train);
+
+    // Walks the columns in calc_basis_mat's order, as add_d_prior_mean_d_x_post_inplace does.
+    arma::uword i_basis = mean_model.has_constant ? 1 : 0;  // the constant's gradient rows stay zero
+    for (arma::uword i_dim = 0; i_dim < mean_model.degree_vec.n_elem; ++i_dim) {
+        const arma::uword degree = mean_model.degree_vec(i_dim);
+        if (degree == 0) continue;
+        for (arma::uword i_train = 0; i_train < X_ndim_ntrain_mat.n_cols; ++i_train) {
+            const double x_val = X_ndim_ntrain_mat(i_dim, i_train);
+            double x_power_val = 1.0;  // x_d^(degree - 1)
+            for (arma::uword i_power = 2; i_power <= degree; ++i_power) x_power_val *= x_val;
+            Basis_nrow_nbasis_mat(i_train * n_row_per_point + 1 + i_dim, i_basis) =
+                    static_cast<double>(degree) * x_power_val;
+        }
+        ++i_basis;
+    }
+    return Basis_nrow_nbasis_mat;
+}
+
+}  // namespace detail
+
+// The mean model basis at the training points, (n_row, n_basis): (n_train, n_basis) for a gradient-free model, and
+// with each point's gradient rows for a gradient-enhanced one (has_f_grad). Rejected where the mean model weights
+// cannot be solved for: more weights than training points, a power that overflows, or a column that is zero at every
+// training point. Nearly dependent columns are left to the mean model nugget. The count and the zero column read the
+// value rows alone, so for a gradient-enhanced model they are stricter than the data require.
 inline arma::mat calc_train_basis_mat(
-        const MeanModel& mean_model, const arma::mat& X_ndim_ntrain_mat, const char* caller) {
+        const MeanModel& mean_model, const arma::mat& X_ndim_ntrain_mat, const bool has_f_grad, const char* caller) {
     arma::mat Basis_ntrain_nbasis_mat = mean_model.calc_basis_mat(X_ndim_ntrain_mat);
     const arma::uword n_train = X_ndim_ntrain_mat.n_cols;
     const arma::uword n_basis = Basis_ntrain_nbasis_mat.n_cols;
@@ -254,6 +294,8 @@ inline arma::mat calc_train_basis_mat(
                 gpflash::detail::error_prefix(caller, "ModelOptions::mean_model_degree_vec")
                 + " gives a mean model basis function that is zero at every training point. Set that dimension's "
                   "degree to 0.");
+    } else if (has_f_grad) {
+        return detail::calc_train_basis_with_f_grad_mat(mean_model, X_ndim_ntrain_mat, Basis_ntrain_nbasis_mat);
     } else {
         return Basis_ntrain_nbasis_mat;
     }
@@ -264,7 +306,8 @@ namespace detail {
 // f_val_train's variance about the mean model basis's least-squares fit, over n_train - rank(Basis) degrees of freedom:
 // the part of f_val_train left for the kernel and the noise. Zero where the basis spans every training point.
 //
-// Basis_ntrain_nbasis_mat is calc_train_basis_mat's: finite, no zero column, and no more columns than points.
+// Basis_ntrain_nbasis_mat is the value rows of calc_train_basis_mat's: finite, no zero column, and no more columns
+// than points.
 inline double calc_least_squares_residual_var(
         const arma::mat& Basis_ntrain_nbasis_mat,
         const arma::vec& f_val_train_vec,

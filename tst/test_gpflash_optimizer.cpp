@@ -233,13 +233,14 @@ static bool run_case(
     }
     gpflash::ModelOptions model_opts_ref;
     model_opts_ref.cond_max = gpflash::COND_MAX_DEFAULT;
-    double mll_ref = detail::eval_mll(
-                             kern_fun,
-                             gpflash::TrainingData{X_ndim_ntrain_mat, f_val_train_vec, eval_variances.sig2_f_val},
-                             detail::build_hp_val(hp_gamma_ref_vec, hp_kern_extra_ref_vec, eval_variances.hp_sig2_k),
-                             model_opts_ref,
-                             /*eval_grad=*/false)
-                             .mll;
+    double mll_ref =
+            detail::eval_mll(
+                    kern_fun,
+                    gpflash_test::make_train_data(X_ndim_ntrain_mat, f_val_train_vec, eval_variances.sig2_f_val),
+                    detail::build_hp_val(hp_gamma_ref_vec, hp_kern_extra_ref_vec, eval_variances.hp_sig2_k),
+                    model_opts_ref,
+                    /*eval_grad=*/false)
+                    .mll;
     // Hidden state or uninitialised memory, on any BLAS: the objective is unchanged by the fit, and a repeat fit
     // reaches the same MLL (its stopping point can move).
     const double objective_state_err =
@@ -631,7 +632,8 @@ static bool run_residual_variance_scale_case() {
         model_options.mean_model_degree_vec = {mean_model_degree};
         const int n_dim = static_cast<int>(X_ndim_ntrain_mat.n_rows);
         const mean::MeanModel mean_model = mean::make_mean_model(model_options, n_dim, "test");
-        const arma::mat Basis_ntrain_nbasis_mat = mean::calc_train_basis_mat(mean_model, X_ndim_ntrain_mat, "test");
+        const arma::mat Basis_ntrain_nbasis_mat =
+                mean::calc_train_basis_mat(mean_model, X_ndim_ntrain_mat, /*has_f_grad=*/false, "test");
         return mean::detail::calc_least_squares_residual_var(
                 Basis_ntrain_nbasis_mat, f_val_train_vec, has_mean_model_constant);
     };
@@ -794,8 +796,8 @@ static bool test_mll_optz_result_checks(const char* name) {
     local_optz_result.n_eval = 12;
     local_optz_result.stop_reason = gpflash::OptzStopReason::ToleranceMet;
 
-    const gpflash::HpOptzLayout hp_optz_layout =
-            build_hp_optz_layout(n_dim, 0, NoiseRequest::NoiseFree, /*is_hp_sig2_k_fixed=*/false, "test");
+    const gpflash::HpOptzLayout hp_optz_layout = build_hp_optz_layout(
+            n_dim, 0, NoiseRequest::NoiseFree, NoiseRequest::NoiseFree, /*is_hp_sig2_k_fixed=*/false, "test");
     const int n_ind_optz = 2;
     gpflash::MultistartResult multistart_result;
     multistart_result.hp_optz_layout = hp_optz_layout;

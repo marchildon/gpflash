@@ -393,3 +393,60 @@ def test_post_without_variance(gp_posterior, tmp_path):
     assert torch.allclose(eval_post(mean_only_posterior, X_post_mat, return_var=False)[0], mean_vec)
     with pytest.raises(gpflash.InvalidInputError, match="mean-only"):
         eval_post(mean_only_posterior, X_post_mat)
+
+
+def _grad_enh_train_data(sig2_f_grad):
+    # Values and gradients of sin(3 x_0) + x_1 at a few points, with an estimated value noise variance.
+    train_data = _mll_train_data(sig2_f_val=-1.0)
+    X_mat = train_data.X_ndim_ntrain_mat[:, :6]
+    train_data.X_ndim_ntrain_mat = np.asfortranarray(X_mat)
+    train_data.f_val_train_vec = np.sin(3.0 * X_mat[0]) + X_mat[1]
+    train_data.f_grad_train_ndim_ntrain_mat = np.asfortranarray(np.stack([3.0 * np.cos(3.0 * X_mat[0]), np.ones(6)]))
+    train_data.sig2_f_grad = sig2_f_grad
+    return train_data
+
+
+def test_mll_grad_enh_matches_eval_mll_and_differences():
+    # With gradient data and its noise variance estimated, the MLL matches eval_mll and its gradient matches central
+    # differences in every hyperparameter, hp_sig2_f_grad included.
+    train_data = _grad_enh_train_data(sig2_f_grad=-1.0)
+    model_opts = gpflash.ModelOptions()
+    model_opts.kernel_id = gpflash.KernelId.SqExp
+    model_opts.cond_max = 1e6
+    inputs = (
+        torch.tensor([1.3, 0.7], dtype=torch.float64, requires_grad=True),
+        torch.tensor(0.9, dtype=torch.float64, requires_grad=True),
+        torch.tensor(0.02, dtype=torch.float64, requires_grad=True),
+        torch.tensor(0.03, dtype=torch.float64, requires_grad=True),
+    )
+
+    def mll(hp_gamma_vec, hp_sig2_k, hp_sig2_f_val, hp_sig2_f_grad):
+        return eval_mll(train_data, model_opts, hp_gamma_vec, hp_sig2_k, hp_sig2_f_val, hp_sig2_f_grad=hp_sig2_f_grad)
+
+    hp_val_struct = gpflash.HpVal()
+    hp_val_struct.hp_gamma_vec = [1.3, 0.7]
+    hp_val_struct.hp_sig2_k = 0.9
+    hp_val_struct.hp_sig2_f_val = 0.02
+    hp_val_struct.hp_sig2_f_grad = 0.03
+    mll_ref = gpflash.eval_mll(train_data, hp_val_struct, model_opts).mll
+    assert mll(*inputs).item() == pytest.approx(mll_ref, rel=1e-14)
+    assert torch.autograd.gradcheck(mll, inputs, eps=1e-6, atol=1e-5, rtol=1e-4)
+
+
+def test_mll_grad_enh_noise_rules():
+    # hp_sig2_f_grad is a hyperparameter exactly where the gradient data's noise variance is estimated.
+    model_opts = gpflash.ModelOptions()
+    hp_tensors = (
+        torch.tensor([1.0, 1.0], dtype=torch.float64),
+        torch.tensor(1.0, dtype=torch.float64),
+        torch.tensor(0.01, dtype=torch.float64),
+    )
+    with pytest.raises(ValueError, match="hp_sig2_f_grad is a hyperparameter: pass it"):
+        eval_mll(_grad_enh_train_data(sig2_f_grad=-1.0), model_opts, *hp_tensors)
+    with pytest.raises(ValueError, match="hp_sig2_f_grad is not a hyperparameter: pass None"):
+        eval_mll(
+            _grad_enh_train_data(sig2_f_grad=0.01),
+            model_opts,
+            *hp_tensors,
+            hp_sig2_f_grad=torch.tensor(0.01, dtype=torch.float64),
+        )

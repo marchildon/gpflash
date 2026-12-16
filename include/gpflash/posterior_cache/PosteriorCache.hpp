@@ -52,7 +52,9 @@ inline void check_destination_replaceable(const std::string& dest_path, const ch
     if (has_file(dest_path) && !is_gpflash_cache_file(dest_path))
         throw cache_error(
                 caller,
-                "refusing to replace " + dest_path + ": it exists but is not a GpFlash cache file, or cannot be read");
+                "refusing to replace " + dest_path
+                        + ": it exists but is not a GpFlash cache file, or cannot be read; remove it, or choose another "
+                          "path");
 }
 
 // file_has_variance_data sets both the stored flag and whether the packed L_Sigma is written, so a file cannot
@@ -76,6 +78,7 @@ inline void write_precompute_file(
     CacheInfo cache_info = make_cache_info(post_model_info, post_precompute, note, file_has_variance_data);
     // The check the load path makes, so a file that would not load is never written.
     check_cache_info(cache_info, "save_precompute");
+    cache_info.content_hash = calc_content_hash(cache_info, post_precompute);
 
     const std::string temp_path = make_scratch_path(path);
 
@@ -104,7 +107,7 @@ inline void write_precompute_file(
             save_array(
                     temp_path,
                     lin_sol_L_Basis_name,
-                    post_precompute.lin_sol_L_Basis_ntrain_nbasis_mat,
+                    post_precompute.lin_sol_L_Basis_nrow_nbasis_mat,
                     "save_precompute");
         if (!list_files_opened_since(open_before_vec).empty())
             throw cache_error("save_precompute", "cannot finish writing " + temp_path);
@@ -146,11 +149,21 @@ namespace detail {
 inline bool calc_has_noise_in_K_corr(const CacheInfo& cache_info) {
     const PosteriorModelInfo& post_model_info = cache_info.post_model_info;
     const arma::uword n_train = static_cast<arma::uword>(cache_info.n_train);
-    const arma::vec noise_var_vec = post_model_info.sig2_f_val_vec.is_empty()
+    const arma::vec noise_val_vec = post_model_info.sig2_f_val_vec.is_empty()
             ? arma::vec(post_model_info.sig2_f_val * arma::ones<arma::vec>(n_train))
             : post_model_info.sig2_f_val_vec;
+    // Laid out per row of Sigma as calc_noise_var_vec does: a gradient-enhanced model's gradient rows take sig2_f_grad.
+    arma::vec noise_var_vec = noise_val_vec;
+    if (cache_info.has_f_grad) {
+        const arma::uword n_row_per_point = static_cast<arma::uword>(cache_info.n_dim) + 1;
+        noise_var_vec.set_size(n_train * n_row_per_point);
+        noise_var_vec.fill(post_model_info.sig2_f_grad);
+        for (arma::uword i_train = 0; i_train < n_train; ++i_train)
+            noise_var_vec(i_train * n_row_per_point) = noise_val_vec(i_train);
+    }
+    // As is_model_kern_diag_unity decides it, with the header's symmetry kind standing in for the mirror.
     const bool is_kern_diag_unity = kernel::kernel_by_id(post_model_info.kernel_id).is_kern_diag_unity()
-            && cache_info.symmetry_kind == SymmetryKind::None;
+            && cache_info.symmetry_kind == SymmetryKind::None && !cache_info.has_f_grad;
     return !gpflash::detail::calc_kern_diag_noise_vec(noise_var_vec, cache_info.hp_sig2_k, is_kern_diag_unity)
                     .is_empty();
 }
@@ -218,6 +231,10 @@ inline PosteriorContents load_precompute_after_header(
                         + "; pass the reserve it was saved with, or build and save it again");
     if (expected_input_hash_ptr != nullptr && cache_info.post_model_info.input_hash != *expected_input_hash_ptr)
         throw detail::cache_error(caller, path + " was built from different inputs; refit and save it again");
+    // A build refuses this pair, since a gradient-enhanced posterior cannot be conditioned.
+    if (cache_info.has_f_grad && cache_info.post_model_info.n_post_cond_obs_max > 0)
+        throw detail::cache_error(
+                caller, path + " reserves room for observations on a gradient-enhanced model, which no build writes");
     // Format 1.0 kept the noise out of K_corr for every model. This build preconditions it with K where k(x, x) is not
     // 1, which changes the posterior at the same inputs, so such a file of a noisy model would serve the old one.
     const bool has_noise_in_K_corr = calc_has_noise_in_K_corr(cache_info);
@@ -244,18 +261,19 @@ inline PosteriorContents load_precompute_after_header(
     // Ydot_train defines the shape that every other array, and the file's own stored counts, are checked against.
     post_precompute.n_train = static_cast<int>(post_precompute.Ydot_nfeature_ntrain_mat.n_cols);
     post_precompute.n_feature = static_cast<int>(post_precompute.Ydot_nfeature_ntrain_mat.n_rows);
+    post_precompute.has_f_grad = cache_info.has_f_grad;
     detail::check_loaded_array_shapes(
             post_precompute, cache_info.n_train, cache_info.n_feature, cache_info.symmetry_kind, caller);
 
-    // The factor, at the n_train just checked, so a packed length the file disagrees with is caught before unpacking.
+    // The factor, at the n_row just checked, so a packed length the file disagrees with is caught before unpacking.
     if (cache_info.has_variance_data) {
-        const arma::uword n_train_uword = static_cast<arma::uword>(post_precompute.n_train);
+        const arma::uword n_row_uword = static_cast<arma::uword>(post_precompute.n_row());
         // Read and unpacked in the leading entries of a buffer with the build's reserve, then moved to its leading
         // dimension, so the load holds no second copy of the factor. A corrupt reserve beyond the order BLAS can index
         // is refused first, which also keeps n_capacity^2 inside arma::uword; one too large to allocate is refused by
         // the allocation.
         const arma::uword n_capacity =
-                n_train_uword + static_cast<arma::uword>(cache_info.post_model_info.n_post_cond_obs_max);
+                n_row_uword + static_cast<arma::uword>(cache_info.post_model_info.n_post_cond_obs_max);
         if (n_capacity > static_cast<arma::uword>(std::numeric_limits<arma::blas_int>::max()))
             throw detail::cache_error(
                     caller,
@@ -273,17 +291,17 @@ inline PosteriorContents load_precompute_after_header(
                             + std::to_string(n_capacity * n_capacity * sizeof(double)) + " bytes cannot be allocated");
         }
         {
-            arma::mat L_Sigma_mat_lower = gpflash::detail::view_leading_entries(L_Sigma_buffer_mat, n_train_uword);
+            arma::mat L_Sigma_mat_lower = gpflash::detail::view_leading_entries(L_Sigma_buffer_mat, n_row_uword);
             detail::load_doubles_into(
                     path,
                     detail::L_Sigma_packed_name,
                     L_Sigma_mat_lower.memptr(),
-                    detail::calc_n_lower_packed(n_train_uword),
+                    detail::calc_n_lower_packed(n_row_uword),
                     caller);
             detail::unpack_lower_inplace(L_Sigma_mat_lower);
         }
         post_precompute.L_Sigma_factor =
-                gpflash::detail::make_reserved_chol_factor_in_buffer(std::move(L_Sigma_buffer_mat), n_train_uword);
+                gpflash::detail::make_reserved_chol_factor_in_buffer(std::move(L_Sigma_buffer_mat), n_row_uword);
     }
 
     // Before the mean model variance's data, which is solved against the factor.
@@ -292,31 +310,39 @@ inline PosteriorContents load_precompute_after_header(
     // The mean model variance's data: L_Sigma^-1 Basis as stored, and L_Zt and Sigma^-1 Basis formed from it as a
     // build forms them.
     if (cache_info.has_mean_model_var_data) {
-        detail::load_array(
-                path, detail::lin_sol_L_Basis_name, post_precompute.lin_sol_L_Basis_ntrain_nbasis_mat, caller);
-        const arma::mat& lin_sol_L_Basis_ntrain_nbasis_mat = post_precompute.lin_sol_L_Basis_ntrain_nbasis_mat;
-        if (lin_sol_L_Basis_ntrain_nbasis_mat.n_rows != static_cast<arma::uword>(post_precompute.n_train)
-            || lin_sol_L_Basis_ntrain_nbasis_mat.n_cols
-                    != static_cast<arma::uword>(post_precompute.mean_model.n_basis()))
+        detail::load_array(path, detail::lin_sol_L_Basis_name, post_precompute.lin_sol_L_Basis_nrow_nbasis_mat, caller);
+        const arma::mat& lin_sol_L_Basis_nrow_nbasis_mat = post_precompute.lin_sol_L_Basis_nrow_nbasis_mat;
+        if (lin_sol_L_Basis_nrow_nbasis_mat.n_rows != static_cast<arma::uword>(post_precompute.n_row())
+            || lin_sol_L_Basis_nrow_nbasis_mat.n_cols != static_cast<arma::uword>(post_precompute.mean_model.n_basis()))
             throw detail::cache_error(
                     caller,
                     path + " holds a " + detail::lin_sol_L_Basis_name + " of "
-                            + std::to_string(lin_sol_L_Basis_ntrain_nbasis_mat.n_rows) + " by "
-                            + std::to_string(lin_sol_L_Basis_ntrain_nbasis_mat.n_cols) + ", not n_train by n_basis, "
-                            + std::to_string(post_precompute.n_train) + " by "
+                            + std::to_string(lin_sol_L_Basis_nrow_nbasis_mat.n_rows) + " by "
+                            + std::to_string(lin_sol_L_Basis_nrow_nbasis_mat.n_cols) + ", not n_row by n_basis, "
+                            + std::to_string(post_precompute.n_row()) + " by "
                             + std::to_string(post_precompute.mean_model.n_basis())
                             + "; the file's parts disagree, so it was probably truncated or hand-edited");
         gpflash::detail::check_all_finite_vals(
-                lin_sol_L_Basis_ntrain_nbasis_mat, "PosteriorPrecompute::lin_sol_L_Basis_ntrain_nbasis_mat", caller);
+                lin_sol_L_Basis_nrow_nbasis_mat, "PosteriorPrecompute::lin_sol_L_Basis_nrow_nbasis_mat", caller);
         post_precompute.L_mean_model_gram_mat_lower = mean::detail::calc_L_mean_model_gram_mat_lower(
-                lin_sol_L_Basis_ntrain_nbasis_mat, cache_info.post_model_info.mean_model_eta);
-        post_precompute.lin_sol_sigma_Basis_ntrain_nbasis_mat = lin_sol_L_Basis_ntrain_nbasis_mat;
+                lin_sol_L_Basis_nrow_nbasis_mat, cache_info.post_model_info.mean_model_eta);
+        post_precompute.lin_sol_sigma_Basis_nrow_nbasis_mat = lin_sol_L_Basis_nrow_nbasis_mat;
         gpflash::detail::solve_chol_transpose_mat_inplace(
-                post_precompute.L_Sigma_factor, post_precompute.lin_sol_sigma_Basis_ntrain_nbasis_mat);
+                post_precompute.L_Sigma_factor, post_precompute.lin_sol_sigma_Basis_nrow_nbasis_mat);
     }
 
-    // Derived rather than stored, and rebuilt because a reloaded posterior serves gradients too.
-    gpflash::detail::fill_ydot_transpose(post_precompute);
+    // Last, over everything read: the checks above give a damaged file a more specific refusal, and a changed value
+    // that passes them is caught here.
+    if (cache_info.content_hash != 0
+        && detail::calc_content_hash(cache_info, post_precompute) != cache_info.content_hash)
+        throw detail::cache_error(
+                caller,
+                path + " does not hold what was saved: its contents no longer match the hash written with them, so it "
+                       "was changed or damaged since. Save it again");
+
+    // Derived rather than stored, and rebuilt because a reloaded posterior serves gradients and the
+    // gradient-enhanced mean too.
+    gpflash::detail::fill_derived_fields(post_precompute);
 
     return PosteriorContents{std::move(post_precompute), cache_info.post_model_info};
 }

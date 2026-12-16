@@ -160,8 +160,8 @@ bool test_nugget_noise(const char* name) {
     // From the factor, Sigma_ii - sigma_k^2 k(x_i, x_i), against the formula conditioning gives a new row with the same
     // noise variance, eta (sigma_k^2 k(x, x) [+ v]) + v: the cancellation leaves rounding of Sigma_ii's size.
     const arma::vec nugget_noise_vec = posterior.calc_leave_one_out().nugget_noise_vec;
-    const arma::vec nugget_noise_ref_vec = posterior.calc_obs_nugget_noise_vec(
-            train_data.X_ndim_ntrain_mat, arma::vec(kNtrain, arma::fill::value(kSig2FVal)));
+    const arma::vec nugget_noise_ref_vec =
+            posterior.calc_obs_nugget_noise_vec(train_data.X_ndim_ntrain_mat, arma::vec(kNtrain).fill(kSig2FVal));
     const double err = arma::abs(nugget_noise_vec - nugget_noise_ref_vec).max() / (make_hp_val().hp_sig2_k + kSig2FVal);
     char detail[gpflash_test::kDetailLen];
     std::snprintf(

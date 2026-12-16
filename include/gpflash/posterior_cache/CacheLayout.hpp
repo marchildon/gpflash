@@ -8,14 +8,18 @@
  */
 #pragma once
 
+#include <algorithm>  // std::all_of, std::find, is_gpflash_cache_file
 #include <armadillo>
-#include <ctime>   // std::time, for the save stamp
-#include <limits>  // std::numeric_limits
+#include <cstring>  // std::memcpy, ContentHasher
+#include <ctime>    // std::time, for the save stamp
+#include <limits>   // std::numeric_limits
 #include <string>
 #include <type_traits>  // std::enable_if, std::is_enum, for the integer slot overloads; std::extent
+#include <vector>
 
 #include "gpflash/Version.hpp"                              // GPFLASH_VERSION_* (macros only; header-safe)
 #include "gpflash/posterior_cache/CacheInfo.hpp"            // CacheInfo, check_cache_info
+#include "gpflash/posterior_cache/CacheInputHash.hpp"       // fnv1a_bytes, fnv1a_offset_basis, fnv1a_prime
 #include "gpflash/posterior_cache/Hdf5Store.hpp"            // cache_error, the array and string helpers
 #include "gpflash/posterior_cache/PosteriorModelInfo.hpp"   // PosteriorModelInfo
 #include "gpflash/posterior_cache/PosteriorPrecompute.hpp"  // the arrays named below
@@ -35,7 +39,7 @@ namespace cache {
 // Two things never change: the header_u64 array name and slot 0 holding the major version. They are how a reader of
 // any version recognizes a GpFlash cache and reports a foreign one.
 constexpr int cache_format_version = 1;
-constexpr int cache_format_minor_version = 1;
+constexpr int cache_format_minor_version = 2;
 
 // A "slot" is a scalar's fixed position in a header vector: slot_x indexes the element carrying x. The trailing
 // entry counts the slots, so no length is hand-written. Every value stores as u64 or double whatever its C++
@@ -71,9 +75,13 @@ enum CacheIntegerIndex : arma::uword {
 
     // Slots a file of a lower minor version lacks, which then read as 0 (cache_header_lengths_by_minor_version).
     slot_format_minor_version,
-    slot_has_sig2_f_val_vec,       // whether the noise variances were given per point, then stored as sig2_f_val_vec
-    slot_n_post_cond_obs_max,      // observations the kernel nugget leaves room for (PosteriorBuildOptions)
-    slot_has_mean_model_var_data,  // whether L_Sigma^-1 Basis is stored, as lin_sol_L_Basis_ntrain_nbasis_mat
+    slot_has_sig2_f_val_vec,        // whether the noise variances were given per point, then stored as sig2_f_val_vec
+    slot_n_post_cond_obs_max,       // observations the kernel nugget leaves room for (PosteriorBuildOptions)
+    slot_has_mean_model_var_data,   // whether L_Sigma^-1 Basis is stored, as lin_sol_L_Basis_nrow_nbasis_mat
+    slot_has_f_grad,                // 1.2: whether the model is gradient-enhanced: n_dim + 1 rows of Sigma per point
+    slot_is_sig2_f_val_estimated,   // 1.2: whether the fit estimated the noise variance on the values
+    slot_is_sig2_f_grad_estimated,  // 1.2: and on the gradients
+    slot_content_hash,              // 1.2: the hash of the rest of the file, CacheInfo::content_hash
 
     n_cache_integer_slots
 };
@@ -90,6 +98,7 @@ enum CacheRealIndex : arma::uword {
     // Slots a file of a lower minor version lacks, which then read as 0 (cache_header_lengths_by_minor_version).
     slot_kmat_eta,
     slot_mean_model_eta,
+    slot_sig2_f_grad,  // 1.2: the noise variance on the gradients of the target function, 0 without them
 
     n_cache_real_slots
 };
@@ -102,7 +111,8 @@ struct CacheHeaderLengths {
 };
 constexpr CacheHeaderLengths cache_header_lengths_by_minor_version[] = {
         {slot_format_minor_version, slot_kmat_eta},   // 1.0: no minor version slot, no nugget slots
-        {n_cache_integer_slots, n_cache_real_slots},  // 1.1
+        {slot_has_f_grad, slot_sig2_f_grad},          // 1.1: no gradient slots
+        {n_cache_integer_slots, n_cache_real_slots},  // 1.2
 };
 static_assert(
         std::extent<decltype(cache_header_lengths_by_minor_version)>::value == cache_format_minor_version + 1
@@ -138,6 +148,7 @@ inline CacheInfo make_cache_info(
     cache_info.n_dim = post_precompute.n_dim;
     cache_info.n_train = post_precompute.n_train;
     cache_info.n_feature = post_precompute.n_feature;
+    cache_info.has_f_grad = post_precompute.has_f_grad;
     cache_info.version_major = GPFLASH_VERSION_MAJOR;
     cache_info.version_minor = GPFLASH_VERSION_MINOR;
     cache_info.version_patch = GPFLASH_VERSION_PATCH;
@@ -182,6 +193,10 @@ inline void apply_to_header_slots(
     integer_slot_operation(slot_has_sig2_f_val_vec, cache_info.has_sig2_f_val_vec);
     integer_slot_operation(slot_n_post_cond_obs_max, cache_info.post_model_info.n_post_cond_obs_max);
     integer_slot_operation(slot_has_mean_model_var_data, cache_info.has_mean_model_var_data);
+    integer_slot_operation(slot_has_f_grad, cache_info.has_f_grad);
+    integer_slot_operation(slot_is_sig2_f_val_estimated, cache_info.post_model_info.is_sig2_f_val_estimated);
+    integer_slot_operation(slot_is_sig2_f_grad_estimated, cache_info.post_model_info.is_sig2_f_grad_estimated);
+    integer_slot_operation(slot_content_hash, cache_info.content_hash);
 
     real_slot_operation(slot_hp_sig2_k, cache_info.hp_sig2_k);
     real_slot_operation(slot_mll, cache_info.post_model_info.mll);
@@ -189,6 +204,7 @@ inline void apply_to_header_slots(
     real_slot_operation(slot_cond_max, cache_info.post_model_info.cond_max);
     real_slot_operation(slot_kmat_eta, cache_info.post_model_info.kmat_eta);
     real_slot_operation(slot_mean_model_eta, cache_info.post_model_info.mean_model_eta);
+    real_slot_operation(slot_sig2_f_grad, cache_info.post_model_info.sig2_f_grad);
 }
 
 // An integer slot's value back as its field's type, one overload per type a slot may carry, so a field of any other
@@ -206,20 +222,26 @@ inline void fill_from_integer_slot(const arma::u64 slot_val, EnumT& field_out) {
 inline void fill_from_integer_slot(const arma::u64 slot_val, arma::u64& field_out) { field_out = slot_val; }
 inline void fill_from_integer_slot(const arma::u64 slot_val, bool& field_out) { field_out = slot_val != 0; }
 
-// True when path holds a file this format wrote, at any version -- the integer header is there under its
-// never-renamed name. Version-blind because a caller about to replace a file needs that, not a version match.
-inline bool is_gpflash_cache_file(const std::string& path) { return has_array(path, header_u64_name); }
+// The two header vectors as the file stores them.
+inline void fill_header_vecs(
+        const CacheInfo& cache_info, arma::u64_vec& integer_header_vec_out, arma::vec& real_header_vec_out) {
+    integer_header_vec_out.zeros(n_cache_integer_slots);
+    real_header_vec_out.zeros(n_cache_real_slots);
+    apply_to_header_slots(
+            cache_info,
+            [&integer_header_vec_out](const CacheIntegerIndex slot, const auto& field) {
+                integer_header_vec_out(slot) = static_cast<arma::u64>(field);
+            },
+            [&real_header_vec_out](const CacheRealIndex slot, const double field) {
+                real_header_vec_out(slot) = field;
+            });
+}
 
 // The inverse of load_cache_info, so the two stay in step. Validating the CacheInfo first is the caller's job.
 inline void save_cache_info(const std::string& path, const CacheInfo& cache_info, const char* caller) {
-    arma::u64_vec integer_header_vec(n_cache_integer_slots, arma::fill::zeros);
-    arma::vec real_header_vec(n_cache_real_slots, arma::fill::zeros);
-    apply_to_header_slots(
-            cache_info,
-            [&integer_header_vec](const CacheIntegerIndex slot, const auto& field) {
-                integer_header_vec(slot) = static_cast<arma::u64>(field);
-            },
-            [&real_header_vec](const CacheRealIndex slot, const double field) { real_header_vec(slot) = field; });
+    arma::u64_vec integer_header_vec;
+    arma::vec real_header_vec;
+    fill_header_vecs(cache_info, integer_header_vec, real_header_vec);
 
     save_array(path, header_u64_name, integer_header_vec, caller);
     save_array(path, header_real_name, real_header_vec, caller);
@@ -309,12 +331,107 @@ inline void apply_to_named_arrays(PrecomputeT& post_precompute, ArrayOperation&&
 }
 
 // ── The factor, packed ───────────────────────────────────────────────────────
-// L_Sigma's lower triangle, column by column: (n_train (n_train + 1) / 2) entries where the full matrix has
-// n_train^2. No solve reads the strict upper triangle, so it is neither stored nor restored. Stored only where the
+// L_Sigma's lower triangle, column by column: (n_row (n_row + 1) / 2) entries where the full matrix has
+// n_row^2. No solve reads the strict upper triangle, so it is neither stored nor restored. Stored only where the
 // file holds the variance data.
 constexpr const char* L_Sigma_packed_name = "L_Sigma_lower_packed_vec";
 
+// True when path holds a file this format wrote, at any version: the integer header under its never-renamed name, and
+// no name this format does not write, so a foreign file that shares the header's name is not taken for a cache.
+// Version-blind, since a caller about to replace a file needs that; a newer format's added array also reads as
+// foreign, which errs on the side of keeping the file.
+inline bool is_gpflash_cache_file(const std::string& path) {
+    std::vector<std::string> root_name_vec;
+    if (!list_root_names(path, root_name_vec)) return false;
+    std::vector<std::string> known_name_vec{
+            header_u64_name,
+            header_real_name,
+            note_name,
+            sig2_f_val_vec_name,
+            lin_sol_L_Basis_name,
+            L_Sigma_packed_name};
+    const gpflash::detail::PosteriorPrecompute names_only_precompute;
+    apply_to_named_arrays(names_only_precompute, [&known_name_vec](const char* array_name, const auto&) {
+        known_name_vec.push_back(array_name);
+    });
+    const auto is_known = [&known_name_vec](const std::string& name) {
+        return std::find(known_name_vec.begin(), known_name_vec.end(), name) != known_name_vec.end();
+    };
+    return std::find(root_name_vec.begin(), root_name_vec.end(), header_u64_name) != root_name_vec.end()
+            && std::all_of(root_name_vec.begin(), root_name_vec.end(), is_known);
+}
+
 inline arma::uword calc_n_lower_packed(const arma::uword n_row) { return n_row * (n_row + 1) / 2; }
+
+// ── The content hash ─────────────────────────────────────────────────────────
+// Over what the file holds, each part preceded by its sizes, so moved or resized data changes the hash too. A large
+// factor makes this the costly part, so the 8-byte words go through four independent lanes of FNV-1a's multiply, xored
+// in a word at a time, which keeps pace with reading the file.
+struct ContentHasher {
+    arma::u64 lane_arr[4] = {
+            fnv1a_offset_basis, fnv1a_offset_basis ^ 1u, fnv1a_offset_basis ^ 2u, fnv1a_offset_basis ^ 3u};
+    arma::u64 n_word = 0;
+
+    void add_word(const arma::u64 word) {
+        arma::u64& lane = lane_arr[n_word % 4];
+        lane = (lane ^ word) * fnv1a_prime;
+        ++n_word;
+    }
+    // n_byte bytes, a word at a time, the tail padded with zeros; the sizes added beside them tell the padding apart.
+    void add_bytes(const void* data_ptr, const std::size_t n_byte) {
+        const auto* byte_ptr = static_cast<const unsigned char*>(data_ptr);
+        std::size_t i_byte = 0;
+        for (; i_byte + 8 <= n_byte; i_byte += 8) {
+            arma::u64 word;
+            std::memcpy(&word, byte_ptr + i_byte, 8);
+            add_word(word);
+        }
+        if (i_byte < n_byte) {
+            arma::u64 word = 0;
+            std::memcpy(&word, byte_ptr + i_byte, n_byte - i_byte);
+            add_word(word);
+        }
+    }
+    template <class ArrayT>
+    void add_array(const ArrayT& data_array) {
+        add_word(data_array.n_rows);
+        add_word(data_array.n_cols);
+        add_bytes(data_array.memptr(), data_array.n_elem * sizeof(typename ArrayT::elem_type));
+    }
+    // Never 0, which marks a file without the hash.
+    arma::u64 finish() const {
+        arma::u64 hash_val = fnv1a_bytes(lane_arr, sizeof(lane_arr));
+        hash_val = fnv1a_bytes(&n_word, sizeof(n_word), hash_val);
+        return hash_val == 0 ? 1 : hash_val;
+    }
+};
+
+// cache_info's own content_hash is left out, as is everything the file does not hold. Save and load each call this
+// on what they hold, so the two meet only if the file is as written.
+inline arma::u64 calc_content_hash(
+        const CacheInfo& cache_info, const gpflash::detail::PosteriorPrecompute& post_precompute) {
+    ContentHasher hasher;
+    arma::u64_vec integer_header_vec;
+    arma::vec real_header_vec;
+    fill_header_vecs(cache_info, integer_header_vec, real_header_vec);
+    integer_header_vec(slot_content_hash) = 0;
+    hasher.add_array(integer_header_vec);
+    hasher.add_array(real_header_vec);
+    hasher.add_word(cache_info.note.size());
+    hasher.add_bytes(cache_info.note.data(), cache_info.note.size());
+    if (cache_info.has_sig2_f_val_vec) hasher.add_array(cache_info.post_model_info.sig2_f_val_vec);
+    apply_to_named_arrays(
+            post_precompute, [&hasher](const char*, const auto& data_array) { hasher.add_array(data_array); });
+    // The factor's lower triangle, column by column, as it is packed, from wherever its buffer holds it.
+    if (cache_info.has_variance_data) {
+        const gpflash::detail::ReservedCholFactor& L_factor = post_precompute.L_Sigma_factor;
+        hasher.add_word(L_factor.n_row);
+        for (arma::uword i_col = 0; i_col < L_factor.n_row; ++i_col)
+            hasher.add_bytes(L_factor.buffer_mat.colptr(i_col) + i_col, (L_factor.n_row - i_col) * sizeof(double));
+    }
+    if (cache_info.has_mean_model_var_data) hasher.add_array(post_precompute.lin_sol_L_Basis_nrow_nbasis_mat);
+    return hasher.finish();
+}
 
 inline arma::vec to_lower_packed_vec(const arma::mat& mat_lower) {
     const arma::uword n_row = mat_lower.n_rows;
@@ -351,6 +468,7 @@ inline void check_loaded_array_shapes(
         const SymmetryKind symmetry_kind_stored,
         const char* caller) {
     const arma::uword n_train_uword = post_precompute.n_train;  // the declared type does the conversion
+    const arma::uword n_row_uword = static_cast<arma::uword>(post_precompute.n_row());
 
     // The counts read off the arrays.
     gpflash::detail::check_positive_count(post_precompute.n_train, "PosteriorPrecompute::n_train", caller);
@@ -380,9 +498,7 @@ inline void check_loaded_array_shapes(
     check_len(post_precompute.hp_beta_vec, post_precompute.mean_model.n_basis(), "PosteriorPrecompute::hp_beta_vec");
     check_len(post_precompute.ydot_train_sq_norm_vec, n_train_uword, "PosteriorPrecompute::ydot_train_sq_norm_vec");
     check_len(
-            post_precompute.lin_sol_sigma_residual_vec,
-            n_train_uword,
-            "PosteriorPrecompute::lin_sol_sigma_residual_vec");
+            post_precompute.lin_sol_sigma_residual_vec, n_row_uword, "PosteriorPrecompute::lin_sol_sigma_residual_vec");
     // A mirror exactly where the header records a symmetry, one sign per input dimension.
     const bool has_mirror_stored = symmetry_kind_stored != SymmetryKind::None;
     const arma::uword n_mirror_sign_expected = has_mirror_stored ? post_precompute.n_dim : 0;

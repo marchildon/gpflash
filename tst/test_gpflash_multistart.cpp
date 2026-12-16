@@ -274,8 +274,8 @@ static bool test_multistart_result_checks(const char* name) {
     local_optz_result_failed.stop_reason = gpflash::OptzStopReason::Failed;
 
     // The record over two starts, in the form run_multistart fills.
-    const gpflash::HpOptzLayout hp_optz_layout =
-            build_hp_optz_layout(n_dim, 0, NoiseRequest::NoiseFree, /*is_hp_sig2_k_fixed=*/false, "test");
+    const gpflash::HpOptzLayout hp_optz_layout = build_hp_optz_layout(
+            n_dim, 0, NoiseRequest::NoiseFree, NoiseRequest::NoiseFree, /*is_hp_sig2_k_fixed=*/false, "test");
     const int n_ind_optz = 2;
     gpflash::MultistartResult multistart_result;
     multistart_result.hp_optz_layout = hp_optz_layout;

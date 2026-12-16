@@ -227,7 +227,7 @@ class KernelBase {
                   "model.");
     }
 
-    // d(K_ii)/d(hp_gamma_l), (n_train, n_dim), empty where k(x, x) is constant -- which callers read as zero. A
+    // d(K_ii)/d(hp_gamma_l), (n_row, n_dim), empty where K's diagonal is constant -- which callers read as zero. A
     // kernel whose diagonal varies must override it, so the throw is what keeps that zero from being assumed.
     virtual arma::mat calc_d_kern_diag_d_hp_gamma_mat(const HpGradInputs& /*hp_grad_inputs*/) const {
         if (!is_kern_diag_unity()) throw_varying_diag_not_implemented("calc_d_kern_diag_d_hp_gamma_mat");
@@ -285,9 +285,191 @@ class KernelBase {
                   "rational quadratic kernels do.");
     }
 
+    // ── A gradient-enhanced model ─────────────────────────────────────────────
+    // K and k_* have n_row = n_train (n_dim + 1) rows, point-major: row i (n_dim + 1) holds f(x_i), and the row 1 + d
+    // after it d(f)/d(x_d) at x_i. They need three factors of the kernel in the scaled distance rdot_norm =
+    // ||rdot_vec||, with rdot_vec = hp_gamma_vec .* r_vec:
+    //
+    //     c^(rdot)  = (d(k)/d(rdot_norm)) / rdot_norm
+    //     c^(rdot2) = (d(c^(rdot))/d(rdot_norm)) / rdot_norm
+    //     c^(rdot3) = (d(c^(rdot2))/d(rdot_norm)) / rdot_norm
+    //
+    // Each divides by rdot_norm because the chain rule brings that division, d(rdot_norm)/d(r_l) = gamma_l^2 r_l /
+    // rdot_norm, which leaves the factor that multiplies gamma_sq_r_vec. c^(rdot) and c^(rdot2) stay finite as
+    // rdot_norm goes to 0, where a derivative in rdot_norm alone gives no direction.
+    //
+    // With r_vec = x_i - x_j, so that d/d(x_i) is d/d(r_vec) and d/d(x_j) is -d/d(r_vec), and
+    // gamma_sq_r_vec = hp_gamma_vec .* hp_gamma_vec .* r_vec, whose entry l is the h^(r,l) of the chain rule:
+    //
+    //     d_kern_d_r_vec      = c^(rdot) gamma_sq_r_vec
+    //     d2_kern_d_r_d_r_mat = c^(rdot2) gamma_sq_r_vec gamma_sq_r_vec^T + c^(rdot) diag(gamma^2)
+    //
+    // The block of K for the pair (i, j) is the covariance of the value and gradient at x_i with those at x_j:
+    //
+    //     K_blk(i, j) = [ k                -d_kern_d_r_vec^T    ]
+    //                   [ d_kern_d_r_vec   -d2_kern_d_r_d_r_mat ]
+    //
+    // and every diagonal block is diag(1, f_grad_diag_scale gamma_d^2, ...), with f_grad_diag_scale = -c^(rdot)(0).
+    //
+    // An adjoint block is the (n_dim + 1) square block contracted with a derivative of K_blk. Its parts are named row
+    // kind, then column kind: adjoint_val_val, adjoint_val_grad_vec, adjoint_grad_val_vec, Adjoint_grad_grad_mat.
+    //
+    // A kernel that does not define these cannot fit the gradients of the target function. is_f_grad_capable says so
+    // before any matrix is allocated, and must be read first: the defaults throw, which must not happen inside a
+    // parallel region.
+    virtual bool is_f_grad_capable() const { return false; }
+
+    // See above.
+    virtual double calc_f_grad_diag_scale() const { throw_f_grad_not_implemented("calc_f_grad_diag_scale"); }
+
+    // Values and the three factors over a run of pairs, with one exponential per pair. kern_common_rdot3_ptr_out is
+    // null where only K is wanted: the MLL gradient alone reads c^(rdot3).
+    //
+    // rdot_sq_norm_ptr memory: IN: rdot_norm^2, OUT: kernel values
+    virtual void calc_kern_val_and_common_rdot_with_f_grad_inplace(
+            double* /*rdot_sq_norm_ptr*/,
+            std::ptrdiff_t /*n_elem*/,
+            const double* /*hp_kern_extra_ptr*/,
+            double* /*kern_common_rdot_ptr_out*/,
+            double* /*kern_common_rdot2_ptr_out*/,
+            double* /*kern_common_rdot3_ptr_out*/) const {
+        throw_f_grad_not_implemented("calc_kern_val_and_common_rdot_with_f_grad_inplace");
+    }
+
+    // The posterior mean's sum over the training points for one query, which needs one c^(k) per point and no k_*
+    // (MeanPostOperands in PosteriorPrecompute.hpp):
+    //
+    //     k_*^T Sigma^-1 r = sum_i ( k_i lin_sol_val_i - c^(rdot)_i t_i )
+    //
+    // The pointers hold, per training point, rdot_norm^2, lin_sol_val_i and t_i. A kernel takes its exponentials an
+    // array at a time (VectorMath.hpp) in scratch_ptr, (2 n_elem).
+    virtual double calc_mean_post_sum_with_f_grad(
+            const double* /*rdot_sq_norm_ptr*/,
+            const double* /*t_ptr*/,
+            std::ptrdiff_t /*n_elem*/,
+            const double* /*hp_kern_extra_ptr*/,
+            const double* /*lin_sol_val_ptr*/,
+            double* /*scratch_ptr*/) const {
+        throw_f_grad_not_implemented("calc_mean_post_sum_with_f_grad");
+    }
+
+    // The same sum, and per training point the two factors its gradient in x' reads, all from the one c^(k) per point.
+    // Each pointer is read at entry i before entry i is written:
+    //
+    //     rdot_sq_norm_in_q_out_ptr        IN rdot_norm^2,  OUT q_i = lin_sol_val_i c^(rdot)_i - c^(rdot2)_i t_i
+    //     t_in_kern_common_rdot_out_ptr    IN t_i,  OUT c^(rdot)_i
+    //
+    // and q_sum_out is sum_i q_i.
+    virtual double calc_mean_post_sum_and_grad_factors_with_f_grad_inplace(
+            double* /*rdot_sq_norm_in_q_out_ptr*/,
+            double* /*t_in_kern_common_rdot_out_ptr*/,
+            std::ptrdiff_t /*n_elem*/,
+            const double* /*hp_kern_extra_ptr*/,
+            const double* /*lin_sol_val_ptr*/,
+            double* /*scratch_ptr*/,
+            double& /*q_sum_out*/) const {
+        throw_f_grad_not_implemented("calc_mean_post_sum_and_grad_factors_with_f_grad_inplace");
+    }
+
+    // Point column idx_point_col of K's lower block triangle: its diagonal block and the blocks (i, j) for i > j, in
+    // the (n_row, n_row) column-major buffer. With store_hp_grad_factors, the pairs' three factors also go to the
+    // strict upper triangle for the MLL gradient, with n_below = n_train - 1 - idx_point_col pairs in the order of i
+    // and idx_col_factor = n_below (n_dim + 1):
+    //
+    //     c^(rdot):  column idx_col_factor,     rows 0 ... n_below - 1
+    //     c^(rdot2): column idx_col_factor,     rows n_below ... 2 n_below - 1
+    //     c^(rdot3): column idx_col_factor + 1, rows 0 ... n_below - 1
+    //
+    // scratch_ptr is the calling thread's, n_train (n_dim + 3) doubles.
+    //
+    // buffer_ptr memory: IN: unread, OUT: this column's blocks, and its factors when stored; every other entry
+    // unwritten
+    virtual void calc_kmat_point_column_with_f_grad_inplace(
+            const arma::mat& /*Ydot_ntrain_nfeature_mat*/,
+            const arma::vec& /*hp_gamma_vec*/,
+            int /*idx_point_col*/,
+            const double* /*hp_kern_extra_ptr*/,
+            double* /*buffer_ptr*/,
+            double* /*scratch_ptr*/,
+            bool /*store_hp_grad_factors*/) const {
+        throw_f_grad_not_implemented("calc_kmat_point_column_with_f_grad_inplace");
+    }
+
+    // <adjoint_blk, d(K_blk(i, j))/d(hp_gamma_l)>_F for every l, added to d_mll_d_hp_gamma_ptr. adjoint_blk_ptr is
+    // column-major; i and j are an ordered pair, either way round, and the factors are that pair's. The caller owns any
+    // factor of two for the mirrored block. scratch_ptr is the calling thread's, 3 n_dim doubles.
+    virtual void add_hp_gradient_contribution_with_f_grad(
+            const HpGradInputs& /*hp_grad_inputs*/,
+            int /*idx_point_i*/,
+            int /*idx_point_j*/,
+            const double* /*adjoint_blk_ptr*/,
+            double /*kern_common_rdot*/,
+            double /*kern_common_rdot2*/,
+            double /*kern_common_rdot3*/,
+            double* /*scratch_ptr*/,
+            double* /*d_mll_d_hp_gamma_ptr*/) const {
+        throw_f_grad_not_implemented("add_hp_gradient_contribution_with_f_grad");
+    }
+
+    // The covariance of the value at one query x' with everything observed, k_*, (n_row): with r_vec = x' - x_i, entry
+    // i (n_dim + 1) is k and the n_dim after it -d_kern_d_r_vec. The two optional outputs, (n_train), receive
+    // c^(rdot) and c^(rdot2), which only a gradient in x' reads.
+    virtual arma::vec calc_cross_kern_with_f_grad_vec(
+            const arma::mat& /*Ydot_ntrain_nfeature_mat*/,
+            const arma::vec& /*ydot_post_vec*/,
+            const arma::vec& /*hp_gamma_vec*/,
+            const double* /*hp_kern_extra_ptr*/,
+            arma::vec* /*kern_common_rdot_post_vec_out*/,
+            arma::vec* /*kern_common_rdot2_post_vec_out*/) const {
+        throw_f_grad_not_implemented("calc_cross_kern_with_f_grad_vec");
+    }
+
+    // The same for many queries, (n_row, n_post), with the optional outputs (n_train, n_post).
+    virtual arma::mat calc_cross_kern_with_f_grad_mat(
+            const arma::mat& /*Ydot_ntrain_nfeature_mat*/,
+            const arma::mat& /*Ydot_nfeature_npost_mat*/,
+            const arma::vec& /*hp_gamma_vec*/,
+            const double* /*hp_kern_extra_ptr*/,
+            arma::mat* /*kern_common_rdot_ntrain_npost_mat_out*/,
+            arma::mat* /*kern_common_rdot2_ntrain_npost_mat_out*/) const {
+        throw_f_grad_not_implemented("calc_cross_kern_with_f_grad_mat");
+    }
+
+    // (d(k_*)/d(x'))^T lin_sol_vec, (n_dim), for one query. lin_sol_vec, (n_row), is v_res for the mean or Sigma^-1 k_*
+    // for the variance. It leaves out sigma_k^2 or -2 sigma_k^4, as calc_kern_q_Hr_prod_vec does.
+    virtual arma::vec calc_d_kern_sum_d_x_post_with_f_grad(
+            const arma::mat& /*Ydot_ntrain_nfeature_mat*/,
+            const arma::vec& /*ydot_post_vec*/,
+            const arma::vec& /*hp_gamma_vec*/,
+            const arma::vec& /*kern_common_rdot_post_vec*/,
+            const arma::vec& /*kern_common_rdot2_post_vec*/,
+            const arma::vec& /*lin_sol_vec*/) const {
+        throw_f_grad_not_implemented("calc_d_kern_sum_d_x_post_with_f_grad");
+    }
+
+    // The same for many queries, (n_dim, n_post), with the training points in both layouts. lin_sol_nrow_npost_mat
+    // holds one solve per query, or a single column that every query shares: v_res for the mean.
+    virtual arma::mat calc_d_kern_sum_d_x_post_with_f_grad_batch(
+            const arma::mat& /*Ydot_ntrain_nfeature_mat*/,
+            const arma::mat& /*Ydot_nfeature_ntrain_mat*/,
+            const arma::mat& /*Ydot_nfeature_npost_mat*/,
+            const arma::vec& /*hp_gamma_vec*/,
+            const arma::mat& /*kern_common_rdot_ntrain_npost_mat*/,
+            const arma::mat& /*kern_common_rdot2_ntrain_npost_mat*/,
+            const arma::mat& /*lin_sol_nrow_npost_mat*/) const {
+        throw_f_grad_not_implemented("calc_d_kern_sum_d_x_post_with_f_grad_batch");
+    }
+
    protected:
     // Only a family derives this; a kernel deriving it directly reimplements a family by accident.
     KernelBase() = default;
+
+    [[noreturn]] void throw_f_grad_not_implemented(const char* method_name) const {
+        throw ErrorNotImplemented(
+                std::string("gpflash::kernel::") + kernel_name() + " does not define " + method_name
+                + ", so it cannot fit the gradients of the target function "
+                  "(TrainingData::f_grad_train_ndim_ntrain_mat). Use sq_exp or matern_5_2.");
+    }
 
     // Consumers read the three empty defaults above as zero, which holds only for a constant diagonal. A kernel
     // that inherits one while declaring a varying diagonal gets this instead of a wrong gradient.

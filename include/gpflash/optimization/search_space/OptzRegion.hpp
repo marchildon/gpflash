@@ -125,12 +125,20 @@ inline void fill_within_constraint_inplace(
     hp_optz_vec = arma::min(arma::max(hp_optz_vec, constraint_lb_vec), constraint_ub_vec);
 }
 
-// The variance options are multiples of f_val_train_residual_var, the variance the mean model leaves in f_val_train
-// (calc_least_squares_residual_var), since a variance carries the units of f_val_train^2.
-inline double calc_variance_scale(const double f_val_train_residual_var, const OptzOptions& optz_opts) {
+// The mean square of the gradient data, in its own units. No mean model is taken out: an offset in the values has no
+// gradient, and this scale needs only the units.
+inline double calc_f_grad_mean_sq(const TrainingData& train_data) {
+    if (!has_f_grad_train(train_data)) return 0.0;
+    return arma::mean(arma::vectorise(arma::square(train_data.f_grad_train_ndim_ntrain_mat)));
+}
+
+// The variance options are multiples of a variance scale in the units of what they bound: hp_sig2_k and hp_sig2_f_val
+// by what the mean model leaves in f_val_train (calc_least_squares_residual_var), and hp_sig2_f_grad by the mean square
+// of the gradient data (calc_f_grad_mean_sq), since rescaling the inputs moves one and not the other.
+inline double calc_variance_scale(const double train_var_scale, const OptzOptions& optz_opts) {
     if (!optz_opts.scale_variance_bounds_by_residual_var) return 1.0;
-    // No residual: use the options as absolute.
-    return (f_val_train_residual_var > 0.0 && is_finite_val(f_val_train_residual_var)) ? f_val_train_residual_var : 1.0;
+    // Nothing to scale by: use the options as absolute.
+    return (train_var_scale > 0.0 && is_finite_val(train_var_scale)) ? train_var_scale : 1.0;
 }
 
 // A single entry broadcasts over the block; one per component passes through. check_hp_bound_vec established the
@@ -154,6 +162,7 @@ inline void fill_constraint_bound_natural_vecs(
         const OptzOptions& optz_opts,
         const HpOptzLayout& hp_optz_layout,
         const double var_scale,
+        const double f_grad_var_scale,
         const arma::vec& x_spread_vec,
         arma::vec& constraint_lb_natural_vec_out,
         arma::vec& constraint_ub_natural_vec_out,
@@ -175,23 +184,41 @@ inline void fill_constraint_bound_natural_vecs(
             calc_hp_bound_block_vec(optz_opts.hp_kern_extra_lb_vec, n_hp_kern_extra, is_hp_kern_extra_searched);
     ub_hp_val.hp_kern_extra_vec =
             calc_hp_bound_block_vec(optz_opts.hp_kern_extra_ub_vec, n_hp_kern_extra, is_hp_kern_extra_searched);
-    // Neither variance below POSITIVE_MIN, which a posterior refuses: bounds scaled by a tiny residual variance would
+    // No variance below POSITIVE_MIN, which a posterior refuses: bounds scaled by a tiny residual variance would
     // otherwise let the fit return one. A searched variance whose whole interval lies below the floor is refused here,
     // naming the cause.
-    const auto check_ub_above_floor = [&](const double ub_scaled, const HpBlock hp_block, const char* ub_field_name) {
-        if (hp_optz_layout.is_searched(hp_block) && !(ub_scaled > POSITIVE_MIN))
+    const auto check_ub_above_floor = [&](const double ub,
+                                          const double scale,
+                                          const HpBlock hp_block,
+                                          const char* ub_field_name,
+                                          const char* data_name) {
+        if (hp_optz_layout.is_searched(hp_block) && !(ub * scale > POSITIVE_MIN))
             throw ErrorInvalidInput(
-                    error_prefix(caller, ub_field_name) + " scaled by the residual variance "
-                    + to_val_string(var_scale) + " is " + to_val_string(ub_scaled)
-                    + ", below POSITIVE_MIN, the smallest variance GpFlash accepts. Rescale f_val_train_vec to larger "
-                      "units.");
+                    error_prefix(caller, ub_field_name) + " scaled by the data's variance " + to_val_string(scale)
+                    + " is " + to_val_string(ub * scale)
+                    + ", below POSITIVE_MIN, the smallest variance GpFlash accepts. Rescale " + data_name
+                    + " to larger units.");
     };
-    check_ub_above_floor(optz_opts.hp_sig2_k_ub * var_scale, HpBlock::Sig2K, "OptzOptions::hp_sig2_k_ub");
-    check_ub_above_floor(optz_opts.hp_sig2_f_val_ub * var_scale, HpBlock::Sig2FVal, "OptzOptions::hp_sig2_f_val_ub");
+    check_ub_above_floor(
+            optz_opts.hp_sig2_k_ub, var_scale, HpBlock::Sig2K, "OptzOptions::hp_sig2_k_ub", "f_val_train_vec");
+    check_ub_above_floor(
+            optz_opts.hp_sig2_f_val_ub,
+            var_scale,
+            HpBlock::Sig2FVal,
+            "OptzOptions::hp_sig2_f_val_ub",
+            "f_val_train_vec");
+    check_ub_above_floor(
+            optz_opts.hp_sig2_f_grad_ub,
+            f_grad_var_scale,
+            HpBlock::Sig2FGrad,
+            "OptzOptions::hp_sig2_f_grad_ub",
+            "f_grad_train_ndim_ntrain_mat");
     lb_hp_val.hp_sig2_k = std::max(optz_opts.hp_sig2_k_lb * var_scale, POSITIVE_MIN);
     ub_hp_val.hp_sig2_k = optz_opts.hp_sig2_k_ub * var_scale;
     lb_hp_val.hp_sig2_f_val = std::max(optz_opts.hp_sig2_f_val_lb * var_scale, POSITIVE_MIN);
     ub_hp_val.hp_sig2_f_val = optz_opts.hp_sig2_f_val_ub * var_scale;
+    lb_hp_val.hp_sig2_f_grad = std::max(optz_opts.hp_sig2_f_grad_lb * f_grad_var_scale, POSITIVE_MIN);
+    ub_hp_val.hp_sig2_f_grad = optz_opts.hp_sig2_f_grad_ub * f_grad_var_scale;
 
     constraint_lb_natural_vec_out = to_hp_optz_vec(hp_optz_layout, lb_hp_val);
     constraint_ub_natural_vec_out = to_hp_optz_vec(hp_optz_layout, ub_hp_val);
@@ -219,6 +246,7 @@ inline arma::vec calc_start_natural_vec(
         const OptzOptions& optz_opts,
         const HpOptzLayout& hp_optz_layout,
         const double var_scale,
+        const double f_grad_var_scale,
         const arma::vec& x_spread_vec) {
     HpVal start_hp_val;
     start_hp_val.hp_gamma_vec = x_spread_vec.is_empty()
@@ -228,6 +256,7 @@ inline arma::vec calc_start_natural_vec(
     start_hp_val.hp_kern_extra_vec.fill(optz_opts.hp_kern_extra_init);
     start_hp_val.hp_sig2_k = optz_opts.hp_sig2_k_init * var_scale;
     start_hp_val.hp_sig2_f_val = optz_opts.hp_sig2_f_val_init * var_scale;
+    start_hp_val.hp_sig2_f_grad = optz_opts.hp_sig2_f_grad_init * f_grad_var_scale;
 
     return to_hp_optz_vec(hp_optz_layout, start_hp_val);
 }
@@ -316,6 +345,7 @@ inline OptzRegion build_optz_region(
         const arma::vec& x_spread_vec = arma::vec()) {
     check_optz_seeding(optz_seeding, caller);
     const double var_scale = calc_variance_scale(f_val_train_residual_var, optz_opts);
+    const double f_grad_var_scale = calc_variance_scale(calc_f_grad_mean_sq(train_data), optz_opts);
 
     arma::vec constraint_lb_natural_vec;
     arma::vec constraint_ub_natural_vec;
@@ -323,6 +353,7 @@ inline OptzRegion build_optz_region(
             optz_opts,
             hp_optz_layout,
             var_scale,
+            f_grad_var_scale,
             x_spread_vec,
             constraint_lb_natural_vec,
             constraint_ub_natural_vec,
@@ -332,8 +363,8 @@ inline OptzRegion build_optz_region(
     // Sample the whole constraint box unless the kernel narrows it.
     arma::vec sample_lb_natural_vec = constraint_lb_natural_vec;
     arma::vec sample_ub_natural_vec = constraint_ub_natural_vec;
-    arma::vec start_natural_vec =
-            calc_start_natural_vec(train_data, x_center_vec, optz_opts, hp_optz_layout, var_scale, x_spread_vec);
+    arma::vec start_natural_vec = calc_start_natural_vec(
+            train_data, x_center_vec, optz_opts, hp_optz_layout, var_scale, f_grad_var_scale, x_spread_vec);
     fill_seeded_natural_inplace(
             optz_seeding,
             optz_opts,

@@ -5,6 +5,11 @@ set(GPFLASH_TESTS
     test_gpflash_cache
     test_gpflash_chol_solves
     test_gpflash_fit_controls
+    test_gpflash_grad_enh_inputs
+    test_gpflash_grad_enh_kernel
+    test_gpflash_grad_enh_optimizer
+    test_gpflash_grad_enh_posterior
+    test_gpflash_grad_enh_training
     test_gpflash_hp_prior
     test_gpflash_inner_product_gradient
     test_gpflash_input_validation

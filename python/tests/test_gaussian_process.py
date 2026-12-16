@@ -1,6 +1,7 @@
 """The GaussianProcess wrapper: NumPy (n_points, n_dim) layout, fitting, prediction, saving."""
 
 import threading
+import warnings
 
 import numpy as np
 import pytest
@@ -221,6 +222,8 @@ def test_hyperparameters_and_fit(gp):
     assert repr(hp_val_struct).startswith("HpVal(hp_sig2_k=")
 
 
+# An odd model of data that is not odd can end hp_gamma on its upper bound; only the queries are tested here.
+@pytest.mark.filterwarnings("ignore:The fit left hp_gamma")
 def test_far_query_with_symmetry(data):
     # A finite query far enough out that its squared norm overflows is clamped like any distance, the mirrored one
     # included, so it gets the prior mean and a finite variance rather than NaN.
@@ -245,6 +248,31 @@ def test_target_in_small_units(data):
     assert np.all(np.isfinite(prediction.mean_post_vec)) and np.all(prediction.var_post_vec >= 0.0)
     with pytest.raises(gpflash.InvalidInputError, match="Rescale f_val_train_vec"):
         gpflash.GaussianProcess().fit(X_train_mat, 1e-12 * f_val_train_vec, sig2_f_val=-1.0)
+
+
+def test_fit_on_default_gamma_bound_warns():
+    # Inputs far from unit spread put hp_gamma on a default bound: every dimension on the lower one when the inputs
+    # are wide, on the upper one when they are narrow. x_spread_method, which the warning names, reads the bounds
+    # relative to the spread, and unit-spread inputs leave both bounds alone.
+    rng = np.random.default_rng(0)
+    X_train_mat = rng.random((40, 2))
+    f_val_train_vec = np.sin(3.0 * X_train_mat[:, 0]) + X_train_mat[:, 1] ** 2
+    for x_scale, bound_name in ((1e5, "lower bound"), (1e-5, "upper bound")):
+        with pytest.warns(UserWarning, match=f"default {bound_name}.*x_spread_method"):
+            gpflash.GaussianProcess().fit(x_scale * X_train_mat, f_val_train_vec)
+    optz_opts = gpflash.OptzOptions()
+    optz_opts.x_spread_method = gpflash.XSpreadMethod.StdDev
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        gpflash.GaussianProcess(optz_opts).fit(1e5 * X_train_mat, f_val_train_vec)
+        gpflash.GaussianProcess().fit(X_train_mat, f_val_train_vec)
+
+
+def test_fit_on_constant_values_warns(data):
+    # Constant values leave the kernel nothing to fit, so hp_sig2_k ends on its lower bound; the fit says so.
+    X_train_mat, _, _ = data
+    with pytest.warns(UserWarning, match="f_val_train_vec is constant"):
+        gpflash.GaussianProcess().fit(X_train_mat, np.full(X_train_mat.shape[0], 2.5))
 
 
 def test_fit_result_members_are_copies(gp):
@@ -362,6 +390,20 @@ def test_fit_controls(data):
     optz_opts.hp_sig2_k_fixed = 2.5
     fixed = gpflash.GaussianProcess(optz_opts).fit(X_train_mat, f_val_train_vec)
     assert fixed.hp_val_struct().hp_sig2_k == 2.5
+    # Its eval_mll holds hp_sig2_k as the fit did, so it gives the fit's MLL; the bare call solves it instead.
+    assert fixed.mll_optz_result().is_hp_sig2_k_fixed()
+    fixed_mll = fixed.eval_mll(X_train_mat, f_val_train_vec, fixed.hp_val_struct()).mll
+    assert fixed_mll == pytest.approx(fixed.mll(), rel=1e-11)
+    train_data = gpflash.TrainingData()
+    train_data.X_ndim_ntrain_mat = np.asfortranarray(np.asarray(X_train_mat).T)
+    train_data.f_val_train_vec = np.asarray(f_val_train_vec)
+    model_opts = fixed.optz_opts().model_options
+    held_mll = gpflash.eval_mll(train_data, fixed.hp_val_struct(), model_opts, hold_hp_sig2_k=True).mll
+    assert held_mll == pytest.approx(fixed_mll, rel=1e-11)
+    # Without the hold, noise-free data has hp_sig2_k solved: the MLL's maximum over it, so another value and a higher
+    # MLL.
+    solved_mll_result = gpflash.eval_mll(train_data, fixed.hp_val_struct(), model_opts)
+    assert solved_mll_result.hp_sig2_k != 2.5 and solved_mll_result.mll > fixed_mll
     optz_opts.hp_sig2_k_fixed = 0.0
     with pytest.raises(gpflash.InvalidInputError, match="hp_sig2_k_fixed"):
         gpflash.GaussianProcess(optz_opts).fit(X_train_mat, f_val_train_vec)
@@ -650,6 +692,20 @@ def test_save_and_load(gp, data, tmp_path):
     assert loaded.hp_val_struct().hp_sig2_k == gp.hp_val_struct().hp_sig2_k
     with pytest.raises(RuntimeError, match="fit"):
         loaded.to_summary_string()
+
+
+def test_load_keeps_the_estimated_noise(data, tmp_path):
+    # The file records that the noise was estimated, so the loaded model reports it as the fit does; a known noise
+    # stays unset in both.
+    X_train_mat, f_val_train_vec, _ = data
+    for sig2_f_val, is_estimated in ((-1.0, True), (1e-4, False)):
+        gp = gpflash.GaussianProcess(make_optz_opts()).fit(X_train_mat, f_val_train_vec, sig2_f_val=sig2_f_val)
+        path = tmp_path / "noise.h5"
+        gp.save_precompute(path)
+        loaded = gpflash.GaussianProcess.load_posterior(path)
+        assert loaded.posterior().post_model_info().is_sig2_f_val_estimated == is_estimated
+        assert loaded.hp_val_struct().hp_sig2_f_val == gp.hp_val_struct().hp_sig2_f_val
+        assert (gp.hp_val_struct().hp_sig2_f_val > 0.0) == is_estimated
 
 
 def test_load_restores_model_options(data, tmp_path):

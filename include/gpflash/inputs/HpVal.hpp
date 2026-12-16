@@ -14,9 +14,11 @@ namespace gpflash {
 // Scalars default negative: every hyperparameter is positive, so a required-but-unset one is
 // rejected rather than taken as plausible. Unset vectors are empty, which fails the length check.
 struct HpVal {
-    // The variances, both outputs of a fit.
+    // The variances, outputs of a fit.
     double hp_sig2_k = -1.0;      // signal variance, required by the posterior
     double hp_sig2_f_val = -1.0;  // noise variance, set only where TrainingData::sig2_f_val < 0 asked for it
+    // Noise variance on the gradients of the target function, set only where TrainingData::sig2_f_grad < 0.
+    double hp_sig2_f_grad = -1.0;
 
     // The kernel's own blocks.
     arma::vec hp_gamma_vec;       // (n_dim) inverse length scales, or inverse periods for Periodic

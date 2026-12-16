@@ -286,7 +286,8 @@ bool test_rejects_degenerate_spec(const char* name) {
             gpflash_test::rejects([&] { gpflash::detail::check_symmetry_spec(bad_sign_spec, "test"); });
 
     // The public entry point must run the same check on the options it is handed.
-    const gpflash::TrainingData train_data{make_points(2, 8), arma::vec(8, arma::fill::ones), /*sig2_f_val=*/0.0};
+    const gpflash::TrainingData train_data =
+            gpflash_test::make_train_data(make_points(2, 8), arma::vec(8, arma::fill::ones), /*sig2_f_val=*/0.0);
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = arma::vec{1.0, 1.0};
     hp_val_struct.hp_sig2_k = 1.0;
@@ -332,7 +333,8 @@ bool test_mll_hp_grad_vs_fd(
     const arma::vec f_val_train_vec = draw_uniform_vec(rng, n_train, 2.0, 3.0);
     const arma::vec hp_gamma_vec = make_hp_gamma_vec(n_dim);
     const arma::vec hp_kern_extra_vec = make_hp_kern_extra_vec(kernel_id, n_dim);
-    const gpflash::TrainingData train_data{X_ndim_ntrain_mat, f_val_train_vec, sig2_f_val};
+    const gpflash::TrainingData train_data =
+            gpflash_test::make_train_data(X_ndim_ntrain_mat, f_val_train_vec, sig2_f_val);
     gpflash::ModelOptions model_opts;
     model_opts.kernel_id = kernel_id;
     model_opts.cond_max = 1.0e3;
@@ -598,7 +600,8 @@ bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId ker
                                        hp_val_struct,
                                        model_opts,
                                        /*n_post_cond_obs_max=*/0,
-                                       train_data.sig2_f_val)
+                                       train_data.sig2_f_val,
+                                       /*sig2_f_grad=*/0.0)
             != gpflash::cache::calc_posterior_input_hash(
                                        kernel_id,
                                        mean_model,
@@ -606,7 +609,8 @@ bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId ker
                                        hp_val_struct,
                                        model_opts_other_parity,
                                        /*n_post_cond_obs_max=*/0,
-                                       train_data.sig2_f_val);
+                                       train_data.sig2_f_val,
+                                       /*sig2_f_grad=*/0.0);
 
     // Without a mirror the parity is never read, so it must not reach the hash either: a request that drops the mirror
     // but keeps the flag has to match a file fitted without symmetry. Flipped from model_opts_no_mirror's own flag,
@@ -621,7 +625,8 @@ bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId ker
                                                       hp_val_struct,
                                                       model_opts_no_mirror,
                                                       /*n_post_cond_obs_max=*/0,
-                                                      train_data.sig2_f_val)
+                                                      train_data.sig2_f_val,
+                                                      /*sig2_f_grad=*/0.0)
             == gpflash::cache::calc_posterior_input_hash(
                                                       kernel_id,
                                                       mean_model,
@@ -629,7 +634,8 @@ bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId ker
                                                       hp_val_struct,
                                                       model_opts_no_mirror_flag_flipped,
                                                       /*n_post_cond_obs_max=*/0,
-                                                      train_data.sig2_f_val);
+                                                      train_data.sig2_f_val,
+                                                      /*sig2_f_grad=*/0.0);
     const gpflash::cache::SymmetryKind expected_symmetry_kind =
             is_even_symmetry ? gpflash::cache::SymmetryKind::Even : gpflash::cache::SymmetryKind::Odd;
     char detail[kDetailLen];
@@ -674,7 +680,8 @@ bool test_posterior_grad_vs_fd(
     const arma::vec hp_gamma_vec = make_hp_gamma_vec(n_dim);
     const arma::mat X_ndim_npost_mat = 0.4 + 0.3 * make_points(n_dim, n_post);
 
-    const gpflash::TrainingData train_data{X_ndim_ntrain_mat, f_val_train_vec, /*sig2_f_val=*/0.02};
+    const gpflash::TrainingData train_data =
+            gpflash_test::make_train_data(X_ndim_ntrain_mat, f_val_train_vec, /*sig2_f_val=*/0.02);
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = hp_gamma_vec;
     hp_val_struct.hp_kern_extra_vec = make_hp_kern_extra_vec(kernel_id, n_dim);
@@ -772,7 +779,8 @@ bool test_fit_end_to_end(const char* name) {
         f_val_train_vec(i_train) = std::cos(1.3 * X_ndim_ntrain_mat(0, i_train))
                 + X_ndim_ntrain_mat(1, i_train) * X_ndim_ntrain_mat(1, i_train);
 
-    const gpflash::TrainingData train_data{X_ndim_ntrain_mat, f_val_train_vec, /*sig2_f_val=*/0.0};
+    const gpflash::TrainingData train_data =
+            gpflash_test::make_train_data(X_ndim_ntrain_mat, f_val_train_vec, /*sig2_f_val=*/0.0);
     gpflash::OptzOptions optz_opts;
     optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::Matern52;
     optz_opts.model_options.symmetry_spec.mirror_sign_vec = arma::vec{1.0, -1.0};
@@ -831,8 +839,8 @@ bool test_rejects_unsupported_base_kernel(const char* name) {
     });
 
     // The fit evaluates its objective unchecked, so it must run the same checks before searching.
-    const gpflash::TrainingData train_data{
-            X_ndim_ntrain_mat, arma::vec(X_ndim_ntrain_mat.n_cols, arma::fill::ones), 0.0};
+    const gpflash::TrainingData train_data = gpflash_test::make_train_data(
+            X_ndim_ntrain_mat, arma::vec(X_ndim_ntrain_mat.n_cols, arma::fill::ones), /*sig2_f_val=*/0.0);
     gpflash::OptzOptions optz_opts;
     optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::Linear;
     optz_opts.model_options.symmetry_spec = symmetry_spec;
@@ -897,7 +905,8 @@ bool test_rejects_training_point_on_mirror_plane(const char* name) {
             && gpflash_test::accepts([&] { check_applies(even_spec, X_on_plane_mat); });
 
     // The fit reaches the screen.
-    const gpflash::TrainingData train_data{X_on_plane_mat, arma::vec(X_on_plane_mat.n_cols, arma::fill::ones), 0.0};
+    const gpflash::TrainingData train_data = gpflash_test::make_train_data(
+            X_on_plane_mat, arma::vec(X_on_plane_mat.n_cols, arma::fill::ones), /*sig2_f_val=*/0.0);
     gpflash::OptzOptions optz_opts;
     optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::SqExp;
     optz_opts.model_options.symmetry_spec = odd_spec;
@@ -918,12 +927,17 @@ bool test_rejects_training_point_on_mirror_plane(const char* name) {
                         arma::ones<arma::vec>(gpflash::kernel::kernel_by_id(kernel_id).n_hp_kern_extra(n_dim));
                 hp_val_struct.hp_sig2_k = 1.0;
                 const auto make_at = [&](const arma::mat& X_moved_ndim_ntrain_mat) {
-                    const gpflash::TrainingData moved_data{
-                            X_moved_ndim_ntrain_mat, arma::vec(X_moved_ndim_ntrain_mat.n_cols, arma::fill::ones), 0.01};
+                    gpflash::TrainingData moved_data;
+                    moved_data.X_ndim_ntrain_mat = X_moved_ndim_ntrain_mat;
+                    moved_data.f_val_train_vec = arma::vec(X_moved_ndim_ntrain_mat.n_cols, arma::fill::ones);
+                    moved_data.sig2_f_val = 0.01;
                     return gpflash::make_posterior(moved_data, hp_val_struct, model_opts);
                 };
                 const auto condition_at = [&](const double x_flipped) {
-                    const gpflash::TrainingData obs_data{arma::mat(arma::vec{0.3, x_flipped}), arma::vec{1.0}, 0.01};
+                    gpflash::TrainingData obs_data;
+                    obs_data.X_ndim_ntrain_mat = arma::mat(arma::vec{0.3, x_flipped});
+                    obs_data.f_val_train_vec = arma::vec{1.0};
+                    obs_data.sig2_f_val = 0.01;
                     make_at(X_ndim_ntrain_mat).condition_on_observations(obs_data);
                 };
                 return gpflash_test::rejects([&] { make_at(with_flipped_coord(x_refused)); })

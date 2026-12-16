@@ -29,6 +29,9 @@ struct HpGradInputs {
     // The features a kernel maps X onto, empty for a kernel evaluated from X directly. Periodic maps each
     // dimension onto a cosine and a sine axis, so n_feature = 2 n_dim for it.
     arma::mat Y_ntrain_nfeature_mat;
+
+    // Whether the model is gradient-enhanced, so Sigma has n_dim + 1 rows per point rather than one.
+    bool has_f_grad = false;
 };
 
 // Postcondition. The field checks live in gpflash::detail, so they are qualified.
@@ -65,8 +68,10 @@ inline HpGradInputs make_hp_grad_inputs(
         const arma::mat& X_ndim_ntrain_mat,
         const arma::mat& Y_nfeature_ntrain_mat,
         const arma::vec& hp_gamma_vec,
-        const arma::vec& hp_kern_extra_vec) {
+        const arma::vec& hp_kern_extra_vec,
+        const bool has_f_grad) {
     HpGradInputs hp_grad_inputs;
+    hp_grad_inputs.has_f_grad = has_f_grad;
     hp_grad_inputs.hp_gamma_vec = hp_gamma_vec;
     hp_grad_inputs.hp_kern_extra_vec = hp_kern_extra_vec;
 
@@ -87,7 +92,8 @@ HpGradInputs make_hp_grad_inputs(
         const arma::mat&& X_ndim_ntrain_mat,
         const arma::mat& Y_nfeature_ntrain_mat,
         const arma::vec& hp_gamma_vec,
-        const arma::vec& hp_kern_extra_vec) = delete;
+        const arma::vec& hp_kern_extra_vec,
+        const bool has_f_grad) = delete;
 
 }  // namespace kernel
 

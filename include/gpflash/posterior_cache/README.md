@@ -1,6 +1,6 @@
 # `posterior_cache/` -- persisting a fitted posterior
 
-Building a posterior costs an `O(n_train^3)` Cholesky factorization; evaluating one is cheap. This directory saves
+Building a posterior costs an `O(n_row^3)` Cholesky factorization; evaluating one is cheap. This directory saves
 a built posterior to a file so a later run can load it and skip the factorization.
 
 ## What a file holds
@@ -17,10 +17,10 @@ a built posterior to a file so a later run can load it and skip the factorizatio
   A file of format 1.0, or one saved again from such a file, lacks it, and `CacheInfo::has_mean_model_var_data` says
   which;
 - a record of the fit: its kernel, input hash and MLL, the noise variance (or the per-point variances, when those
-  were given), `cond_max`, both `EigMaxUbMethod` choices and the kernel and mean model nuggets they sized, and
-  `n_post_cond_obs_max`, which a file of format 1.0 lacks and reads as 0. The mean and variance never read the
-  record; the joint posterior reads `cond_max`, a load reads the noise record and the reserve, and conditioning reads
-  the kernel nugget and the noise. `print_cache_info` reports it, and a re-save keeps it;
+  were given), the noise variance on the gradient data, `cond_max`, both `EigMaxUbMethod` choices and the kernel and
+  mean model nuggets they sized, `n_post_cond_obs_max`, and whether each noise variance was estimated; a file of a
+  lower format reads the newer of these as 0. The mean and variance never read the record; the joint posterior reads `cond_max`, a load reads the noise record and the reserve,
+  and conditioning reads the kernel nugget and the noise. `print_cache_info` reports it, and a re-save keeps it;
 - an optional free-text `note`, for recording where the training data came from. The data itself is not stored.
 
 The format is HDF5: a small header and one named array per quantity. `CacheLayout.hpp` defines the names and the
@@ -31,12 +31,18 @@ names a file after the kernel and the training set's shape.
 ## Matching a file to a fit
 
 Each file carries a hash of everything the factorization depends on: the arguments of `calc_input_hash` in
-`CacheInputHash.hpp` and, when positive, `n_post_cond_obs_max`. The note is not among them. A loader holding the fit's inputs recomputes the hash and refuses
-the file if it differs.
+`CacheInputHash.hpp`, when positive, `n_post_cond_obs_max`, and the gradients of the target function and their noise
+variance, which `calc_posterior_input_hash` folds in only when there are any, so a gradient-free file's hash does not
+change. The note is not among them. A loader holding the fit's inputs recomputes the hash and refuses the file if it
+differs.
 
-The hash catches accidental staleness, not a crafted collision. It is taken over in-memory bytes, so a verified load
-on a machine of the opposite endianness refuses every file: safe, but cache files do not travel between such
-machines.
+From format 1.2 a file also carries a hash of its own contents, the header, the note and every array, which every
+load recomputes, so a value changed after the save is refused even where it passes every other check. A file of an
+earlier format loads without it.
+
+Both hashes catch accidental staleness, damage and edits, not a crafted collision. Both are taken over in-memory
+bytes, so a machine of the opposite endianness refuses every file of format 1.2, and every file in a verified load:
+safe, but cache files do not travel between such machines.
 
 ## Using a cache
 
@@ -57,7 +63,7 @@ Reading never creates, modifies or removes a file. A read raises `ErrorInvalidIn
 - its format version is one this build does not read (see [Format versions](#format-versions)), or another kernel
   wrote it;
 - a stored value is impossible, such as a non-finite likelihood or a non-positive count;
-- the stored parts disagree with one another;
+- the stored parts disagree with one another, or with the hash of the contents saved with them;
 - the inputs were supplied and their hash does not match the stored one, or the reserve asked for,
   `PosteriorBuildOptions::n_post_cond_obs_max`, differs from the one the file was saved with;
 - it is of format 1.0 and its model has noise and a `k(x, x)` that is not 1 (a symmetry model, `Linear` or
@@ -68,11 +74,12 @@ Reading never creates, modifies or removes a file. A read raises `ErrorInvalidIn
 `peek_info` reads the header alone, so it raises only for a missing or unreadable file, a format version it does not
 read, or an impossible stored value.
 
-A write raises `ErrorInvalidInput` when the destination holds a file that is not a GpFlash cache or cannot be read
-(checked before anything is written), when the header would fail a load's checks, or when a write or the final rename
-fails. It writes to a temporary with a random suffix beside the destination and renames it over, so a failed save
-leaves any previous file intact and removes its temporary; nothing else is ever removed. After a save fails part way,
-as on a full disk, HDF5 may print "infinite loop closing library" at exit; this is harmless.
+A write raises `ErrorInvalidInput` when the destination holds a file that is not a GpFlash cache, including an HDF5
+file that holds anything a cache does not, or cannot be read (checked before anything is written), when the header
+would fail a load's checks, or when a write or the final rename fails. It writes to a temporary with a random suffix
+beside the destination and renames it over, so a failed save leaves any previous file intact and removes its
+temporary; nothing else is ever removed. After a save fails part way, as on a full disk, HDF5 may print "infinite loop
+closing library" at exit; this is harmless, except on the HDF5 versions the main README's Requirements exclude.
 
 ## Format versions
 

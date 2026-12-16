@@ -1,7 +1,7 @@
 /**
  * HpPrior.hpp -- a prior on the hyperparameters, and its log density over the vector the optimizer searches.
  *
- * With a prior set, the fit maximizes the MLL plus the log prior, ln p(f_val_train | hp) + ln p(hp), which is the log
+ * With a prior set, the fit maximizes the MLL plus the log prior, ln p(f_data_train | hp) + ln p(hp), which is the log
  * posterior of the hyperparameters up to a constant. Each component of a block gets the same prior, independently of
  * the others, so the log prior is a sum over the searched entries.
  *

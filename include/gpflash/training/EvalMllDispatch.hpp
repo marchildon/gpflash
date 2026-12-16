@@ -10,25 +10,25 @@
  */
 #pragma once
 
-#include "gpflash/inputs/HpVal.hpp"            // HpVal, check_supplied_hp_sig2_k
-#include "gpflash/inputs/ModelOptions.hpp"     // ModelOptions
-#include "gpflash/inputs/SymmetrySpec.hpp"     // check_symmetry_applies
-#include "gpflash/inputs/TrainingData.hpp"     // TrainingData, select_sig2_f_val
-#include "gpflash/kernels/KernelBase.hpp"      // kernel::KernelBase
-#include "gpflash/kernels/KernelDispatch.hpp"  // kernel_by_id
-#include "gpflash/mean/MeanModel.hpp"          // mean::MeanModel, make_mean_model, calc_train_basis_mat
-#include "gpflash/training/EvalMll.hpp"        // eval_mll_inputs_unchecked
-#include "gpflash/training/EvalVariances.hpp"  // EvalVariances, check_eval_variances, is_hp_sig2_k_closed_form
-#include "gpflash/training/MllResult.hpp"      // MllResult
+#include "gpflash/inputs/HpVal.hpp"             // HpVal, check_supplied_hp_sig2_k
+#include "gpflash/inputs/ModelOptions.hpp"      // ModelOptions
+#include "gpflash/inputs/SymmetrySpec.hpp"      // check_symmetry_applies
+#include "gpflash/inputs/TrainingData.hpp"      // TrainingData, select_sig2_f_val, select_sig2_f_grad
+#include "gpflash/kernels/KernelBase.hpp"       // kernel::KernelBase
+#include "gpflash/kernels/KernelDispatch.hpp"   // kernel_by_id
+#include "gpflash/training/EvalMll.hpp"         // eval_mll_inputs_unchecked
+#include "gpflash/training/EvalVariances.hpp"   // EvalVariances, check_eval_variances, is_hp_sig2_k_closed_form
+#include "gpflash/training/MllResult.hpp"       // MllResult
+#include "gpflash/training/MllTrainInputs.hpp"  // build_mll_train_inputs
 
 namespace gpflash {
 namespace detail {
 
 // ── Input validation ─────────────────────────────────────────────────────────
 
-// Every input the evaluation reads except the mean model, which make_mean_model and calc_train_basis_mat check, and
-// the training data, which eval_mll checks first. Load-bearing rather than defensive: with Armadillo's bounds checks
-// off, a mispacked hyperparameter block reads past its allocation.
+// Every input the evaluation reads except the mean model, which build_mll_train_inputs checks, and the training data,
+// which eval_mll checks first. Load-bearing rather than defensive: with Armadillo's bounds checks off, a mispacked
+// hyperparameter block reads past its allocation.
 inline void check_eval_mll_inputs(
         const kernel::KernelBase& kern_fun,
         const TrainingData& train_data,
@@ -59,31 +59,23 @@ inline MllResult eval_mll(
         const TrainingData& train_data,
         const HpVal& hp_val_struct,
         const ModelOptions& model_opts,
-        const bool eval_grad) {
+        const bool eval_grad,
+        const bool hold_hp_sig2_k = false) {
     // The training data first, so a fault in it is named as that rather than as a noise that cannot be resolved.
     check_training_data(train_data, "eval_mll");
     EvalVariances eval_variances;
+    eval_variances.is_hp_sig2_k_fixed = hold_hp_sig2_k;
     eval_variances.sig2_f_val = select_sig2_f_val(train_data, hp_val_struct.hp_sig2_f_val, "eval_mll");
+    eval_variances.sig2_f_grad = select_sig2_f_grad(train_data, hp_val_struct.hp_sig2_f_grad, "eval_mll");
     eval_variances.hp_sig2_k = hp_val_struct.hp_sig2_k;
 
     check_eval_mll_inputs(kern_fun, train_data, hp_val_struct, model_opts, eval_variances);
 
-    // The kernel's center, then the mean model and its basis at the training points.
-    const arma::vec x_center_vec = kern_fun.calc_x_center_vec(train_data.X_ndim_ntrain_mat, model_opts.symmetry_spec);
-    const int n_dim = static_cast<int>(train_data.X_ndim_ntrain_mat.n_rows);
-    const mean::MeanModel mean_model = mean::make_mean_model(model_opts, n_dim, "eval_mll");
-    const arma::mat Basis_ntrain_nbasis_mat =
-            mean::calc_train_basis_mat(mean_model, train_data.X_ndim_ntrain_mat, "eval_mll");
+    // The counts and has_f_grad, the kernel's center, the mean model and its basis at the training points.
+    const MllTrainInputs mll_train_inputs = build_mll_train_inputs(kern_fun, train_data, model_opts, "eval_mll");
 
     return eval_mll_inputs_unchecked(
-            kern_fun,
-            x_center_vec,
-            Basis_ntrain_nbasis_mat,
-            train_data,
-            hp_val_struct,
-            eval_variances,
-            model_opts,
-            eval_grad);
+            kern_fun, mll_train_inputs, train_data, hp_val_struct, eval_variances, model_opts, eval_grad);
 }
 
 }  // namespace detail
@@ -93,13 +85,23 @@ inline MllResult eval_mll(
 //
 // return_mll_gradient is an argument and not a model_opts field: it says what is asked of the model, not which
 // model it is. False leaves MllResult::mll_hp_grad_struct unset and never forms Sigma^-1.
+//
+// On noise-free data hp_sig2_k has a closed form, which is used unless hold_hp_sig2_k is set; then hp_val_struct's
+// hp_sig2_k is read, as a fit with OptzOptions::hp_sig2_k_fixed does (MllOptzResult::is_hp_sig2_k_fixed). With noise
+// it is always read, and hold_hp_sig2_k changes nothing.
 inline MllResult eval_mll(
         const TrainingData& train_data,
         const HpVal& hp_val_struct,
         const ModelOptions& model_opts,
-        const bool return_mll_gradient = false) {
+        const bool return_mll_gradient = false,
+        const bool hold_hp_sig2_k = false) {
     return detail::eval_mll(
-            kernel::kernel_by_id(model_opts.kernel_id), train_data, hp_val_struct, model_opts, return_mll_gradient);
+            kernel::kernel_by_id(model_opts.kernel_id),
+            train_data,
+            hp_val_struct,
+            model_opts,
+            return_mll_gradient,
+            hold_hp_sig2_k);
 }
 
 }  // namespace gpflash

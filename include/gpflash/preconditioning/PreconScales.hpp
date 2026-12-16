@@ -26,10 +26,16 @@ struct PreconScales {
 
 // Postcondition.
 inline void check_precon_scales(const PreconScales& precon_scales, const char* caller) {
-    // A positive diagonal and its square roots, so positive where present. Empty passes: P = I.
-    check_all_positive_vals(precon_scales.M_diag_vec, "PreconScales::M_diag_vec", caller);
-    check_all_positive_vals(precon_scales.precon_scale_vec, "PreconScales::precon_scale_vec", caller);
-    check_all_positive_vals(precon_scales.inv_precon_scale_vec, "PreconScales::inv_precon_scale_vec", caller);
+    // Diagonals of a positive-definite matrix and their square roots, so strictly positive where present. POSITIVE_MIN
+    // does not apply: a gradient row's gamma_d^2 can sit far below it. Empty passes.
+    const auto check_scale_vec = [caller](const arma::vec& scale_vec, const char* field_name) {
+        check_all_finite_vals(scale_vec, field_name, caller);
+        if (arma::any(scale_vec <= 0.0))
+            throw ErrorInvalidInput(error_prefix(caller, field_name) + " has an entry <= 0.");
+    };
+    check_scale_vec(precon_scales.M_diag_vec, "PreconScales::M_diag_vec");
+    check_scale_vec(precon_scales.precon_scale_vec, "PreconScales::precon_scale_vec");
+    check_scale_vec(precon_scales.inv_precon_scale_vec, "PreconScales::inv_precon_scale_vec");
 }
 
 }  // namespace detail

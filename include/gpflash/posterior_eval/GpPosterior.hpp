@@ -52,12 +52,19 @@ class GpPosterior {
     }
 
     // ── Queries ──────────────────────────────────────────────────────────────
-    // One kernel lookup per call, outside the per-point loops.
+    // One kernel lookup per call, outside the per-point loops. PosteriorOptions::check_query_finite says what a point
+    // that is not finite gives.
     PosteriorResult eval(const arma::vec& x_post_vec, const PosteriorOptions& post_opts = {}) const {
+        if (!post_opts.check_query_finite && !x_post_vec.is_finite())
+            return gpflash::detail::eval_precompute_non_finite_as_nan(
+                    kern_fun(), post_precompute_, arma::mat(x_post_vec), post_opts);
         return gpflash::detail::eval_precompute(kern_fun(), post_precompute_, x_post_vec, post_opts);
     }
 
     PosteriorResult eval(const arma::mat& X_ndim_npost_mat, const PosteriorOptions& post_opts = {}) const {
+        if (!post_opts.check_query_finite)
+            return gpflash::detail::eval_precompute_non_finite_as_nan(
+                    kern_fun(), post_precompute_, X_ndim_npost_mat, post_opts);
         return gpflash::detail::eval_precompute(kern_fun(), post_precompute_, X_ndim_npost_mat, post_opts);
     }
 
@@ -206,7 +213,7 @@ class GpPosterior {
         gpflash::detail::check_conditioning_inputs(
                 kern_fun(), post_precompute_, post_model_info_, obs_data, "GpPosterior::condition_on_observations");
         const arma::uword n_capacity_min =
-                static_cast<arma::uword>(post_precompute_.n_train) + obs_data.X_ndim_ntrain_mat.n_cols;
+                static_cast<arma::uword>(post_precompute_.n_row()) + obs_data.X_ndim_ntrain_mat.n_cols;
         GpPosterior cond_posterior(gpflash::cache::PosteriorContents{
                 gpflash::detail::copy_with_factor_capacity(post_precompute_, n_capacity_min), post_model_info_});
         cond_posterior.condition_on_observations_inplace(obs_data);
@@ -244,6 +251,13 @@ class GpPosterior {
     const mean::MeanModel& mean_model() const { return post_precompute_.mean_model; }
 
     double hp_sig2_k() const { return post_precompute_.hp_sig2_k; }
+
+    // ── The posterior mean's weights ─────────────────────────────────────────
+    // v = Sigma^-1 (f_data_train - Basis hp_beta_vec), (n_row), so mean(x) = basis(x)^T hp_beta_vec + hp_sig2_k k_*^T
+    // v, with k_* the kernel's correlation between the training rows and f(x), and Sigma the training covariance with
+    // its nugget and noise. Gradient-enhanced, each point owns n_dim + 1 consecutive rows: its value, then its gradient
+    // in the units of x. Conditioning on observations appends their rows.
+    const arma::vec& lin_sol_sigma_residual_vec() const { return post_precompute_.lin_sol_sigma_residual_vec; }
 
     // ── What this posterior can answer ───────────────────────────────────────
     // False for one loaded from a mean-only cache file, which stores no Cholesky factor.

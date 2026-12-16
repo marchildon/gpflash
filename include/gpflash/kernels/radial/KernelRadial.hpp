@@ -24,8 +24,11 @@
  *     kernel_name, kernel_id
  *
  * and, where it carries extras, n_hp_kern_extra and add_hp_kern_extra_gradient_contribution with its _mirrored
- * counterpart -- only RatQuad does. The squared-distance machinery is on the KernelStationary base; the gradient and
- * posterior chain rules specific to a radial kernel are here and `final`.
+ * counterpart -- only RatQuad does. The squared-distance machinery is on the KernelStationary base; the MLL gradient
+ * and posterior chain rules specific to a radial kernel are here and `final`.
+ *
+ * A kernel that fits the gradients of the target function also writes is_f_grad_capable, calc_f_grad_diag_scale and
+ * calc_kern_val_and_common_rdot_with_f_grad_inplace; the chain rules of K's blocks are on the KernelRadialFGrad base.
  *
  * This family runs no feature map, so Y is X, n_feature is n_dim, and Ydot is Xdot = hp_gamma .* X. It inherits
  * KernelBase's feature-point defaults, which is why only X appears below.
@@ -38,17 +41,17 @@
 #include <cstddef>    // std::ptrdiff_t
 #include <random>     // std::mt19937_64
 
-#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD, GPFLASH_SIMD_CLONES, PERF_*
-#include "gpflash/core/RandomDraw.hpp"               // draw_gamma_val
-#include "gpflash/kernels/HpGradInputs.hpp"          // HpGradInputs
-#include "gpflash/kernels/KernelStationary.hpp"      // KernelStationary
-#include "gpflash/linear_algebra/InnerProducts.hpp"  // fill_mat_transpose_vec_prod
-#include "gpflash/linear_algebra/VectorMath.hpp"     // fill_exp
+#include "gpflash/core/Platform.hpp"         // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD, GPFLASH_SIMD_CLONES, PERF_*
+#include "gpflash/core/RandomDraw.hpp"       // draw_gamma_val
+#include "gpflash/kernels/HpGradInputs.hpp"  // HpGradInputs
+#include "gpflash/kernels/radial/KernelRadialFGrad.hpp"  // KernelRadialFGrad
+#include "gpflash/linear_algebra/InnerProducts.hpp"      // fill_mat_transpose_vec_prod
+#include "gpflash/linear_algebra/VectorMath.hpp"         // fill_exp
 
 namespace gpflash {
 namespace kernel {
 
-class KernelRadial : public KernelStationary {
+class KernelRadial : public KernelRadialFGrad {
    public:
     bool is_symmetrizable() const final { return true; }
 

@@ -1,8 +1,8 @@
 # GpFlash naming conventions
 
-The C++ library's names follow these rules, so a name says what a value is and its shape. The Python package uses the
-same words, but its arrays hold one point per row, as NumPy and PyTorch do, and their names omit the shape:
-`X_train_mat` is `(n_train, n_dim)`.
+The C++ library's names follow these rules, so a name says what a value is, its shape, and whether it holds the target
+function's values, its gradients or both. The Python package uses the same words, but its arrays hold one point per
+row, as NumPy and PyTorch do, and their names omit the shape: `X_train_mat` is `(n_train, n_dim)`.
 
 ## Case
 
@@ -21,14 +21,25 @@ same words, but its arrays hold one point per row, as NumPy and PyTorch do, and 
 A word means one thing wherever it appears, and a quantity the library already names keeps that name. Use a word from
 this file or plain English; do not coin one.
 
-- `f` is the target function, the function a model is fitted to, and `f_val` its value: `f_val_train_vec`. Write
-  "target function" in full: a bare "target" can be a CMake or hardware target.
+- `f` is the target function, the function a model is fitted to. Write "target function" in full: a bare "target" can
+  be a CMake or hardware target.
+- `f_val` is its value (`f_val_train_vec`), `f_grad` its gradient, `n_dim` derivatives (`f_grad_train_ndim_ntrain_mat`),
+  and `f_data` its evaluations, everything observed: the values alone, or the values and gradients together. A name
+  that must hold with or without gradient data says `f_data` (`f_data_train_vec`); one that means the values alone says
+  `f_val`. In prose: the values, gradients and evaluations of the target function, with "gradient data" short for the
+  second.
+- A model fitted to the gradients of the target function is gradient-enhanced in prose and `has_f_grad` in code.
+  `with_f_grad` marks a function that exists only for such a model, before any trailing `_inplace`, `_vec`, `_mat` or
+  `_batch`: `calc_kmat_point_column_with_f_grad_inplace`.
 - The objective is what the optimizer minimizes: the negative MLL, or with priors, the negative of the MLL plus the log
   prior.
-- Name every gradient: the MLL gradient (with respect to the hyperparameters), the posterior gradient (the query points)
-  or the objective's gradient (the optimizer's search variables).
+- Name every gradient that is not the target function's: the MLL gradient (with respect to the hyperparameters), the
+  posterior gradient (the query points) or the objective's gradient (the optimizer's search variables).
 - `train` marks training points and what is observed there, `post` posterior query points and outputs:
   `X_ndim_ntrain_mat`, `mean_post_vec`.
+- `n_row` counts the rows of `Sigma`, of `f_data_train_vec` and of the mean model basis: `n_train` for a gradient-free
+  model and `n_train (n_dim + 1)` for a gradient-enhanced one, where each point's value row is followed by its gradient
+  rows. A row is a value row or a gradient row in prose, and `f_val_row` or `f_grad_row` in a name: `f_val_row_sum`.
 - `var` is a variance computed from the model or the data: `var_post_vec`, `noise_var_vec`. A sigma squared in the model
   equation is `sig2_` instead (below).
 - Bare `data` is the training data (`train_data`), or what a cache file holds (`has_variance_data`).
@@ -39,11 +50,12 @@ this file or plain English; do not coin one.
 |---|---|---|
 | `n_` | a count | `n_train`, `n_hp` |
 | `i_` | a loop index | `i_train` |
-| `idx_` | a stored position, or a vector of them | `idx_best` |
+| `idx_` | a stored position, or a vector of them | `idx_best`, `f_val_row_idx_vec` |
 | `hp_` | a hyperparameter, and what describes one | `hp_gamma_vec`, `hp_gamma_lb_vec` |
 | `sig2_` | a sigma squared in the model equation `Sigma = hp_sig2_k (K + eta W) + V` | `sig2_f_val`, `hp_sig2_k` |
 | `d_<numerator>_d_<denominator>` | a derivative | `d_mll_d_hp_gamma_vec` |
-| `lin_sol_<A>_<b>` | the solve `A^-1 b` | `lin_sol_L_f_val_train_vec` is `L^-1 f_val_train` |
+| `d2_<numerator>_d_<a>_d_<b>` | a second derivative | `d2_kern_d_r_d_r_mat` |
+| `lin_sol_<A>_<b>` | the solve `A^-1 b` | `lin_sol_L_f_data_train_vec` is `L^-1 f_data_train` |
 
 A function's name starts with a verb that says what it does or returns:
 
@@ -70,7 +82,7 @@ A function's name starts with a verb that says what it does or returns:
 | `_val` | a number, where the name does not already read as one; mid-name, the value as opposed to its derivative | `objective_val`, `kern_diag_val_vec` |
 | `_lb`, `_ub`, `_init` | a lower bound, an upper bound, a starting value | `hp_sig2_k_lb` |
 | `_inner_prod`, `_sq_norm` | an inner product, a squared norm | `ydot_train_sq_norm_vec` |
-| `_request` | what a noise variance asks for | `noise_request` |
+| `_request` | what a noise variance asks for: the input whose sign selects the case, or that case | `sig2_noise_request`, `f_val_noise_request` |
 | `_ptr` | a raw pointer into an array | `hp_kern_extra_ptr` |
 | `_out` | an output argument | `grad_vec_out` |
 | `_struct` | a struct whose bare name would read as a value | `hp_val_struct` |
@@ -86,11 +98,22 @@ A matrix's or cube's name carries its shape, one count per dimension, each writt
 appears, so two counts never share one: a joint posterior group's `n_joint` points are `njoint`, and with its shared
 points, `n_group_point` of them, `ngrouppoint`.
 
+## Blocks and adjoints
+
+In a gradient-enhanced model:
+
+- `blk` is the `(n_dim + 1)` square block of one pair of points: `K_blk`, `adjoint_blk_ptr`. A block's parts are named
+  row kind, then column kind: `adjoint_val_grad_vec` is the value row's gradient columns.
+- An adjoint is the matrix contracted with a derivative of `K` or `Sigma`: `Psi`, or the nugget term's sign row. `A` is
+  `Psi` with `c^(rdot)` folded in.
+- `gamma_sq_r_vec` is `hp_gamma_vec .* hp_gamma_vec .* r_vec`, for `r_vec` the separation of two points, and
+  `d_kern_d_r_vec` and `d2_kern_d_r_d_r_mat` are the kernel's first and second derivatives in `r_vec`.
+
 ## Index letters in comments
 
 - `i` and `j` index training points, `a` and `b` the points of a kernel's pair sums, `p` query points.
 - `d` indexes a dimension, as a subscript or in a sum: `hp_gamma_d`, `x_id`, `sum_d`. On its own, `d` is the derivative
-  operator: write `hp_gamma_d`, not "entry d".
+  operator: write `hp_gamma_d` or the gradient row of dimension `i_dim`, not "entry d".
 - A chain rule built on `h^(r,l)` or `h^(gamma,l)` uses `l` and `m`, as the paper does, and `l` also indexes a
   hyperparameter block. `m` is not a count, except in LAPACK's signatures.
 
@@ -101,6 +124,7 @@ A name spells a word out unless it is listed here.
 | Abbreviation | Meaning |
 |---|---|
 | `abs` | absolute |
+| `blk` | block |
 | `chol` | Cholesky |
 | `coef` | coefficient |
 | `cond` | condition number (`cond_max`); in `n_cond_obs` and `n_post_cond_obs_max`, conditioning on observations |
@@ -114,6 +138,8 @@ A name spells a word out unless it is listed here.
 | `eig` | eigenvalue |
 | `elem` | element |
 | `fun` | function object: `kern_fun` |
+| `GE`, `GF` | gradient-enhanced, gradient-free, in the tests' comments |
+| `grad_enh`, `grad_free` | gradient-enhanced, gradient-free, in the tests' names: `test_gpflash_grad_enh_kernel` |
 | `grad` | gradient |
 | `hp` | hyperparameter |
 | `idx` | index |
@@ -138,7 +164,7 @@ A name spells a word out unless it is listed here.
 | `rhs` | right-hand side |
 | `sig2` | a variance written as sigma squared |
 | `sq` | squared |
-| `stddev` | standard deviation |
+| `std`, `stddev` | standard deviation |
 | `str` | string |
 | `sym` | symmetric |
 | `tol` | tolerance |

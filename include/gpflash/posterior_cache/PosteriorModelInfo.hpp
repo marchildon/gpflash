@@ -39,7 +39,12 @@ struct PosteriorModelInfo {
     // sig2_f_val_vec then supersedes.
     double sig2_f_val = 0.0;
     arma::vec sig2_f_val_vec;  // (n_train) the per-point noise variances where those were given; empty otherwise
-    double cond_max = 0.0;     // the conditioning limit that sized the nugget
+    double sig2_f_grad = 0.0;  // the resolved noise variance on the gradients of the target function; 0 without them
+    // Whether the fit estimated sig2_f_val or sig2_f_grad, which the data asks for by a negative value, rather than
+    // being given it. Both read as false from a file before format 1.2.
+    bool is_sig2_f_val_estimated = false;
+    bool is_sig2_f_grad_estimated = false;
+    double cond_max = 0.0;                                              // the conditioning limit that sized the nugget
     EigMaxUbMethod kmat_eig_max_ub_method = EigMaxUbMethod::End;        // the bound it was sized from; End marks unset
     EigMaxUbMethod mean_model_eig_max_ub_method = EigMaxUbMethod::End;  // the mean model nugget's; End marks unset
     // The observations its kernel nugget leaves room for (PosteriorBuildOptions); 0 from a file of format 1.0.
@@ -62,6 +67,8 @@ inline void check_posterior_model_info(const PosteriorModelInfo& post_model_info
             post_model_info.sig2_f_val, "PosteriorModelInfo::sig2_f_val", caller);
     gpflash::detail::check_all_non_negative_vals(
             post_model_info.sig2_f_val_vec, "PosteriorModelInfo::sig2_f_val_vec", caller);
+    gpflash::detail::check_finite_non_negative_val(
+            post_model_info.sig2_f_grad, "PosteriorModelInfo::sig2_f_grad", caller);
     gpflash::detail::check_finite_above_val(post_model_info.cond_max, 1.0, "PosteriorModelInfo::cond_max", caller);
     gpflash::detail::check_non_negative_count(
             post_model_info.n_post_cond_obs_max, "PosteriorModelInfo::n_post_cond_obs_max", caller);

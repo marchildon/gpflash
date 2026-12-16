@@ -1,5 +1,6 @@
 /**
- * HpAtBound.hpp -- which hyperparameters the fit left on a box bound. One field per HpVal field.
+ * HpAtBound.hpp -- which hyperparameters the fit left on a box bound: one field per HpVal field, and whether the
+ * gradient noise variance was searched at all.
  */
 #pragma once
 
@@ -18,13 +19,17 @@ struct HpAtBound {
     arma::uvec hp_gamma_at_bound_vec;       // (n_dim), every kernel; 0 at a fixed component
     arma::uvec hp_kern_extra_at_bound_vec;  // (n_hp_kern_extra), empty for a kernel with no extras; 0 where fixed
 
-    bool hp_sig2_k_at_bound = false;      // false where the block was not searched
-    bool hp_sig2_f_val_at_bound = false;  // likewise
+    bool hp_sig2_k_at_bound = false;       // false where the block was not searched
+    bool hp_sig2_f_val_at_bound = false;   // likewise
+    bool hp_sig2_f_grad_at_bound = false;  // likewise
+    // Whether the noise on the gradients of the target function was searched, so a gradient-free report keeps its lines
+    // unchanged.
+    bool is_hp_sig2_f_grad_searched = false;
 
     // arma::any is false on an empty vector, which is what a kernel with no extras carries.
     bool has_any() const {
-        return hp_sig2_k_at_bound || hp_sig2_f_val_at_bound || arma::any(hp_gamma_at_bound_vec)
-                || arma::any(hp_kern_extra_at_bound_vec);
+        return hp_sig2_k_at_bound || hp_sig2_f_val_at_bound || hp_sig2_f_grad_at_bound
+                || arma::any(hp_gamma_at_bound_vec) || arma::any(hp_kern_extra_at_bound_vec);
     }
 };
 
@@ -66,6 +71,10 @@ inline HpAtBound to_hp_at_bound(const HpOptzLayout& hp_optz_layout, const arma::
         hp_at_bound_struct.hp_sig2_k_at_bound = flags_vec(hp_optz_layout.offset(HpBlock::Sig2K)) != 0;
     if (hp_optz_layout.is_searched(HpBlock::Sig2FVal))
         hp_at_bound_struct.hp_sig2_f_val_at_bound = flags_vec(hp_optz_layout.offset(HpBlock::Sig2FVal)) != 0;
+    if (hp_optz_layout.is_searched(HpBlock::Sig2FGrad)) {
+        hp_at_bound_struct.is_hp_sig2_f_grad_searched = true;
+        hp_at_bound_struct.hp_sig2_f_grad_at_bound = flags_vec(hp_optz_layout.offset(HpBlock::Sig2FGrad)) != 0;
+    }
 
     GPFLASH_CHECK(check_hp_at_bound(
             hp_at_bound_struct, hp_optz_layout.n_dim, hp_optz_layout.n_hp_kern_extra, "to_hp_at_bound"));
@@ -100,14 +109,17 @@ inline std::string to_summary_string(const HpAtBound& hp_at_bound_struct) {
             detail::to_at_bound_index_string(hp_at_bound_struct.hp_kern_extra_at_bound_vec);
     const std::string hp_sig2_k_str = hp_at_bound_struct.hp_sig2_k_at_bound ? "yes" : "no";
     const std::string hp_sig2_f_val_str = hp_at_bound_struct.hp_sig2_f_val_at_bound ? "yes" : "no";
+    const std::string hp_sig2_f_grad_str = hp_at_bound_struct.hp_sig2_f_grad_at_bound ? "yes" : "no";
 
     std::string summary_str;
     for (int i_block = 0; i_block < N_HP_BLOCK; ++i_block) {
         const HpBlock hp_block = static_cast<HpBlock>(i_block);
+        if (hp_block == HpBlock::Sig2FGrad && !hp_at_bound_struct.is_hp_sig2_f_grad_searched) continue;
         const std::string& answer_str = (hp_block == HpBlock::Gamma) ? hp_gamma_str
                 : (hp_block == HpBlock::KernExtra)                   ? hp_kern_extra_str
                 : (hp_block == HpBlock::Sig2K)                       ? hp_sig2_k_str
-                                                                     : hp_sig2_f_val_str;
+                : (hp_block == HpBlock::Sig2FVal)                    ? hp_sig2_f_val_str
+                                                                     : hp_sig2_f_grad_str;
         const std::string name_str = to_hp_block_name(hp_block);
         const int n_pad = std::max(0, SUMMARY_BLOCK_NAME_WIDTH - static_cast<int>(name_str.size()));
         summary_str +=

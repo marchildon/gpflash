@@ -117,7 +117,8 @@ inline arma::u64 calc_posterior_input_hash(
         const HpVal& hp_val_struct,
         const ModelOptions& model_opts,
         const int n_post_cond_obs_max,
-        const double sig2_f_val) {
+        const double sig2_f_val,
+        const double sig2_f_grad) {
     arma::u64 hash_val = calc_input_hash(
             kernel_id,
             train_data.X_ndim_ntrain_mat,
@@ -133,7 +134,15 @@ inline arma::u64 calc_posterior_input_hash(
             mean_model.degree_vec,
             model_opts.mean_model_eig_max_ub_method,
             model_opts.symmetry_spec);
-    // The nugget's margin, which moves eta, folded in only where it is set, so a model without it keeps its hash.
+    // The gradients of the target function and their noise, folded in only where there are any, so a gradient-free
+    // model's hash is unchanged and its existing files still verify.
+    if (has_f_grad_train(train_data)) {
+        const arma::mat& f_grad_train_ndim_ntrain_mat = train_data.f_grad_train_ndim_ntrain_mat;
+        hash_val = detail::fnv1a_bytes(
+                f_grad_train_ndim_ntrain_mat.memptr(), f_grad_train_ndim_ntrain_mat.n_elem * sizeof(double), hash_val);
+        hash_val = detail::fnv1a_bytes(&sig2_f_grad, sizeof(sig2_f_grad), hash_val);
+    }
+    // The nugget's margin, which moves eta, folded in only where it is set, for the same reason.
     if (n_post_cond_obs_max > 0) {
         const arma::u64 n_post_cond_obs_max_u64 = static_cast<arma::u64>(n_post_cond_obs_max);
         hash_val = detail::fnv1a_bytes(&n_post_cond_obs_max_u64, sizeof(n_post_cond_obs_max_u64), hash_val);

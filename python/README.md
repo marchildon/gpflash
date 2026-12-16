@@ -50,7 +50,7 @@ print(gp.hp_val_struct())  # hp_sig2_k, hp_sig2_f_val, hp_gamma_vec, hp_kern_ext
 ## `GaussianProcess`
 
 The options are C++'s `OptzOptions`, passed to the constructor; the data, with its noise
-variance, go to `fit`. `GaussianProcess()` uses the defaults: the Matern 5/2 kernel, a constant
+variances, go to `fit`. `GaussianProcess()` uses the defaults: the Matern 5/2 kernel, a constant
 mean and one optimization. Any other choice is a field of `OptzOptions`, under its C++ name:
 
 ```python
@@ -79,18 +79,18 @@ and must be 2-D: a 1-D problem's points are `(n_points, 1)`, a single point is `
 
 | Method | Returns |
 |---|---|
-| `fit(X_train_mat, f_val_train_vec, *, sig2_f_val=0.0, hp_val_init_struct=None, n_post_cond_obs_max=0)` | `self`. `sig2_f_val` is the noise variance on the values: `0.0` for noise-free data, a known variance > 0, a negative value to estimate it, or a 1-D array of known noise variances, one per point, each >= 0. `hp_val_init_struct`, such as a previous fit's `hp_val_struct()`, is where the first optimization starts. `n_post_cond_obs_max` leaves room in the posterior for that many observations `GpPosterior.condition_on_observations` may add, which makes the posterior differ slightly from the fitted model |
-| `predict(X_post_mat, *, return_mean=True, return_var=True, return_mean_gradient=False, return_var_gradient=False, include_mean_model_var=False, check_query_finite=True)` | A `PosteriorPrediction` with `mean_post_vec`, `var_post_vec`, `d_mean_post_d_x_post_mat` and `d_var_post_d_x_post_mat`; the gradients are `(n_post, n_dim)`, and a field not asked for is `None`. The variance costs `O(n_train^2)` per point against `O(n_train)` for the mean. `include_mean_model_var` adds the uncertainty in the mean model weights to the variance, as universal Kriging does. With `check_query_finite=False`, a NaN or infinite point is not refused and gives the prior or NaN |
+| `fit(X_train_mat, f_val_train_vec, *, sig2_f_val=0.0, f_grad_train_mat=None, sig2_f_grad=0.0, hp_val_init_struct=None, n_post_cond_obs_max=0)` | `self`. `sig2_f_val` is the noise variance on the values: `0.0` for noise-free data, a known variance > 0, a negative value to estimate it, or a 1-D array of known noise variances, one per point, each >= 0. `hp_val_init_struct`, such as a previous fit's `hp_val_struct()`, is where the first optimization starts. `n_post_cond_obs_max` leaves room in the posterior for that many observations `GpPosterior.condition_on_observations` may add, which makes the posterior differ slightly from the fitted model |
+| `predict(X_post_mat, *, return_mean=True, return_var=True, return_mean_gradient=False, return_var_gradient=False, include_mean_model_var=False, check_query_finite=True)` | A `PosteriorPrediction` with `mean_post_vec`, `var_post_vec`, `d_mean_post_d_x_post_mat` and `d_var_post_d_x_post_mat`; the gradients are `(n_post, n_dim)`, and a field not asked for is `None`. The variance costs `O(n_row^2)` per point against `O(n_row)` for the mean. `include_mean_model_var` adds the uncertainty in the mean model weights to the variance, as universal Kriging does. With `check_query_finite=False`, a NaN or infinite point is not refused and gives NaN in every field |
 | `sample_post(X_post_mat, n_sample, *, seed=0, include_mean_model_var=False)` | `n_sample` joint samples of the target function at the points, `(n_post, n_sample)`, one column per sample; the same seed gives the same standard normals on every platform, so the samples agree up to rounding |
-| `make_sample_paths(n_path, *, seed=0, n_fourier_term=1024)` | A `SamplePaths`: `n_path` functions drawn from the posterior, each evaluable anywhere. `eval(X_post_mat)` gives every path at the points, `(n_post, n_path)`, and `eval_paired(X_post_mat, idx_path_vec, *, return_gradient=False)` point `p` on path `idx_path_vec[p]`, with its gradient as a row. The paths hold the mean model weights fixed, and where the posterior variance is far below `sigma_k^2` their variance runs low, by up to about 20% at 1024 features |
+| `make_sample_paths(n_path, *, seed=0, n_fourier_term=1024)` | A `SamplePaths`: `n_path` functions drawn from the posterior, each evaluable anywhere. `eval(X_post_mat)` gives every path at the points, `(n_post, n_path)`, and `eval_paired(X_post_mat, idx_path_vec, *, return_gradient=False)` point `p` on path `idx_path_vec[p]`, with its gradient as a row. The paths hold the mean model weights fixed, and where the posterior variance is far below `sigma_k^2`, as near dense data, their variance can be off by a large factor, low or high |
 | `calc_leave_one_out()` | Each training point predicted from all the others, without refits: a `LeaveOneOutResult` with each point's `residual_vec` (its value minus that prediction), `var_post_vec` and `nugget_noise_vec` |
-| `eval_mll(X_train_mat, f_val_train_vec, hp_val_struct, *, return_mll_gradient=False, sig2_f_val=0.0)` | The MLL at given hyperparameters, an `MllResult`. On noise-free data it solves `hp_sig2_k` itself, ignoring the given one |
-| `make_posterior(X_train_mat, f_val_train_vec, hp_val_struct, *, sig2_f_val=0.0, n_post_cond_obs_max=0)` | `self`, with a posterior at given hyperparameters, without fitting |
+| `eval_mll(X_train_mat, f_val_train_vec, hp_val_struct, *, return_mll_gradient=False, sig2_f_val=0.0, f_grad_train_mat=None, sig2_f_grad=0.0)` | The MLL at given hyperparameters, an `MllResult`. On noise-free data it solves `hp_sig2_k` in closed form, unless `OptzOptions.hp_sig2_k_fixed` holds it, as the fit does |
+| `make_posterior(X_train_mat, f_val_train_vec, hp_val_struct, *, sig2_f_val=0.0, f_grad_train_mat=None, sig2_f_grad=0.0, n_post_cond_obs_max=0)` | `self`, with a posterior at given hyperparameters, without fitting |
 | `hp_val_struct()`, `hp_beta_vec()`, `mll()`, `kernel_id()`, `optz_opts()` | The hyperparameters, the mean model weights, the MLL, the kernel and the options |
 | `posterior()`, `mll_optz_result()` | The `GpPosterior` that `predict` evaluates, and the fit's `MllOptzResult`, for the C++ interface below |
 | `to_summary_string()` | A short report of the fit |
 | `save_precompute(path)` / `GaussianProcess.load_posterior(path)` | An HDF5 file the C++ library also reads; a loaded model predicts but holds no fit |
-| `load_posterior_verified(path, X_train_mat, f_val_train_vec, hp_val_struct, *, sig2_f_val=0.0, n_post_cond_obs_max=0)` | `self`, loaded from a file only if these data, hyperparameters and `n_post_cond_obs_max` produced it |
+| `load_posterior_verified(path, X_train_mat, f_val_train_vec, hp_val_struct, *, sig2_f_val=0.0, f_grad_train_mat=None, sig2_f_grad=0.0, n_post_cond_obs_max=0)` | `self`, loaded from a file only if these data, hyperparameters and `n_post_cond_obs_max` produced it |
 
 The joint posterior of groups of points and conditioning on new observations are on the posterior itself,
 `gp.posterior()`: `eval_joint_post` and `condition_on_observations` ([The C++ interface](#the-c-interface)).
@@ -102,6 +102,22 @@ of the wrong type a `TypeError`.
 A noise-free fit adds a small nugget to the kernel matrix's diagonal, sized from `ModelOptions.cond_max`, so the factorization is
 always well conditioned; predictions at the training points then match the data closely rather
 than exactly.
+
+### Fitting gradients
+
+Where the gradients of the target function are known, `f_grad_train_mat` of shape `(n_train, n_dim)`, one gradient per
+row, makes the model gradient-enhanced. `sig2_f_grad` is the noise variance on those gradients, by `sig2_f_val`'s sign
+rule, so a negative value estimates it as `hp_sig2_f_grad`. `predict` and everything else are unchanged. It needs the
+`sq_exp` or `matern_5_2` kernel, and no symmetry model; the
+[main README](https://github.com/marchildon/gpflash#gradient-enhanced-models) sets out the model.
+
+```python
+f_grad_train_mat = np.column_stack((3 * np.cos(3 * X_train_mat[:, 0]), 2 * X_train_mat[:, 1]))  # (n_train, n_dim)
+
+gp = gpflash.GaussianProcess().fit(X_train_mat, f_val_train_vec, f_grad_train_mat=f_grad_train_mat)
+```
+
+The BoTorch models below take values alone, since BoTorch has no model for gradient data.
 
 ## The C++ interface
 
@@ -141,7 +157,9 @@ gpflash.print_cache_info(cache_info)  # kernel, MLL, size, note, writing version
 
 `save_multistart_report` writes the report to a file. `GpPosterior.post_model_info()` is the
 record of the fit a posterior came from, and `calc_default_cache_path` names a file after the
-kernel and the training set's shape. Names that differ from C++: enum values `None` are `None_` (a Python keyword),
+kernel and the training set's shape. `GpPosterior.lin_sol_sigma_residual_vec()` is the weights of the
+posterior mean, and `make_eta_result(M_mat)` the nugget GpFlash adds to a matrix, with the row that sets it.
+Names that differ from C++: enum values `None` are `None_` (a Python keyword),
 `to_kernel_name` is `kernel_name`, and `to_summary_string(HpAtBound)` is `HpAtBound.to_summary_string()`.
 
 The Python package leaves out MPI: a fit runs in one process, using its cores through OpenMP. Two

@@ -22,8 +22,9 @@ struct PosteriorOptions {
     // or a file saved again from one, unless the mean model has no weights, which leave the term zero.
     bool include_mean_model_var = false;
 
-    // Whether to check that every query coordinate is finite, on by default. Clearing it saves a scan of n_dim values
-    // per point. The row count is always checked, since a wrong one would read out of bounds.
+    // Whether to refuse a query with a coordinate that is not finite, on by default. Cleared, such a point is evaluated
+    // and every field it fills is NaN, so a batch holding one still returns the rest. The row count is always checked,
+    // since a wrong one would read out of bounds.
     bool check_query_finite = true;
 };
 

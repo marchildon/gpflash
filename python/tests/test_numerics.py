@@ -120,6 +120,127 @@ def test_posterior_matches_reference(problem):
     np.testing.assert_allclose(posterior_result.var_post_vec, var_ref, rtol=1e-10, atol=1e-11)
 
 
+def test_posterior_weights_match_reference(problem):
+    # The weights are Sigma^-1 (f - beta), and with them the mean is beta + hp_sig2_k k_*^T v. Two solves with Sigma
+    # differ by about cond(Sigma) eps max|v|, near 3e4 eps here; a wrong scale or noise would miss by order one.
+    train_data, hp_val_struct, model_opts = problem
+    X_ndim_ntrain_mat, f_val_train_vec = train_data.X_ndim_ntrain_mat, train_data.f_val_train_vec
+    kmat_eta = gpflash.eval_mll(train_data, hp_val_struct, model_opts).kmat_eta
+    Sigma, _, alpha, _ = reference_fit(
+        X_ndim_ntrain_mat, f_val_train_vec, HP_GAMMA, HP_SIG2_K, SIG2_F_VAL, kmat_eta=kmat_eta
+    )
+    posterior = gpflash.make_posterior(train_data, hp_val_struct, model_opts)
+    weight_vec = posterior.lin_sol_sigma_residual_vec()
+    atol_solve = 10.0 * np.linalg.cond(Sigma) * np.finfo(float).eps * np.abs(alpha).max()
+    np.testing.assert_allclose(weight_vec, alpha, rtol=0.0, atol=atol_solve)
+
+    X_ndim_npost_mat = np.random.default_rng(7).random((N_DIM, 10))
+    k_star_mat = sq_exp(X_ndim_ntrain_mat, X_ndim_npost_mat, HP_GAMMA)
+    mean_vec = posterior.hp_beta_vec()[0] + posterior.hp_sig2_k() * k_star_mat.T @ weight_vec
+    np.testing.assert_allclose(posterior.eval(X_ndim_npost_mat).mean_post_vec, mean_vec, rtol=1e-12, atol=1e-12)
+
+
+def test_posterior_weights_survive_a_save_and_load(problem, tmp_path):
+    # Stored as they are, so a load returns them to the bit, with or without the variance data.
+    train_data, hp_val_struct, model_opts = problem
+    posterior = gpflash.make_posterior(train_data, hp_val_struct, model_opts)
+    for include_variance_data in (True, False):
+        path = str(tmp_path / f"model_{include_variance_data}.h5")
+        posterior.save_precompute(path, include_variance_data=include_variance_data)
+        np.testing.assert_array_equal(
+            gpflash.load_posterior(path).lin_sol_sigma_residual_vec(), posterior.lin_sol_sigma_residual_vec()
+        )
+
+
+def test_conditioning_appends_the_observations_weights(problem):
+    # After conditioning on N_OBS more points, the weights cover all N_TRAIN + N_OBS, in that order, and rebuild the
+    # conditioned mean as the training points' weights rebuild the fitted one (test_posterior_weights_match_reference).
+    n_obs = 4
+    train_data, hp_val_struct, model_opts = problem
+    post_build_opts = gpflash.PosteriorBuildOptions()
+    post_build_opts.n_post_cond_obs_max = n_obs
+    posterior = gpflash.make_posterior(train_data, hp_val_struct, model_opts, post_build_opts)
+    rng = np.random.default_rng(11)
+    obs_data = gpflash.TrainingData()
+    obs_data.X_ndim_ntrain_mat = rng.random((N_DIM, n_obs))
+    obs_data.f_val_train_vec = np.sin(3.0 * obs_data.X_ndim_ntrain_mat[0]) + obs_data.X_ndim_ntrain_mat[1] ** 2
+    obs_data.sig2_f_val = SIG2_F_VAL
+    posterior.condition_on_observations(obs_data)
+
+    weight_vec = posterior.lin_sol_sigma_residual_vec()
+    assert weight_vec.shape == (N_TRAIN + n_obs,)
+    X_ndim_nall_mat = np.hstack((train_data.X_ndim_ntrain_mat, obs_data.X_ndim_ntrain_mat))
+    X_ndim_npost_mat = rng.random((N_DIM, 10))
+    k_star_mat = sq_exp(X_ndim_nall_mat, X_ndim_npost_mat, HP_GAMMA)
+    mean_vec = posterior.hp_beta_vec()[0] + posterior.hp_sig2_k() * k_star_mat.T @ weight_vec
+    np.testing.assert_allclose(posterior.eval(X_ndim_npost_mat).mean_post_vec, mean_vec, rtol=1e-12, atol=1e-12)
+
+
+def test_eta_result_matches_the_fit(problem):
+    # The nugget make_eta_result gives the kernel matrix is the one the MLL used; the two K differ only by the rounding
+    # of how each is built, which moves a row sum of N_TRAIN terms by about 1e-15.
+    train_data, hp_val_struct, model_opts = problem
+    K_mat = sq_exp(train_data.X_ndim_ntrain_mat, train_data.X_ndim_ntrain_mat, HP_GAMMA)
+    eta_result = gpflash.make_eta_result(K_mat, model_opts.cond_max)
+    assert eta_result.eta == pytest.approx(gpflash.eval_mll(train_data, hp_val_struct, model_opts).kmat_eta, rel=1e-12)
+
+
+def make_spd_mat(n_row):
+    # A kernel matrix scaled to a diagonal that is not 1, so the preconditioning matters.
+    X_ndim_nrow_mat = np.random.default_rng(5).random((N_DIM, n_row))
+    scale_vec = np.linspace(0.5, 3.0, n_row)
+    return scale_vec[:, None] * sq_exp(X_ndim_nrow_mat, X_ndim_nrow_mat, HP_GAMMA) * scale_vec[None, :]
+
+
+def test_eta_result_against_its_definition():
+    # eta = (1 + max_i sum_{j != i} |M_precon_ij| + margin) / (cond_max - 1), with M_precon = P^-1 M P^-1.
+    M_mat = make_spd_mat(12)
+    cond_max, margin = 1e6, 3.0
+    precon_scale_vec = np.sqrt(np.diag(M_mat))
+    M_precon_mat = M_mat / np.outer(precon_scale_vec, precon_scale_vec)
+    np.fill_diagonal(M_precon_mat, 0.0)
+    abs_row_sum_vec = np.abs(M_precon_mat).sum(axis=1)
+    idx_row = int(np.argmax(abs_row_sum_vec))
+    # Rounding of sums of a dozen terms of order one.
+    rel_tol = 1e-13
+
+    eta_result = gpflash.make_eta_result(M_mat, cond_max, gpflash.EigMaxUbMethod.Gershgorin, margin)
+    assert eta_result.eta == pytest.approx((1.0 + abs_row_sum_vec[idx_row] + margin) / (cond_max - 1.0), rel=rel_tol)
+    assert eta_result.eig_max_ub_M_precon == pytest.approx(1.0 + abs_row_sum_vec[idx_row], rel=rel_tol)
+    assert eta_result.idx_M_precon_max_abs_row_sum == idx_row
+    np.testing.assert_allclose(eta_result.active_row_M_precon_vec, M_precon_mat[idx_row], rtol=rel_tol, atol=rel_tol)
+    assert eta_result.active_row_M_precon_vec[idx_row] == 0.0
+    np.testing.assert_allclose(eta_result.precon_scale_vec, precon_scale_vec, rtol=rel_tol)
+
+    # Only the lower triangle is read, so the strict upper may hold anything, NaN included.
+    for garbage_val in (7.0, np.nan):
+        M_upper_garbage_mat = M_mat + np.triu(np.full_like(M_mat, garbage_val), 1)
+        garbage_result = gpflash.make_eta_result(
+            M_upper_garbage_mat, cond_max, gpflash.EigMaxUbMethod.Gershgorin, margin
+        )
+        assert garbage_result.eta == eta_result.eta
+
+    # The trace bound is n_row, and no row sets it.
+    trace_result = gpflash.make_eta_result(M_mat, cond_max, gpflash.EigMaxUbMethod.Trace)
+    assert trace_result.eta == pytest.approx(12.0 / (cond_max - 1.0), rel=rel_tol)
+    assert trace_result.idx_M_precon_max_abs_row_sum == -1
+    assert trace_result.active_row_M_precon_vec.size == 0
+
+
+@pytest.mark.parametrize(
+    ("M_mat", "cond_max"),
+    [
+        (np.ones((2, 3)), 1e6),
+        (np.diag([1.0, 0.0]), 1e6),
+        (np.eye(2), 1.0),
+        (np.array([[1.0, np.nan], [np.nan, 1.0]]), 1e6),
+    ],
+)
+def test_eta_result_refuses_bad_inputs(M_mat, cond_max):
+    with pytest.raises(gpflash.InvalidInputError):
+        gpflash.make_eta_result(M_mat, cond_max)
+
+
 def test_posterior_gradient_matches_finite_difference(problem):
     train_data, hp_val_struct, model_opts = problem
     posterior = gpflash.make_posterior(train_data, hp_val_struct, model_opts)

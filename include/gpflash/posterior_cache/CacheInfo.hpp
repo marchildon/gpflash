@@ -44,6 +44,9 @@ struct CacheInfo {
     int n_train = 0;
     int n_dim = 0;      // a query point's dimension
     int n_feature = 0;  // rows the kernel evaluates on, which a feature map raises above n_dim
+    // Whether the model is gradient-enhanced, so each point owns n_dim + 1 rows of Sigma. A file of a minor version
+    // before 1.2 has no such slot and reads as false.
+    bool has_f_grad = false;
 
     // The writing GpFlash release, for diagnostics only: never compared on load.
     int version_major = 0;
@@ -51,6 +54,9 @@ struct CacheInfo {
     int version_patch = 0;
     // Seconds since the Unix epoch. In the file because a filesystem timestamp does not survive a copy.
     arma::u64 saved_unix_time_s = 0;
+    // The hash of everything else the file holds (calc_content_hash), checked on load. It catches damage and edits,
+    // not a deliberate forgery. 0 in a file before format 1.2, which then loads unchecked.
+    arma::u64 content_hash = 0;
 
     // The fitted signal variance, which the load path reads from here rather than recomputing.
     double hp_sig2_k = 0.0;
@@ -86,6 +92,18 @@ inline void check_cache_info(const CacheInfo& cache_info, const char* caller) {
                 "PosteriorModelInfo::sig2_f_val_vec",
                 caller);
     gpflash::detail::check_positive_count(cache_info.n_dim, "CacheInfo::n_dim", caller);
+    if (!cache_info.has_f_grad && cache_info.post_model_info.sig2_f_grad != 0.0)
+        throw ErrorInvalidInput(
+                gpflash::detail::error_prefix(caller, "PosteriorModelInfo::sig2_f_grad")
+                + " is set, but CacheInfo::has_f_grad says the model has no gradient data.");
+    if (!cache_info.has_f_grad && cache_info.post_model_info.is_sig2_f_grad_estimated)
+        throw ErrorInvalidInput(
+                gpflash::detail::error_prefix(caller, "PosteriorModelInfo::is_sig2_f_grad_estimated")
+                + " is set, but CacheInfo::has_f_grad says the model has no gradient data.");
+    if (cache_info.has_sig2_f_val_vec && cache_info.post_model_info.is_sig2_f_val_estimated)
+        throw ErrorInvalidInput(
+                gpflash::detail::error_prefix(caller, "PosteriorModelInfo::is_sig2_f_val_estimated")
+                + " is set, but the noise variances were given per point, in sig2_f_val_vec.");
     gpflash::detail::check_positive_count(cache_info.n_feature, "CacheInfo::n_feature", caller);
 
     // Recorded for diagnostics, so any released triple is admissible.
@@ -150,11 +168,17 @@ inline const char* to_symmetry_name(const SymmetryKind symmetry_kind) {
 // A human-readable overview of a cache file's scalars.
 inline std::string to_summary_string(const CacheInfo& cache_info, const std::string& label = "") {
     const std::string utc_time_str = detail::to_utc_time_string(cache_info.saved_unix_time_s);
+    // The gradient noise is printed here, beside the flag that says whether it means anything, rather than in
+    // PosteriorModelInfo's block, which cannot tell a noise-free gradient-enhanced model from a gradient-free one.
+    const std::string f_grad_str = cache_info.has_f_grad
+            ? gpflash::detail::to_formatted_string("yes, noise variance %.6g", cache_info.post_model_info.sig2_f_grad)
+            : "no";
     const std::string body_str = gpflash::detail::to_formatted_string(
             "  cache format        %d.%d\n"
             "  training points     %d\n"
             "  input dimension     %d\n"
             "  feature dimension   %d\n"
+            "  gradient data       %s\n"
             "  variance data       %s\n"
             "  mean model var data %s\n"
             "  mean model constant %s\n"
@@ -168,6 +192,7 @@ inline std::string to_summary_string(const CacheInfo& cache_info, const std::str
             cache_info.n_train,
             cache_info.n_dim,
             cache_info.n_feature,
+            f_grad_str.c_str(),
             cache_info.has_variance_data ? "yes (mean, variance, both gradients)" : "no (mean and its gradient only)",
             cache_info.has_mean_model_var_data ? "yes" : "no",
             cache_info.has_mean_model_constant ? "yes" : "no",

@@ -49,7 +49,7 @@ bool test_stage_timing_records(const char* name, const double sig2_f_val) {
     model_opts.cond_max = gpflash::COND_MAX_DEFAULT;
     const gpflash::MllResult mll_result = gpflash::detail::eval_mll(
             gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::Matern52),
-            gpflash::TrainingData{X_ndim_ntrain_mat, f_val_train_vec, eval_variances.sig2_f_val},
+            gpflash_test::make_train_data(X_ndim_ntrain_mat, f_val_train_vec, eval_variances.sig2_f_val),
             gpflash::detail::build_hp_val(hp_gamma_vec, hp_kern_extra_vec, eval_variances.hp_sig2_k),
             model_opts,
             /*eval_grad=*/true);
@@ -68,7 +68,7 @@ bool test_stage_timing_records(const char* name, const double sig2_f_val) {
         every_stage_usable = every_stage_usable && std::isfinite(one_stage_s) && one_stage_s >= 0.0;
         total_s += one_stage_s;
     }
-    // The gradient path runs all five stages, so the total cannot be zero at this size.
+    // The MLL gradient path runs all five stages, so the total cannot be zero at this size.
     const bool pass = every_stage_usable && total_s > 0.0 && std::isfinite(mll)
             && d_mll_d_hp_gamma_vec.n_elem == static_cast<arma::uword>(n_dim);
 

@@ -20,6 +20,7 @@ namespace detail {
 // The noise on K's diagonal, in K's units: V / hp_sig2_k, or empty where V stays out of K_corr. With one noise variance
 // and a unit diagonal, V is a multiple of I, which only lowers kappa(Sigma_corr), and V = 0 changes nothing. Otherwise
 // V P^-2 would escape the bound on the condition number, so P scales the noise too.
+// On a gradient-enhanced model's gradient rows V P^-2 grows as 1 / gamma^2.
 inline arma::vec calc_kern_diag_noise_vec(
         const arma::vec& noise_var_vec, const double hp_sig2_k, const bool is_kern_diag_unity) {
     const bool is_one_noise_var = noise_var_vec.max() == noise_var_vec.min();
@@ -41,9 +42,9 @@ inline void scale_lower_with_diag_inplace(arma::mat& mat_to_scale, const double 
 inline void add_nugget_and_noise_to_diag_inplace(
         arma::mat& Sigma_corr_mat_lower, const double eta, const arma::vec& noise_var_vec, const double hp_sig2_k) {
     // The nugget is eta W with W = P P, so P^-1 (eta W) P^-1 = eta I.
-    const int n_train = static_cast<int>(Sigma_corr_mat_lower.n_rows);
+    const int n_row = static_cast<int>(Sigma_corr_mat_lower.n_rows);
     const double nugget = hp_sig2_k * eta;
-    for (int i_diag = 0; i_diag < n_train; ++i_diag)
+    for (int i_diag = 0; i_diag < n_row; ++i_diag)
         Sigma_corr_mat_lower(i_diag, i_diag) += nugget + noise_var_vec(i_diag);
 }
 
