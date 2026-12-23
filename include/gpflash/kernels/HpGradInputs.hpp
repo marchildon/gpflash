@@ -12,8 +12,9 @@
 
 #include <armadillo>
 
-#include "gpflash/core/Errors.hpp"    // the field checks below compose
-#include "gpflash/core/Platform.hpp"  // GPFLASH_CHECK
+#include "gpflash/core/Errors.hpp"              // the field checks below compose
+#include "gpflash/core/Platform.hpp"            // GPFLASH_CHECK
+#include "gpflash/inputs/KernMatRowLayout.hpp"  // KernMatRowLayout
 
 namespace gpflash {
 namespace kernel {
@@ -30,8 +31,7 @@ struct HpGradInputs {
     // dimension onto a cosine and a sine axis, so n_feature = 2 n_dim for it.
     arma::mat Y_ntrain_nfeature_mat;
 
-    // Whether the model is gradient-enhanced, so Sigma has n_dim + 1 rows per point rather than one.
-    bool has_f_grad = false;
+    KernMatRowLayout kern_mat_row_layout;  // the rows of K, and whether the model is gradient-enhanced
 };
 
 // Postcondition. The field checks live in gpflash::detail, so they are qualified.
@@ -50,6 +50,18 @@ inline void check_hp_grad_inputs(const HpGradInputs& hp_grad_inputs, const char*
             "HpGradInputs::X_ndim_ntrain_mat_ptr",
             caller,
             "One column per row of X_ntrain_ndim_mat.");
+    detail::check_mat_n_rows(
+            hp_grad_inputs.X_ntrain_ndim_mat,
+            static_cast<arma::uword>(hp_grad_inputs.kern_mat_row_layout.n_train),
+            "HpGradInputs::X_ntrain_ndim_mat",
+            caller,
+            "One row per point of kern_mat_row_layout.");
+    detail::check_mat_n_cols(
+            hp_grad_inputs.X_ntrain_ndim_mat,
+            static_cast<arma::uword>(hp_grad_inputs.kern_mat_row_layout.n_dim),
+            "HpGradInputs::X_ntrain_ndim_mat",
+            caller,
+            "One column per dimension of kern_mat_row_layout.");
 
     // The two optional fields: a kernel with no extras, and one evaluated from X directly, leave them empty.
     detail::check_all_positive_vals(
@@ -69,9 +81,9 @@ inline HpGradInputs make_hp_grad_inputs(
         const arma::mat& Y_nfeature_ntrain_mat,
         const arma::vec& hp_gamma_vec,
         const arma::vec& hp_kern_extra_vec,
-        const bool has_f_grad) {
+        const KernMatRowLayout& kern_mat_row_layout) {
     HpGradInputs hp_grad_inputs;
-    hp_grad_inputs.has_f_grad = has_f_grad;
+    hp_grad_inputs.kern_mat_row_layout = kern_mat_row_layout;
     hp_grad_inputs.hp_gamma_vec = hp_gamma_vec;
     hp_grad_inputs.hp_kern_extra_vec = hp_kern_extra_vec;
 
@@ -93,7 +105,7 @@ HpGradInputs make_hp_grad_inputs(
         const arma::mat& Y_nfeature_ntrain_mat,
         const arma::vec& hp_gamma_vec,
         const arma::vec& hp_kern_extra_vec,
-        const bool has_f_grad) = delete;
+        const KernMatRowLayout& kern_mat_row_layout) = delete;
 
 }  // namespace kernel
 

@@ -1,11 +1,11 @@
 # Finds GpFlash's dependencies, for the root CMakeLists.txt and for the installed package config, so the two cannot
 # disagree. The includer defines gpflash_find_dependency (find_package REQUIRED in the build, find_dependency in the
-# config) and sets GPFLASH_BLA_VENDOR. This file sets BLA_VENDOR and BLA_SIZEOF_INTEGER from it; the includer restores
+# config) and sets GPFLASH_BLA_VENDOR, GPFLASH_USE_HDF5 and GPFLASH_USE_NLOPT. This file sets BLA_VENDOR and BLA_SIZEOF_INTEGER from it; the includer restores
 # the caller's values.
 
 # Apple clang has no OpenMP of its own: point FindOpenMP at one, e.g. -DOpenMP_ROOT=$(brew --prefix libomp) (README).
-# REQUIRED: the OpenMP pragmas in the headers are unguarded.
-gpflash_find_dependency(OpenMP)
+# REQUIRED: the OpenMP pragmas in the headers are unguarded. For C++ alone: a consumer's C compiler may have none.
+gpflash_find_dependency(OpenMP COMPONENTS CXX)
 
 # Through CMake's FindBLAS and FindLAPACK, because OpenBLAS's own package config names paths on the machine that built
 # it. Both read BLA_VENDOR. BLAS is found and linked itself, not left to LAPACK's link line: GpFlash calls BLAS
@@ -38,8 +38,10 @@ endif()
 
 # The optimizer backend behind OptimizerNlopt.hpp, which uses nlopt.hpp only. A distribution may install NLopt's
 # C++-built variant, whose config names NLopt::nlopt_cxx, so either target serves.
-gpflash_find_dependency(NLopt CONFIG)
-if(NOT TARGET GpFlash::NLopt)
+if(GPFLASH_USE_NLOPT)
+    gpflash_find_dependency(NLopt CONFIG)
+endif()
+if(GPFLASH_USE_NLOPT AND NOT TARGET GpFlash::NLopt)
     if(TARGET NLopt::nlopt)
         set(_gpflash_nlopt_target NLopt::nlopt)
     elseif(TARGET NLopt::nlopt_cxx)

@@ -11,8 +11,8 @@
 #include <string>
 
 #include "gpflash/core/Errors.hpp"                        // ErrorInvalidInput, for check_posterior_precompute below
+#include "gpflash/inputs/KernMatRowLayout.hpp"            // KernMatRowLayout, make_kern_mat_row_layout
 #include "gpflash/inputs/SymmetrySpec.hpp"                // SymmetrySpec
-#include "gpflash/inputs/TrainingData.hpp"                // calc_n_row
 #include "gpflash/kernels/KernelBase.hpp"                 // kernel::KernelBase, whose feature map the checker reads
 #include "gpflash/linear_algebra/ReservedCholFactor.hpp"  // ReservedCholFactor
 #include "gpflash/mean/MeanModel.hpp"                     // mean::MeanModel
@@ -21,15 +21,14 @@ namespace gpflash {
 namespace detail {
 
 // What a gradient-enhanced mean and its gradient read instead of k_*, derived from PosteriorPrecompute's stored fields
-// (fill_derived_fields). With rdot_vec_i = ydot' - ydot_i = hp_gamma_vec .* (x' - x_i), lin_sol_val_i the value entry
-// of point i in lin_sol_sigma_residual_vec and b_i = hp_gamma_vec .* its gradient entries, the mean's sum is
+// (fill_derived_fields). With lin_sol_val_i the value entry of point i in lin_sol_sigma_residual_vec and b_i the
+// kernel's combination of its derivative entries (KernelBase::fill_mean_post_b), the mean's sum is
 //
-//     k_*^T lin_sol_sigma_residual_vec = sum_i ( k_i lin_sol_val_i - c^(rdot)_i t_i ),   t_i = rdot_vec_i . b_i
+//     k_*^T lin_sol_sigma_residual_vec = sum_i ( k_i lin_sol_val_i - c^(rdot)_i t_i ),   t_i = (ydot' - ydot_i) . b_i
 //
-// and its gradient in x' is, entry l,
+// and its gradient in the scaled query, which KernelBase::fill_q_Hr_prod takes to x', is
 //
-//     hp_gamma_l ( ydot'_l sum_i q_i - sum_i ( q_i ydot_il + c^(rdot)_i b_il ) ),
-//     q_i = lin_sol_val_i c^(rdot)_i - c^(rdot2)_i t_i
+//     ydot' sum_i q_i - sum_i ( q_i ydot_i + c^(rdot)_i b_i ),   q_i = lin_sol_val_i c^(rdot)_i - c^(rdot2)_i t_i
 //
 // One matrix serves both, Ydot_B, whose row i is ydot_i^T and row n_train + i is b_i^T:
 //
@@ -40,9 +39,9 @@ namespace detail {
 // so a query costs the two products and one exponential per training point between them
 // (KernelBase::calc_mean_post_sum_with_f_grad and its _and_grad_factors form).
 struct MeanPostOperands {
-    arma::vec lin_sol_val_vec;          // (n_train)
-    arma::vec ydot_b_inner_prod_vec;    // (n_train) ydot_i . b_i
-    arma::mat Ydot_B_2ntrain_ndim_mat;  // (2 n_train, n_dim)
+    arma::vec lin_sol_val_vec;              // (n_train)
+    arma::vec ydot_b_inner_prod_vec;        // (n_train) ydot_i . b_i
+    arma::mat Ydot_B_2ntrain_nfeature_mat;  // (2 n_train, n_feature)
 };
 
 struct PosteriorPrecompute {
@@ -50,10 +49,16 @@ struct PosteriorPrecompute {
     int n_dim = 0;      // the query point's dimension
     int n_feature = 0;  // rows the kernel evaluates on, which a feature map raises above n_dim
     int n_train = 0;
-    bool has_f_grad = false;  // whether the model is gradient-enhanced, so each point owns n_dim + 1 rows of Sigma
+    // The points and the inputs that have derivatives, both 0 for a gradient-free model (KernMatRowLayout.hpp).
+    int n_train_w_der = 0;
+    int n_dim_w_der = 0;
 
-    // The order of Sigma, from the three fields above.
-    int n_row() const { return calc_n_row(n_train, n_dim, has_f_grad); }
+    // The rows of Sigma, built on each call as conditioning raises n_train.
+    KernMatRowLayout kern_mat_row_layout() const {
+        return make_kern_mat_row_layout(n_train, n_dim, n_train_w_der, n_dim_w_der);
+    }
+    bool has_f_grad() const { return kern_mat_row_layout().has_f_grad(); }
+    int n_row() const { return kern_mat_row_layout().n_row(); }
 
     // The factorization a query solves against, with room for PosteriorBuildOptions::n_post_cond_obs_max more rows.
     ReservedCholFactor L_Sigma_factor;     // (n_row, n_row) Cholesky factor of Sigma
@@ -163,20 +168,15 @@ inline void check_posterior_precompute(
                 + std::to_string(post_precompute.n_feature) + " does not map back to n_dim of " + std::to_string(n_dim)
                 + " for " + kern_fun.kernel_name() + ".");
 
-    // A fit cannot produce either of these, so only a hand-edited file holds one. A query on such a file would reach a
-    // kernel method that throws, or add an n_train-row mirrored term to an n_row-row k_*.
-    if (post_precompute.has_f_grad && !kern_fun.is_f_grad_capable())
+    // A fit cannot produce this, so only a hand-edited file holds it. A query on such a file would reach a kernel
+    // method that throws.
+    if (post_precompute.has_f_grad() && !kern_fun.is_f_grad_capable())
         throw ErrorInvalidInput(
-                error_prefix(caller, "PosteriorPrecompute::has_f_grad") + " is set on " + kern_fun.kernel_name()
+                error_prefix(caller, "PosteriorPrecompute::n_train_w_der") + " is set on " + kern_fun.kernel_name()
                 + ", which cannot fit the gradients of the target function.");
-    if (post_precompute.has_f_grad && post_precompute.symmetry_spec.is_on())
-        throw ErrorInvalidInput(
-                error_prefix(caller, "PosteriorPrecompute::has_f_grad")
-                + " is set with a symmetry mirror, and a symmetry model cannot fit the gradients of the target "
-                  "function.");
 
     // Derived, not stored, so a construction path that skipped fill_derived_fields fails here, not inside a product.
-    if (post_precompute.has_f_grad) {
+    if (post_precompute.has_f_grad()) {
         const int n_train = post_precompute.n_train;
         const MeanPostOperands& operands = post_precompute.mean_post_operands;
         check_vec_len(
@@ -187,14 +187,14 @@ inline void check_posterior_precompute(
                 "PosteriorPrecompute::mean_post_operands.ydot_b_inner_prod_vec",
                 caller);
         check_mat_n_rows(
-                operands.Ydot_B_2ntrain_ndim_mat,
+                operands.Ydot_B_2ntrain_nfeature_mat,
                 2 * static_cast<arma::uword>(n_train),
-                "PosteriorPrecompute::mean_post_operands.Ydot_B_2ntrain_ndim_mat",
+                "PosteriorPrecompute::mean_post_operands.Ydot_B_2ntrain_nfeature_mat",
                 caller);
         check_mat_n_cols(
-                operands.Ydot_B_2ntrain_ndim_mat,
-                static_cast<arma::uword>(n_dim),
-                "PosteriorPrecompute::mean_post_operands.Ydot_B_2ntrain_ndim_mat",
+                operands.Ydot_B_2ntrain_nfeature_mat,
+                static_cast<arma::uword>(post_precompute.n_feature),
+                "PosteriorPrecompute::mean_post_operands.Ydot_B_2ntrain_nfeature_mat",
                 caller);
     }
 
@@ -223,7 +223,8 @@ inline PosteriorPrecompute copy_with_factor_capacity(
     copy_precompute.n_dim = post_precompute.n_dim;
     copy_precompute.n_feature = post_precompute.n_feature;
     copy_precompute.n_train = post_precompute.n_train;
-    copy_precompute.has_f_grad = post_precompute.has_f_grad;
+    copy_precompute.n_train_w_der = post_precompute.n_train_w_der;
+    copy_precompute.n_dim_w_der = post_precompute.n_dim_w_der;
     copy_precompute.L_Sigma_factor = post_precompute.L_Sigma_factor.copy_with_capacity(n_capacity_min);
     copy_precompute.lin_sol_sigma_residual_vec = post_precompute.lin_sol_sigma_residual_vec;
     copy_precompute.lin_sol_L_residual_vec = post_precompute.lin_sol_L_residual_vec;
@@ -246,31 +247,52 @@ inline PosteriorPrecompute copy_with_factor_capacity(
     return copy_precompute;
 }
 
-// The one place Ydot_ntrain_nfeature_mat and mean_post_operands are derived, since no file stores them. Every
-// construction path must call this once the stored fields are complete: skipping it fails check_posterior_precompute
-// for a gradient-enhanced model, and leaves a single query and the blocked batch mean reading an empty matrix for any
-// other.
-inline void fill_derived_fields(PosteriorPrecompute& post_precompute) {
-    post_precompute.Ydot_ntrain_nfeature_mat = post_precompute.Ydot_nfeature_ntrain_mat.t();
-    if (!post_precompute.has_f_grad) return;
-
-    const arma::uword n_train = static_cast<arma::uword>(post_precompute.n_train);
-    const arma::uword n_dim = static_cast<arma::uword>(post_precompute.n_dim);
-    const arma::uword n_row_per_point = n_dim + 1;
-    MeanPostOperands& operands = post_precompute.mean_post_operands;
+// A gradient-enhanced model's MeanPostOperands, from the scaled points and Sigma^-1 r, (n_row). A derivative the data
+// lacks has weight zero.
+inline MeanPostOperands build_mean_post_operands(
+        const kernel::KernelBase& kern_fun,
+        const KernMatRowLayout& kern_mat_row_layout,
+        const arma::mat& Ydot_nfeature_ntrain_mat,
+        const arma::vec& hp_gamma_vec,
+        const arma::vec& lin_sol_sigma_residual_vec) {
+    const arma::uword n_train = static_cast<arma::uword>(kern_mat_row_layout.n_train);
+    const arma::uword n_feature = Ydot_nfeature_ntrain_mat.n_rows;
+    MeanPostOperands operands;
     operands.lin_sol_val_vec.set_size(n_train);
     operands.ydot_b_inner_prod_vec.set_size(n_train);
-    operands.Ydot_B_2ntrain_ndim_mat.set_size(2 * n_train, n_dim);
+    operands.Ydot_B_2ntrain_nfeature_mat.set_size(2 * n_train, n_feature);
     for (arma::uword i_train = 0; i_train < n_train; ++i_train) {
-        const arma::uword idx_row = i_train * n_row_per_point;
-        const arma::vec ydot_vec = post_precompute.Ydot_nfeature_ntrain_mat.col(i_train);
-        const arma::vec b_vec = post_precompute.hp_gamma_vec
-                % post_precompute.lin_sol_sigma_residual_vec.subvec(idx_row + 1, arma::size(n_dim, 1));
-        operands.lin_sol_val_vec(i_train) = post_precompute.lin_sol_sigma_residual_vec(idx_row);
+        const arma::uword idx_val_row =
+                static_cast<arma::uword>(kern_mat_row_layout.idx_val_row(static_cast<int>(i_train)));
+        const arma::vec ydot_vec = Ydot_nfeature_ntrain_mat.col(i_train);
+        arma::vec b_vec(n_feature, arma::fill::zeros);
+        if (kern_mat_row_layout.is_point_w_der(static_cast<int>(i_train)))
+            kern_fun.fill_mean_post_b(
+                    kern_mat_row_layout,
+                    ydot_vec.memptr(),
+                    hp_gamma_vec,
+                    lin_sol_sigma_residual_vec.memptr() + idx_val_row + 1,
+                    b_vec.memptr());
+        operands.lin_sol_val_vec(i_train) = lin_sol_sigma_residual_vec(idx_val_row);
         operands.ydot_b_inner_prod_vec(i_train) = arma::dot(ydot_vec, b_vec);
-        operands.Ydot_B_2ntrain_ndim_mat.row(i_train) = ydot_vec.t();
-        operands.Ydot_B_2ntrain_ndim_mat.row(n_train + i_train) = b_vec.t();
+        operands.Ydot_B_2ntrain_nfeature_mat.row(i_train) = ydot_vec.t();
+        operands.Ydot_B_2ntrain_nfeature_mat.row(n_train + i_train) = b_vec.t();
     }
+    return operands;
+}
+
+// The one place a construction path derives Ydot_ntrain_nfeature_mat and mean_post_operands, since no file stores them.
+// Every path must call this once the stored fields are complete: skipping it fails check_posterior_precompute for a
+// gradient-enhanced model, and leaves a single query and the blocked batch mean reading an empty matrix for any other.
+inline void fill_derived_fields(const kernel::KernelBase& kern_fun, PosteriorPrecompute& post_precompute) {
+    post_precompute.Ydot_ntrain_nfeature_mat = post_precompute.Ydot_nfeature_ntrain_mat.t();
+    if (!post_precompute.has_f_grad()) return;
+    post_precompute.mean_post_operands = build_mean_post_operands(
+            kern_fun,
+            post_precompute.kern_mat_row_layout(),
+            post_precompute.Ydot_nfeature_ntrain_mat,
+            post_precompute.hp_gamma_vec,
+            post_precompute.lin_sol_sigma_residual_vec);
 }
 
 }  // namespace detail

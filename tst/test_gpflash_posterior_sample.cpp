@@ -68,7 +68,7 @@ arma::cube make_points_cube(const arma::uword n_joint, const arma::uword n_group
 
 gpflash::JointPosteriorOptions make_sample_joint_post_opts() {
     gpflash::JointPosteriorOptions joint_post_opts;
-    joint_post_opts.keep_gradient_data = false;
+    joint_post_opts.keep_grad_data = false;
     return joint_post_opts;
 }
 

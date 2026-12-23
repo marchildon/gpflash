@@ -1,0 +1,84 @@
+# conda-forge's recipe for the Python package: README.md beside this file says how to test and submit it.
+context:
+  version: "0.6.0"
+
+package:
+  name: gpflash
+  version: ${{ version }}
+
+source:
+  url: https://pypi.org/packages/source/g/gpflash/gpflash-${{ version }}.tar.gz
+  sha256: 760e2f0dc8a721f29596db6634ead08372a0ab6a661aeeb43252e72901e91195
+
+build:
+  number: 0
+  script:
+    # Generic is conda-forge's libblas and liblapack, behind which the user picks OpenBLAS, MKL, BLIS or Accelerate.
+    env:
+      BLA_VENDOR: Generic
+    content: ${{ PYTHON }} -m pip install . -vv --no-deps --no-build-isolation
+
+requirements:
+  build:
+    - ${{ compiler("cxx") }}
+    - ${{ stdlib("c") }}
+    - cmake
+    - ninja
+    - if: linux
+      then: libgomp
+    - if: osx
+      then: llvm-openmp
+  host:
+    - python
+    - pip
+    - scikit-build-core >=1.0
+    - pybind11 >=3.0
+    - armadillo
+    - hdf5
+    - nlopt
+    - libblas
+    - liblapack
+    - if: osx
+      then: llvm-openmp
+  run:
+    - python
+    - numpy >=1.23
+  # Only Armadillo's headers are used.
+  ignore_run_exports:
+    by_name:
+      - armadillo
+
+tests:
+  - python:
+      imports:
+        - gpflash
+      pip_check: true
+  # The two tests of how the macOS wheel links OpenMP do not hold here: conda-forge shares one OpenMP runtime.
+  - requirements:
+      run:
+        - pytest
+    files:
+      source:
+        - python/tests/
+        - examples/
+    script:
+      - pytest python/tests -k "not test_module_links_no_openmp_dylib and not test_module_exports_only_its_entry_point"
+
+about:
+  homepage: https://github.com/marchildon/gpflash
+  repository: https://github.com/marchildon/gpflash
+  documentation: https://github.com/marchildon/gpflash/blob/main/python/README.md
+  summary: Fast, exact Gaussian process regression with analytic gradients
+  description: |
+    GpFlash fits exact Gaussian processes and evaluates their posteriors, with analytic gradients of the marginal
+    log-likelihood, the posterior mean and the variance. It also fits gradient data, and works with scikit-learn, BoTorch
+    and Ax.
+  license: Apache-2.0
+  license_file:
+    - LICENSE
+    - NOTICE
+    - THIRD-PARTY-NOTICES
+
+extra:
+  recipe-maintainers:
+    - marchildon

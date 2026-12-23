@@ -91,18 +91,7 @@ class Matern52 final : public KernelRadial {
             const double* /*hp_kern_extra_ptr*/,
             const double* GPFLASH_RESTRICT lin_sol_val_ptr,
             double* GPFLASH_RESTRICT scratch_ptr) const override {
-        const double* GPFLASH_RESTRICT scaled_rdot_norm_ptr = scratch_ptr;
-        const double* GPFLASH_RESTRICT kern_common_k_ptr = scratch_ptr + n_elem;
-        fill_scaled_rdot_norm_and_kern_common_k(rdot_sq_norm_ptr, n_elem, scratch_ptr);
-        double mean_post_sum = 0.0;
-        GPFLASH_OMP_SIMD_REDUCTION(+ : mean_post_sum)
-        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) {
-            const double scaled_rdot_norm = scaled_rdot_norm_ptr[i_elem];
-            mean_post_sum += kern_common_k_ptr[i_elem]
-                    * (calc_kern_static_k(rdot_sq_norm_ptr[i_elem], scaled_rdot_norm) * lin_sol_val_ptr[i_elem]
-                       - calc_kern_static_rdot(scaled_rdot_norm) * t_ptr[i_elem]);
-        }
-        return mean_post_sum;
+        return calc_mean_post_sum_with_f_grad_loop(rdot_sq_norm_ptr, t_ptr, n_elem, lin_sol_val_ptr, scratch_ptr);
     }
 
     // c^(rdot2) = KERN_STATIC_RDOT2 c^(k), off the same exponential.
@@ -114,28 +103,13 @@ class Matern52 final : public KernelRadial {
             const double* GPFLASH_RESTRICT lin_sol_val_ptr,
             double* GPFLASH_RESTRICT scratch_ptr,
             double& q_sum_out) const override {
-        const double* GPFLASH_RESTRICT scaled_rdot_norm_ptr = scratch_ptr;
-        const double* GPFLASH_RESTRICT kern_common_k_ptr = scratch_ptr + n_elem;
-        fill_scaled_rdot_norm_and_kern_common_k(rdot_sq_norm_in_q_out_ptr, n_elem, scratch_ptr);
-        double mean_post_sum = 0.0;
-        double q_sum = 0.0;
-        GPFLASH_OMP_SIMD_REDUCTION(+ : mean_post_sum, q_sum)
-        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) {
-            const double scaled_rdot_norm = scaled_rdot_norm_ptr[i_elem];
-            const double kern_common_k = kern_common_k_ptr[i_elem];
-            const double kern_common_rdot = calc_kern_static_rdot(scaled_rdot_norm) * kern_common_k;
-            const double lin_sol_val = lin_sol_val_ptr[i_elem];
-            const double t_val = t_in_kern_common_rdot_out_ptr[i_elem];
-            const double q_val = lin_sol_val * kern_common_rdot - (KERN_STATIC_RDOT2 * kern_common_k) * t_val;
-            mean_post_sum += calc_kern_static_k(rdot_sq_norm_in_q_out_ptr[i_elem], scaled_rdot_norm) * kern_common_k
-                            * lin_sol_val
-                    - kern_common_rdot * t_val;
-            q_sum += q_val;
-            rdot_sq_norm_in_q_out_ptr[i_elem] = q_val;
-            t_in_kern_common_rdot_out_ptr[i_elem] = kern_common_rdot;
-        }
-        q_sum_out = q_sum;
-        return mean_post_sum;
+        return calc_mean_post_sum_and_grad_factors_with_f_grad_inplace_loop(
+                rdot_sq_norm_in_q_out_ptr,
+                t_in_kern_common_rdot_out_ptr,
+                n_elem,
+                lin_sol_val_ptr,
+                scratch_ptr,
+                q_sum_out);
     }
 
     // The four functions below have no production caller; the unit tests use them to check the products above.
@@ -163,6 +137,57 @@ class Matern52 final : public KernelRadial {
     }
 
    private:
+    GPFLASH_SIMD_CLONES static double calc_mean_post_sum_and_grad_factors_with_f_grad_inplace_loop(
+            double* GPFLASH_RESTRICT rdot_sq_norm_in_q_out_ptr,
+            double* GPFLASH_RESTRICT t_in_kern_common_rdot_out_ptr,
+            const std::ptrdiff_t n_elem,
+            const double* GPFLASH_RESTRICT lin_sol_val_ptr,
+            double* GPFLASH_RESTRICT scratch_ptr,
+            double& q_sum_out) {
+        const double* GPFLASH_RESTRICT scaled_rdot_norm_ptr = scratch_ptr;
+        const double* GPFLASH_RESTRICT kern_common_k_ptr = scratch_ptr + n_elem;
+        fill_scaled_rdot_norm_and_kern_common_k(rdot_sq_norm_in_q_out_ptr, n_elem, scratch_ptr);
+        double mean_post_sum = 0.0;
+        double q_sum = 0.0;
+        GPFLASH_OMP_SIMD_REDUCTION(+ : mean_post_sum, q_sum)
+        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) {
+            const double scaled_rdot_norm = scaled_rdot_norm_ptr[i_elem];
+            const double kern_common_k = kern_common_k_ptr[i_elem];
+            const double kern_common_rdot = calc_kern_static_rdot(scaled_rdot_norm) * kern_common_k;
+            const double lin_sol_val = lin_sol_val_ptr[i_elem];
+            const double t_val = t_in_kern_common_rdot_out_ptr[i_elem];
+            const double q_val = lin_sol_val * kern_common_rdot - (KERN_STATIC_RDOT2 * kern_common_k) * t_val;
+            mean_post_sum += calc_kern_static_k(rdot_sq_norm_in_q_out_ptr[i_elem], scaled_rdot_norm) * kern_common_k
+                            * lin_sol_val
+                    - kern_common_rdot * t_val;
+            q_sum += q_val;
+            rdot_sq_norm_in_q_out_ptr[i_elem] = q_val;
+            t_in_kern_common_rdot_out_ptr[i_elem] = kern_common_rdot;
+        }
+        q_sum_out = q_sum;
+        return mean_post_sum;
+    }
+
+    GPFLASH_SIMD_CLONES static double calc_mean_post_sum_with_f_grad_loop(
+            const double* GPFLASH_RESTRICT rdot_sq_norm_ptr,
+            const double* GPFLASH_RESTRICT t_ptr,
+            const std::ptrdiff_t n_elem,
+            const double* GPFLASH_RESTRICT lin_sol_val_ptr,
+            double* GPFLASH_RESTRICT scratch_ptr) {
+        const double* GPFLASH_RESTRICT scaled_rdot_norm_ptr = scratch_ptr;
+        const double* GPFLASH_RESTRICT kern_common_k_ptr = scratch_ptr + n_elem;
+        fill_scaled_rdot_norm_and_kern_common_k(rdot_sq_norm_ptr, n_elem, scratch_ptr);
+        double mean_post_sum = 0.0;
+        GPFLASH_OMP_SIMD_REDUCTION(+ : mean_post_sum)
+        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) {
+            const double scaled_rdot_norm = scaled_rdot_norm_ptr[i_elem];
+            mean_post_sum += kern_common_k_ptr[i_elem]
+                    * (calc_kern_static_k(rdot_sq_norm_ptr[i_elem], scaled_rdot_norm) * lin_sol_val_ptr[i_elem]
+                       - calc_kern_static_rdot(scaled_rdot_norm) * t_ptr[i_elem]);
+        }
+        return mean_post_sum;
+    }
+
     // k = (1 + s + (5/3) ||rdot_vec||^2) exp(-s), s = sqrt(5) ||rdot_vec||. apply_in_exp_chunks supplies s and
     // c^(k) = exp(-s).
     static constexpr double RDOT_SQ_NORM_FACTOR = 5.0;
@@ -197,7 +222,7 @@ class Matern52 final : public KernelRadial {
 
     // Both for every point: scratch_ptr (2 n_elem) takes the scaled distances, then c^(k), with the exponentials taken
     // as one array. The exponent is formed in the second half, so the first keeps the distances.
-    static void fill_scaled_rdot_norm_and_kern_common_k(
+    GPFLASH_SIMD_CLONES static void fill_scaled_rdot_norm_and_kern_common_k(
             const double* GPFLASH_RESTRICT rdot_sq_norm_ptr,
             const std::ptrdiff_t n_elem,
             double* GPFLASH_RESTRICT scratch_ptr) {

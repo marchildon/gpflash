@@ -29,7 +29,7 @@ class KernelStationary : public KernelBase {
    public:
     bool is_stationary() const final { return true; }
 
-    // k(0) == 1 for every kernel on this base, so K is a correlation matrix where it has no gradient rows.
+    // k(0) == 1 for every kernel on this base, so K is a correlation matrix where it has no derivative rows.
     bool is_kern_diag_unity() const final { return true; }
 
     // ── The scalar every stationary kernel reads ──────────────────────────────
@@ -67,26 +67,6 @@ class KernelStationary : public KernelBase {
     arma::vec calc_kern_diag_val_vec(
             const arma::vec& ydot_sq_norm_vec, const double* /*hp_kern_extra_ptr*/) const final {
         return arma::ones<arma::vec>(ydot_sq_norm_vec.n_elem);
-    }
-
-    // Empty for a gradient-free model, whose diagonal is constant. For a gradient-enhanced model, K's diagonal block is
-    // diag(1, f_grad_diag_scale gamma_d^2, ...), so the (n_row, n_dim) result is 2 f_grad_diag_scale gamma_d on the
-    // gradient rows of dimension d and zero elsewhere.
-    arma::mat calc_d_kern_diag_d_hp_gamma_mat(const HpGradInputs& hp_grad_inputs) const final {
-        if (!hp_grad_inputs.has_f_grad) return arma::mat{};
-
-        const arma::uword n_train = hp_grad_inputs.X_ntrain_ndim_mat.n_rows;
-        const arma::uword n_dim = hp_grad_inputs.X_ntrain_ndim_mat.n_cols;
-        const arma::uword n_row_per_point = n_dim + 1;
-        const double f_grad_diag_scale = calc_f_grad_diag_scale();
-        arma::mat d_kern_diag_d_hp_gamma_nrow_ndim_mat(n_train * n_row_per_point, n_dim, arma::fill::zeros);
-        for (arma::uword i_dim = 0; i_dim < n_dim; ++i_dim) {
-            const double d_kern_diag_d_hp_gamma = 2.0 * f_grad_diag_scale * hp_grad_inputs.hp_gamma_vec(i_dim);
-            for (arma::uword i_train = 0; i_train < n_train; ++i_train)
-                d_kern_diag_d_hp_gamma_nrow_ndim_mat(i_train * n_row_per_point + 1 + i_dim, i_dim) =
-                        d_kern_diag_d_hp_gamma;
-        }
-        return d_kern_diag_d_hp_gamma_nrow_ndim_mat;
     }
 
    protected:

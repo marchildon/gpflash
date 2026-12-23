@@ -43,19 +43,21 @@ inline void fill_mll_hp_kern_grad(
         const double trace_psi_w,
         const double hp_sig2_k,
         const SymmetrySpec& symmetry_spec,
-        const arma::vec& kern_common_rdot_mirror_packed_vec,
+        const arma::vec& kern_common_mirror_packed_vec,
         MllHpGrad& mll_hp_grad_out) {
     const int n_dim = static_cast<int>(hp_grad_inputs.hp_gamma_vec.n_elem);
 
     // Term 1: d(K)/d(alpha), plus each term's active row of factors for d(eta)/d(alpha).
     KernTermHpGrad kern_term_hp_grad;
-    if (hp_grad_inputs.has_f_grad) {
+    if (hp_grad_inputs.kern_mat_row_layout.has_f_grad()) {
         kern_term_hp_grad = calc_kern_term_hp_grad_with_f_grad(
                 kern_fun,
                 hp_grad_inputs,
                 lin_sol_sigma_residual_vec,
                 Sigma_inv_mat_lower,
-                kmat_eta_terms.idx_M_precon_max_abs_row_sum);
+                kmat_eta_terms.idx_M_precon_max_abs_row_sum,
+                symmetry_spec,
+                kern_common_mirror_packed_vec);
     } else {
         kern_term_hp_grad = calc_kern_term_hp_grad(
                 kern_fun,
@@ -64,7 +66,7 @@ inline void fill_mll_hp_kern_grad(
                 Sigma_inv_mat_lower,
                 kmat_eta_terms.idx_M_precon_max_abs_row_sum,
                 symmetry_spec,
-                kern_common_rdot_mirror_packed_vec);
+                kern_common_mirror_packed_vec);
     }
     mll_hp_grad_out.d_mll_d_hp_gamma_vec = kern_term_hp_grad.d_mll_d_hp_gamma_vec;
     mll_hp_grad_out.d_mll_d_hp_kern_extra_vec = kern_term_hp_grad.d_mll_d_hp_kern_extra_vec;
@@ -72,40 +74,49 @@ inline void fill_mll_hp_kern_grad(
     // Terms 2, 3 and 4 all read d(W)/d(alpha) = d(diag K)/d(alpha). Where W = I these two stay empty, which is how
     // Terms 3 and 4 below come out zero.
     arma::mat d_kern_diag_d_hp_gamma_nrow_ndim_mat;
-    arma::mat d_kern_diag_d_hp_kern_extra_ntrain_nextra_mat;
+    arma::mat d_kern_diag_d_hp_kern_extra_nrow_nextra_mat;
     // Whether the matrix needed preconditioning, which a symmetry sum or noise in K_corr forces whatever the base
     // kernel's own diagonal is. Read off the scales assembly produced rather than asked of the kernel.
     if (!kmat_eta_terms.precon_scales.is_identity()) {
         // A symmetry model's varying diagonal is the mirrored term's, which the kernel cannot report: it is
         // built from the mirrored factor assembly packed away.
         if (symmetry_spec.is_on()) {
-            const arma::mat d_kern_diag_d_hp_ntrain_nhp_mat = calc_symmetry_kern_diag_hp_grad_mat(
-                    kern_fun, hp_grad_inputs, symmetry_spec, kern_common_rdot_mirror_packed_vec);
-            d_kern_diag_d_hp_gamma_nrow_ndim_mat = d_kern_diag_d_hp_ntrain_nhp_mat.head_cols(n_dim);
-            d_kern_diag_d_hp_kern_extra_ntrain_nextra_mat =
-                    d_kern_diag_d_hp_ntrain_nhp_mat.tail_cols(d_kern_diag_d_hp_ntrain_nhp_mat.n_cols - n_dim);
+            arma::mat d_kern_diag_d_hp_nrow_nhp_mat;
+            if (hp_grad_inputs.kern_mat_row_layout.has_f_grad())
+                d_kern_diag_d_hp_nrow_nhp_mat = calc_symmetry_kern_diag_hp_grad_with_f_grad_mat(
+                        kern_fun, hp_grad_inputs, symmetry_spec, kern_common_mirror_packed_vec);
+            else
+                d_kern_diag_d_hp_nrow_nhp_mat = calc_symmetry_kern_diag_hp_grad_mat(
+                        kern_fun, hp_grad_inputs, symmetry_spec, kern_common_mirror_packed_vec);
+            d_kern_diag_d_hp_gamma_nrow_ndim_mat = d_kern_diag_d_hp_nrow_nhp_mat.head_cols(n_dim);
+            d_kern_diag_d_hp_kern_extra_nrow_nextra_mat =
+                    d_kern_diag_d_hp_nrow_nhp_mat.tail_cols(d_kern_diag_d_hp_nrow_nhp_mat.n_cols - n_dim);
         } else {
             d_kern_diag_d_hp_gamma_nrow_ndim_mat = kern_fun.calc_d_kern_diag_d_hp_gamma_mat(hp_grad_inputs);
+            d_kern_diag_d_hp_kern_extra_nrow_nextra_mat = kern_fun.calc_d_kern_diag_d_hp_kern_extra_mat(hp_grad_inputs);
         }
     }
 
     // Term 2: d(eta)/d(alpha)
     EtaTermHpGrad eta_term_hp_grad;
-    if (hp_grad_inputs.has_f_grad) {
+    if (hp_grad_inputs.kern_mat_row_layout.has_f_grad()) {
         eta_term_hp_grad = calc_eta_term_hp_grad_with_f_grad(
                 kern_fun,
                 hp_grad_inputs,
                 kmat_eta_terms,
                 d_kern_diag_d_hp_gamma_nrow_ndim_mat,
+                d_kern_diag_d_hp_kern_extra_nrow_nextra_mat,
                 kern_term_hp_grad,
-                trace_psi_w);
+                trace_psi_w,
+                symmetry_spec,
+                kern_common_mirror_packed_vec);
     } else {
         eta_term_hp_grad = calc_eta_term_hp_grad(
                 kern_fun,
                 hp_grad_inputs,
                 kmat_eta_terms,
                 d_kern_diag_d_hp_gamma_nrow_ndim_mat,
-                d_kern_diag_d_hp_kern_extra_ntrain_nextra_mat,
+                d_kern_diag_d_hp_kern_extra_nrow_nextra_mat,
                 kern_term_hp_grad.active_row_kern_common_rdot_vec,
                 trace_psi_w,
                 symmetry_spec,
@@ -119,9 +130,9 @@ inline void fill_mll_hp_kern_grad(
     const arma::vec kern_diag_hp_grad_vec =
             calc_kern_diag_hp_grad_vec(d_kern_diag_d_hp_gamma_nrow_ndim_mat, psi_diag_vec, n_dim);
     mll_hp_grad_out.d_mll_d_hp_gamma_vec += (1.0 + kmat_eta_terms.eta) * kern_diag_hp_grad_vec;
-    if (!d_kern_diag_d_hp_kern_extra_ntrain_nextra_mat.is_empty())
+    if (!d_kern_diag_d_hp_kern_extra_nrow_nextra_mat.is_empty())
         mll_hp_grad_out.d_mll_d_hp_kern_extra_vec +=
-                (1.0 + kmat_eta_terms.eta) * (d_kern_diag_d_hp_kern_extra_ntrain_nextra_mat.t() * psi_diag_vec);
+                (1.0 + kmat_eta_terms.eta) * (d_kern_diag_d_hp_kern_extra_nrow_nextra_mat.t() * psi_diag_vec);
 
     mll_hp_grad_out.d_mll_d_hp_gamma_vec *= hp_sig2_k;
     mll_hp_grad_out.d_mll_d_hp_kern_extra_vec *= hp_sig2_k;
@@ -141,7 +152,7 @@ inline MllHpGrad calc_mll_hp_grad(
         const bool has_noise_in_K_corr,
         const double hp_sig2_k,
         const SymmetrySpec& symmetry_spec,
-        const arma::vec& kern_common_rdot_mirror_packed_vec) {
+        const arma::vec& kern_common_mirror_packed_vec) {
     MllHpGrad mll_hp_grad;
     const arma::vec psi_diag_vec = calc_psi_diag_vec(lin_sol_sigma_residual_vec, Sigma_inv_mat_lower);
     const double trace_psi = arma::accu(psi_diag_vec);
@@ -150,27 +161,22 @@ inline MllHpGrad calc_mll_hp_grad(
             ? trace_psi
             : arma::dot(psi_diag_vec, kmat_eta_terms.precon_scales.M_diag_vec);
     GPFLASH_STAGE_MARK(sigma_inv_s);
-    if (has_noise_in_K_corr || hp_grad_inputs.has_f_grad) {
+    if (has_noise_in_K_corr || hp_grad_inputs.kern_mat_row_layout.has_f_grad()) {
         // Sigma holds (1 + eta) V, each noise variance covers its own rows, and eta moves with every variance.
-        const int n_dim = static_cast<int>(hp_grad_inputs.hp_gamma_vec.n_elem);
         const double noise_scale = 1.0 + kmat_eta_terms.eta;
         const arma::vec scaled_noise_var_vec = noise_scale * noise_var_vec;
         const EtaTermVarianceGrad eta_term_variance_grad = calc_eta_term_variance_grad(
-                kmat_eta_terms,
-                noise_var_vec,
-                hp_sig2_k,
-                calc_n_row_per_point(n_dim, hp_grad_inputs.has_f_grad),
-                trace_psi_w);
+                kmat_eta_terms, noise_var_vec, hp_sig2_k, hp_grad_inputs.kern_mat_row_layout, trace_psi_w);
         PsiDiagRowSums psi_diag_row_sums;
-        if (hp_grad_inputs.has_f_grad) {
-            psi_diag_row_sums = calc_psi_diag_row_sums(psi_diag_vec, n_dim);
+        if (hp_grad_inputs.kern_mat_row_layout.has_f_grad()) {
+            psi_diag_row_sums = calc_psi_diag_row_sums(psi_diag_vec, hp_grad_inputs.kern_mat_row_layout);
         } else {
             psi_diag_row_sums.f_val_row_sum = trace_psi;
         }
         mll_hp_grad.d_mll_d_hp_sig2_f_val =
                 noise_scale * psi_diag_row_sums.f_val_row_sum + eta_term_variance_grad.d_mll_d_hp_sig2_f_val;
         mll_hp_grad.d_mll_d_hp_sig2_f_grad =
-                noise_scale * psi_diag_row_sums.f_grad_row_sum + eta_term_variance_grad.d_mll_d_hp_sig2_f_grad;
+                noise_scale * psi_diag_row_sums.f_der_row_sum + eta_term_variance_grad.d_mll_d_hp_sig2_f_grad;
         mll_hp_grad.d_mll_d_hp_sig2_k =
                 calc_d_mll_d_hp_sig2_k(trace_psi_sigma, psi_diag_vec, scaled_noise_var_vec, hp_sig2_k)
                 + eta_term_variance_grad.d_mll_d_hp_sig2_k;
@@ -189,7 +195,7 @@ inline MllHpGrad calc_mll_hp_grad(
             trace_psi_w,
             hp_sig2_k,
             symmetry_spec,
-            kern_common_rdot_mirror_packed_vec,
+            kern_common_mirror_packed_vec,
             mll_hp_grad);
     GPFLASH_STAGE_MARK(grad_s);
 

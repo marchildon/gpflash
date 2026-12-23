@@ -172,7 +172,7 @@ arma::mat build_kmat_lower(const gpflash::kernel::KernelBase& kern_fun, const ar
             gpflash::ModelOptions().cond_max,
             gpflash::EigMaxUbMethod::Gershgorin,
             /*n_post_cond_obs_max=*/0,
-            /*has_f_grad=*/false,
+            gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false),
             /*eval_grad=*/false,
             /*kern_diag_noise_vec=*/arma::vec());
     return arma::trimatl(kern_assembly.Buffer_mat);
@@ -237,8 +237,8 @@ double calc_posterior_diff(const gpflash::PosteriorResult& a_result, const gpfla
 
 gpflash::PosteriorOptions all_posterior_fields() {
     gpflash::PosteriorOptions post_opts;
-    post_opts.return_mean_gradient = true;
-    post_opts.return_var_gradient = true;
+    post_opts.return_mean_grad = true;
+    post_opts.return_var_grad = true;
     return post_opts;
 }
 

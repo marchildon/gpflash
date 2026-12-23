@@ -29,9 +29,9 @@ def to_group_cube(X_post_mat):
     return np.asfortranarray(X_post_mat.T.reshape(N_DIM, N_JOINT, N_GROUP, order="F"))
 
 
-def make_joint_post_opts(keep_gradient_data=True, add_cov_nugget=True):
+def make_joint_post_opts(keep_grad_data=True, add_cov_nugget=True):
     joint_post_opts = gpflash.JointPosteriorOptions()
-    joint_post_opts.keep_gradient_data = keep_gradient_data
+    joint_post_opts.keep_grad_data = keep_grad_data
     joint_post_opts.add_cov_nugget = add_cov_nugget
     return joint_post_opts
 
@@ -60,7 +60,7 @@ def test_shapes_and_agreement_with_predict(gp, X_post_mat):
 
 def test_grad_reduces_to_predict_gradients(gp, X_post_mat):
     joint_post_eval = gp.posterior().eval_joint_post(to_group_cube(X_post_mat), EXACT_OPTS)
-    prediction = gp.predict(X_post_mat, return_mean_gradient=True, return_var_gradient=True)
+    prediction = gp.predict(X_post_mat, return_mean_grad=True, return_var_grad=True)
     zeros_cube = np.zeros((N_JOINT, N_JOINT, N_GROUP))
     identity_cube = np.repeat(np.eye(N_JOINT)[:, :, None], N_GROUP, axis=2)
     d_mean_cube = joint_post_eval.calc_d_obj_d_x_post(
@@ -141,9 +141,9 @@ def test_refusals(gp, X_post_mat, tmp_path):
     posterior = gp.posterior()
     with pytest.raises(ValueError, match="2-D"):
         posterior.eval_joint_post(X_post_mat.T.ravel())
-    with pytest.raises(gpflash.InvalidInputError, match="keep_gradient_data"):
+    with pytest.raises(gpflash.InvalidInputError, match="keep_grad_data"):
         posterior.eval_joint_post(
-            to_group_cube(X_post_mat), make_joint_post_opts(keep_gradient_data=False)
+            to_group_cube(X_post_mat), make_joint_post_opts(keep_grad_data=False)
         ).calc_d_obj_d_x_post(np.ones((N_JOINT, N_GROUP)), np.zeros((N_JOINT, N_JOINT, N_GROUP)))
     with pytest.raises(ValueError, match="3-D"):
         posterior.eval_joint_post(to_group_cube(X_post_mat)).calc_d_obj_d_x_post(

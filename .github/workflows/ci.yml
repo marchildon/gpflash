@@ -3,6 +3,7 @@
 # - Linux (GCC): every C++ test, with the clang-format and ruff checks and the MPI test.
 # - Linux (GCC), reduced: the same without the posterior cache or HDF5, with Armadillo's bounds checks, and with one
 #   version of each SIMD loop.
+# - Linux (GCC), sanitizers: the same without the MPI test, stopping at a memory error or undefined behavior.
 # - macOS (Apple clang): the C++ tests, without the MPI test or the clang-format check.
 # - Python with BoTorch, Ax and scikit-learn (Linux): the package built from source with the botorch, ax and sklearn
 #   extras and scikit-optimize, so the tests of gpflash.torch, the BoTorch models, Ax, gpflash.sklearn and its use by
@@ -32,6 +33,9 @@ jobs:
           - name: Linux (GCC), reduced
             os: ubuntu-24.04
             cmake_args: -DGPFLASH_USE_HDF5=OFF -DGPFLASH_ARMA_NO_DEBUG=OFF -DCMAKE_CXX_FLAGS=-DGPFLASH_NO_SIMD_CLONES
+          - name: Linux (GCC), sanitizers
+            os: ubuntu-24.04
+            cmake_args: -DGPFLASH_SANITIZE=ON -DGPFLASH_BUILD_MPI_TEST=OFF
           - name: macOS (Apple clang)
             os: macos-15
             cmake_args: ""
@@ -71,6 +75,14 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+      # Each case once: that the benchmark builds and runs, not its times, which a shared runner cannot measure.
+      - name: Benchmark program
+        run: |
+          cmake -S benchmarks -B build_bench ${{ runner.os == 'macOS' && '-DOpenMP_ROOT="$(brew --prefix libomp)"' || '' }}
+          cmake --build build_bench
+          build_bench/gpflash_benchmark --once > bench.txt
+          python3 benchmarks/compare_benchmarks.py bench.txt bench.txt
 
   python_botorch:
     name: Python with BoTorch, Ax and scikit-learn (Linux)

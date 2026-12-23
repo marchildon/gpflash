@@ -27,7 +27,7 @@ struct PreconScales {
 // Postcondition.
 inline void check_precon_scales(const PreconScales& precon_scales, const char* caller) {
     // Diagonals of a positive-definite matrix and their square roots, so strictly positive where present. POSITIVE_MIN
-    // does not apply: a gradient row's gamma_d^2 can sit far below it. Empty passes.
+    // does not apply: a derivative row's gamma_d^2 can sit far below it. Empty passes.
     const auto check_scale_vec = [caller](const arma::vec& scale_vec, const char* field_name) {
         check_all_finite_vals(scale_vec, field_name, caller);
         if (arma::any(scale_vec <= 0.0))

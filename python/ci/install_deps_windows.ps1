@@ -66,7 +66,9 @@ function Build-Source($Name, $SourceDir, $CmakeArgs) {
 # threads rather than OpenMP, which with clang-cl would mean a second OpenMP runtime beside the module's vcomp140.
 $OpenBlasDir = Get-Source "openblas" "https://github.com/OpenMathLib/OpenBLAS/releases/download/v$OpenBlasVersion/OpenBLAS-$OpenBlasVersion.tar.gz" $OpenBlasSha256 "OpenBLAS-$OpenBlasVersion"
 # Upstream fixes made after 0.3.34, without which DGEMM overflows a kernel's stack buffer on AVX-512 CPUs (AMD Zen 4
-# and 5, Intel Ice Lake) and crashes; each file names its pull request.
+# and 5, Intel Ice Lake) and crashes; each file names its pull request. The ceiling hides a git repository around the
+# sources, inside which git apply would skip every file and still succeed.
+$env:GIT_CEILING_DIRECTORIES = Split-Path -Parent $OpenBlasDir
 foreach ($Patch in Get-ChildItem (Join-Path $PSScriptRoot "openblas_patches") -Filter *.diff | Sort-Object Name) {
     git -C $OpenBlasDir apply $Patch.FullName
     if ($LASTEXITCODE -ne 0) { throw "OpenBLAS patch $($Patch.Name) failed" }

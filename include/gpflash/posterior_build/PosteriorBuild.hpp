@@ -63,15 +63,10 @@ inline void check_posterior_inputs(
     check_hp_val(hp_val_struct, n_dim, kern_fun.n_hp_kern_extra(n_dim), caller);
     check_model_options(model_opts, caller);
     check_posterior_build_options(post_build_opts, caller);
-    // A gradient-enhanced posterior cannot be conditioned, so room for observations would be memory never used.
-    if (has_f_grad_train(train_data) && post_build_opts.n_post_cond_obs_max > 0)
-        throw ErrorInvalidInput(
-                error_prefix(caller, "PosteriorBuildOptions::n_post_cond_obs_max")
-                + " is positive, but the training data has gradients, and conditioning a gradient-enhanced posterior is "
-                  "not supported; leave it 0.");
     check_symmetry_applies(
             model_opts.symmetry_spec,
             train_data.X_ndim_ntrain_mat,
+            make_kern_mat_row_layout(train_data),
             kern_fun.is_symmetrizable(),
             kern_fun.kernel_name(),
             caller);
@@ -89,24 +84,28 @@ inline cache::PosteriorContents build_posterior_precompute(
         const ModelOptions& model_opts,
         const PosteriorBuildOptions& post_build_opts = PosteriorBuildOptions()) {
     // Step 1: validated before the kernel assembly.
-    const int n_dim = static_cast<int>(train_data.X_ndim_ntrain_mat.n_rows);
     check_posterior_inputs(
             kern_fun, train_data, hp_val_struct, model_opts, post_build_opts, "build_posterior_precompute");
     const double sig2_f_val = select_sig2_f_val(train_data, hp_val_struct.hp_sig2_f_val, "build_posterior_precompute");
     const double sig2_f_grad =
             select_sig2_f_grad(train_data, hp_val_struct.hp_sig2_f_grad, "build_posterior_precompute");
-    // The counts and has_f_grad, the kernel's center, the mean model and its training basis.
+    // The row layout, the kernel's center, the mean model and its training basis.
     MllTrainInputs mll_train_inputs =
             build_mll_train_inputs(kern_fun, train_data, model_opts, "build_posterior_precompute");
+    const KernMatRowLayout& kern_mat_row_layout = mll_train_inputs.kern_mat_row_layout;
+    const ScopedThreadLimit thread_limit(calc_n_thread_train(kern_mat_row_layout.n_row()));
 
     const arma::vec noise_var_vec = calc_noise_var_vec(train_data, sig2_f_val, sig2_f_grad);
     const arma::vec kern_diag_noise_vec = calc_model_kern_diag_noise_vec(
-            kern_fun, model_opts.symmetry_spec, mll_train_inputs.has_f_grad, noise_var_vec, hp_val_struct.hp_sig2_k);
+            kern_fun,
+            model_opts.symmetry_spec,
+            kern_mat_row_layout.has_f_grad(),
+            noise_var_vec,
+            hp_val_struct.hp_sig2_k);
 
     // The buffer the factor ends in, with n_post_cond_obs_max rows of room. K_corr is built and factorized in its
     // leading entries, so the build never holds a second n_row^2 buffer.
-    const arma::uword n_row = static_cast<arma::uword>(
-            calc_n_row(static_cast<int>(train_data.X_ndim_ntrain_mat.n_cols), n_dim, mll_train_inputs.has_f_grad));
+    const arma::uword n_row = static_cast<arma::uword>(kern_mat_row_layout.n_row());
     const arma::uword n_capacity = n_row + static_cast<arma::uword>(post_build_opts.n_post_cond_obs_max);
     if (n_capacity > static_cast<arma::uword>(std::numeric_limits<arma::blas_int>::max()))
         throw ErrorInvalidInput(
@@ -115,12 +114,10 @@ inline cache::PosteriorContents build_posterior_precompute(
                 + " gives a factor beyond the largest order BLAS can index.");
     arma::mat L_Sigma_buffer_mat(n_capacity, n_capacity, arma::fill::none);
 
-    // Step 2: Ydot, K_corr and the conditioning data. eval_grad is false: a posterior never differentiates by a
-    // hyperparameter, so neither the c^(rdot) factors nor the eta active row is kept.
-    // An odd model's training point where it is zero by construction at these hyperparameters, refused as an input by
-    // the test conditioning applies to an observation, before the assembly would fail on it. The data screen above
-    // refuses only a point exactly on the plane.
-    if (model_opts.symmetry_spec.is_odd_symmetry()) {
+    // A training point whose rows of K vanish by construction at these hyperparameters, refused as an input by the test
+    // conditioning applies to an observation, before the assembly would fail on it. The data screen above refuses only
+    // a point exactly on the plane.
+    if (calc_n_point_off_mirror_plane(model_opts.symmetry_spec, kern_mat_row_layout) > 0) {
         const arma::mat Ydot_nfeature_ntrain_mat = kern_fun.calc_scaled_feature_points_mat(
                 train_data.X_ndim_ntrain_mat,
                 mll_train_inputs.x_center_vec,
@@ -131,14 +128,17 @@ inline cache::PosteriorContents build_posterior_precompute(
                 Ydot_nfeature_ntrain_mat,
                 arma::sum(arma::square(Ydot_nfeature_ntrain_mat), 0).t(),
                 model_opts.symmetry_spec,
+                kern_mat_row_layout,
                 calc_hp_kern_extra_ptr(hp_val_struct.hp_kern_extra_vec));
         if (i_on_plane >= 0)
             throw ErrorInvalidInput(
-                    error_prefix("build_posterior_precompute", "TrainingData::X_ndim_ntrain_mat") + " has training point "
-                    + std::to_string(i_on_plane)
-                    + " on the mirror plane of an odd symmetry model at these hyperparameters, where the model is zero "
-                      "by construction. Drop the point.");
+                    error_prefix("build_posterior_precompute", "TrainingData::X_ndim_ntrain_mat")
+                    + " has training point " + std::to_string(i_on_plane) + " on the mirror plane of an "
+                    + make_mirror_plane_reason(model_opts.symmetry_spec, " at these hyperparameters"));
     }
+
+    // Step 2: Ydot, K_corr and the conditioning data. eval_grad is false: a posterior never differentiates by a
+    // hyperparameter, so neither the c^(rdot) factors nor the eta active row is kept.
     KernelAssembly kern_assembly = build_kern_assembly(
             kern_fun,
             train_data.X_ndim_ntrain_mat,
@@ -149,7 +149,7 @@ inline cache::PosteriorContents build_posterior_precompute(
             model_opts.cond_max,
             model_opts.kmat_eig_max_ub_method,
             post_build_opts.n_post_cond_obs_max,
-            mll_train_inputs.has_f_grad,
+            kern_mat_row_layout,
             /*eval_grad=*/false,
             kern_diag_noise_vec,
             L_Sigma_buffer_mat.memptr());
@@ -158,9 +158,10 @@ inline cache::PosteriorContents build_posterior_precompute(
     // Step 3: everything a query reads back that the factorization below does not produce. Ydot and its norms move
     // out of the assembly, which is done with them, and the precompute owns both from here.
     PosteriorPrecompute post_precompute;
-    post_precompute.n_train = static_cast<int>(train_data.X_ndim_ntrain_mat.n_cols);
-    post_precompute.has_f_grad = mll_train_inputs.has_f_grad;
-    post_precompute.n_dim = n_dim;
+    post_precompute.n_train = kern_mat_row_layout.n_train;
+    post_precompute.n_dim = kern_mat_row_layout.n_dim;
+    post_precompute.n_train_w_der = kern_mat_row_layout.n_train_w_der;
+    post_precompute.n_dim_w_der = kern_mat_row_layout.n_dim_w_der;
     post_precompute.hp_sig2_k = hp_val_struct.hp_sig2_k;
     // The center and hyperparameters a query needs to map its own point the same way.
     post_precompute.x_center_vec = std::move(mll_train_inputs.x_center_vec);
@@ -208,6 +209,7 @@ inline cache::PosteriorContents build_posterior_precompute(
     post_model_info.sig2_f_val = sig2_f_val;
     post_model_info.sig2_f_val_vec = train_data.sig2_f_val_vec;
     post_model_info.sig2_f_grad = sig2_f_grad;
+    post_model_info.sig2_f_grad_vec = train_data.sig2_f_grad_vec;
     post_model_info.is_sig2_f_val_estimated = train_data.sig2_f_val_vec.is_empty() && train_data.sig2_f_val < 0.0;
     post_model_info.is_sig2_f_grad_estimated = has_f_grad_train(train_data) && train_data.sig2_f_grad < 0.0;
     post_model_info.cond_max = model_opts.cond_max;
@@ -245,7 +247,7 @@ inline cache::PosteriorContents build_posterior_precompute(
         view_leading_entries(L_Sigma_buffer_mat, n_row) = L_Sigma_mat_lower;
     post_precompute.L_Sigma_factor = make_reserved_chol_factor_in_buffer(std::move(L_Sigma_buffer_mat), n_row);
     // Last, since the gradient-enhanced mean's operands read that solve.
-    fill_derived_fields(post_precompute);
+    fill_derived_fields(kern_fun, post_precompute);
 
     cache::PosteriorContents post_contents{std::move(post_precompute), std::move(post_model_info)};
     GPFLASH_CHECK(cache::check_posterior_contents(kern_fun, post_contents, "build_posterior_precompute"));

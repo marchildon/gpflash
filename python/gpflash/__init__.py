@@ -17,6 +17,7 @@ and write HDF5, which is not built thread-safe, so GpFlash runs them one at a ti
 first, even on another file.
 """
 
+from ._config import get_config, show_config
 from ._core import (
     COND_MAX_DEFAULT,
     COND_MAX_LIMIT,
@@ -25,6 +26,7 @@ from ._core import (
     CacheInfo,
     EigMaxUbMethod,
     EtaResult,
+    FileAccessError,
     GpPosterior,
     HpAtBound,
     HpPrior,
@@ -64,6 +66,7 @@ from ._core import (
     calc_default_cache_path,
     eval_mll,
     fit_and_make_posterior,
+    get_num_threads,
     kernel_name,
     load_posterior,
     load_posterior_verified,
@@ -78,6 +81,7 @@ from ._core import (
     print_multistart_report,
     save_multistart_report,
     select_hp_with_max_mll,
+    set_num_threads,
     to_multistart_report_string,
 )
 from ._gp import GaussianProcess, PosteriorPrediction, SamplePathPrediction, SamplePaths
@@ -90,6 +94,7 @@ __all__ = [
     "CacheInfo",
     "EigMaxUbMethod",
     "EtaResult",
+    "FileAccessError",
     "GaussianProcess",
     "GpPosterior",
     "HpAtBound",
@@ -133,6 +138,8 @@ __all__ = [
     "calc_default_cache_path",
     "eval_mll",
     "fit_and_make_posterior",
+    "get_config",
+    "get_num_threads",
     "kernel_name",
     "load_posterior",
     "load_posterior_verified",
@@ -147,5 +154,7 @@ __all__ = [
     "print_multistart_report",
     "save_multistart_report",
     "select_hp_with_max_mll",
+    "set_num_threads",
+    "show_config",
     "to_multistart_report_string",
 ]

@@ -140,18 +140,18 @@ arma::cube draw_points_cube(std::mt19937_64& rng, const arma::uword n_joint, con
     return X_ndim_njoint_ngroup_cube;
 }
 
-gpflash::PosteriorOptions make_post_opts(const bool include_mean_model_var, const bool return_var_gradient = false) {
+gpflash::PosteriorOptions make_post_opts(const bool include_mean_model_var, const bool return_var_grad = false) {
     gpflash::PosteriorOptions post_opts;
     post_opts.include_mean_model_var = include_mean_model_var;
-    post_opts.return_var_gradient = return_var_gradient;
+    post_opts.return_var_grad = return_var_grad;
     return post_opts;
 }
 
 gpflash::JointPosteriorOptions make_joint_post_opts(
-        const bool include_mean_model_var, const bool keep_gradient_data, const bool add_cov_nugget) {
+        const bool include_mean_model_var, const bool keep_grad_data, const bool add_cov_nugget) {
     gpflash::JointPosteriorOptions joint_post_opts;
     joint_post_opts.include_mean_model_var = include_mean_model_var;
-    joint_post_opts.keep_gradient_data = keep_gradient_data;
+    joint_post_opts.keep_grad_data = keep_grad_data;
     joint_post_opts.add_cov_nugget = add_cov_nugget;
     return joint_post_opts;
 }
@@ -288,7 +288,7 @@ bool test_off_by_default() {
     const arma::mat X_ndim_npost_mat = draw_points_mat(rng, 5);
 
     gpflash::PosteriorOptions default_opts;
-    default_opts.return_var_gradient = true;
+    default_opts.return_var_grad = true;
     const gpflash::PosteriorResult default_result = posterior.eval(X_ndim_npost_mat, default_opts);
     const gpflash::PosteriorResult off_result = posterior.eval(X_ndim_npost_mat, make_post_opts(false, true));
     const bool is_off_default = !gpflash::PosteriorOptions().include_mean_model_var

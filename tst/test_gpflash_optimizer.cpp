@@ -440,7 +440,7 @@ static bool run_constant_f_val_train_case() {
 
 // A noise-free fit, where eta is the only regularization, so Sigma_mat^-1 ~ 1/eta and any error in the eta terms shows,
 // at a cond_max that leaves them large against the rounding.
-static bool run_exact_gradient_case() {
+static bool run_exact_grad_case() {
     std::mt19937_64 rng(101);
     const int n_dim = 3;
     const int n_train = 90;
@@ -632,8 +632,11 @@ static bool run_residual_variance_scale_case() {
         model_options.mean_model_degree_vec = {mean_model_degree};
         const int n_dim = static_cast<int>(X_ndim_ntrain_mat.n_rows);
         const mean::MeanModel mean_model = mean::make_mean_model(model_options, n_dim, "test");
-        const arma::mat Basis_ntrain_nbasis_mat =
-                mean::calc_train_basis_mat(mean_model, X_ndim_ntrain_mat, /*has_f_grad=*/false, "test");
+        const arma::mat Basis_ntrain_nbasis_mat = mean::calc_train_basis_mat(
+                mean_model,
+                X_ndim_ntrain_mat,
+                gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false),
+                "test");
         return mean::detail::calc_least_squares_residual_var(
                 Basis_ntrain_nbasis_mat, f_val_train_vec, has_mean_model_constant);
     };
@@ -901,7 +904,7 @@ static bool timed(const char* label, Function&& function) {
 int main() {
     bool ok = true;
     ok &= timed("run_unbounded_case", [] { return run_unbounded_case(); });
-    ok &= timed("run_exact_gradient_case", [] { return run_exact_gradient_case(); });
+    ok &= timed("run_exact_grad_case", [] { return run_exact_grad_case(); });
     ok &= timed("run_kept_factorization_case", [] { return run_kept_factorization_case(); });
     ok &= timed("run_constant_f_val_train_case", [] { return run_constant_f_val_train_case(); });
     ok &= timed("run_residual_variance_scale_case", [] { return run_residual_variance_scale_case(); });

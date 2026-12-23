@@ -158,8 +158,8 @@ class GpFlashRegressor(RegressorMixin, BaseEstimator):
         post_prediction = self.gp_.predict(
             X_post_mat,
             return_var=return_std,
-            return_mean_gradient=return_mean_grad,
-            return_var_gradient=return_std_grad,
+            return_mean_grad=return_mean_grad,
+            return_var_grad=return_std_grad,
         )
         mean_post_vec = post_prediction.mean_post_vec
         assert mean_post_vec is not None

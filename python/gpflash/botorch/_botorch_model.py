@@ -55,10 +55,11 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
     custom_fit; a refit starts from the current hyperparameters. GP is a base class only because the MLL requires one,
     and GPyTorchModel because BoTorch's cache_root (qLogNEI's default) supports only its subclasses.
 
-    share_common_points evaluates the leading rows every batch shares, such as qLogNEI's baseline, once, and gives
-    their gradient, summed over the batches, to the first batch's rows. That is exact when the rows are one expanded
-    tensor or need no gradient, so with a gradient only leading rows that are training points are shared. Clear it if
-    each batch's leading rows are separate tensors at training points that need their own gradients.
+    share_common_points, for speed, evaluates the leading rows every batch shares, such as qLogNEI's baseline, once, and
+    gives their gradient, summed over the batches, to the first batch's rows. That is exact when the rows are one
+    expanded tensor or need no gradient, so with a gradient only leading rows that are training points are shared, and
+    none where X is itself the tensor being optimized (a leaf). Clear it if X is computed from separate variables per
+    batch whose leading rows may all equal a training point.
 
     The arguments train_X to input_transform, the methods and the properties keep BoTorch's names, since BoTorch and Ax
     call them by name; Ax reads the arguments by inspection, so they are not keyword-only. GpFlash computes in float64
@@ -311,12 +312,16 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
         gp_posterior = self._require_gp_posterior()
         self._check_query(X, output_indices)
         self.eval()
+        # A leaf's rows are separate variables, each with a gradient of its own, so none can be shared.
+        can_share = self._share_common_points and not (X.is_leaf and X.requires_grad)
         X = self.transform_inputs(X)
         batch_shape, n_joint, n_dim = X.shape[:-2], X.shape[-2], X.shape[-1]
         if n_joint == 1:
             mvn = self._marginal_mvn(gp_posterior, X.reshape(-1, n_dim), batch_shape, observation_noise)
         else:
-            mvn = self._joint_mvn(gp_posterior, X.reshape(-1, n_joint, n_dim), batch_shape, observation_noise)
+            mvn = self._joint_mvn(
+                gp_posterior, X.reshape(-1, n_joint, n_dim), batch_shape, observation_noise, can_share
+            )
         return self._to_output_units(GPyTorchPosterior(mvn), X, posterior_transform)
 
     def forward(self, x: Tensor) -> MultivariateNormal:
@@ -363,10 +368,12 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
         X_post_tensor: Tensor,
         batch_shape: torch.Size,
         observation_noise: bool | Tensor,
+        can_share: bool,
     ) -> MultivariateNormal:
         """Several points per batch: each batch's mean vector and joint covariance."""
         n_joint = X_post_tensor.shape[-2]
-        mean_mat, cov_tensor = self._eval_joint_post(gp_posterior, X_post_tensor, self._add_cov_nugget)
+        n_shared = self._count_common_points(X_post_tensor) if can_share else 0
+        mean_mat, cov_tensor = _eval_joint_post_shared(gp_posterior, X_post_tensor, self._add_cov_nugget, n_shared)
         cov_tensor = cov_tensor.reshape(*batch_shape, n_joint, n_joint)
         noise_shape = torch.Size([*batch_shape, n_joint])
         noise_tensor = calc_observation_noise_tensor(observation_noise, self.hp_sig2_f_val, noise_shape, cov_tensor)
@@ -376,21 +383,9 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
         # to scale its Cholesky factor, and BoTorch's cached-root sampling then reads rows back through that factor.
         return MultivariateNormal(mean_mat.reshape(*batch_shape, n_joint), DenseLinearOperator(cov_tensor))
 
-    def _eval_joint_post(
-        self,
-        gp_posterior: _core.GpPosterior,
-        X_post_tensor: Tensor,
-        add_cov_nugget: bool,
-    ) -> tuple[Tensor, Tensor]:
-        """The joint posterior of (n_group, n_joint, n_dim) transformed points, the first _count_common_points rows
-        evaluated once."""
-        n_shared = self._count_common_points(X_post_tensor)
-        return _eval_joint_post_shared(gp_posterior, X_post_tensor, add_cov_nugget, n_shared)
-
     def _count_common_points(self, X_post_tensor: Tensor) -> int:
-        """How many leading rows of (n_group, n_joint, n_dim) points to share across the batches; 0 with one batch or
-        share_common_points cleared."""
-        if not self._share_common_points or X_post_tensor.shape[0] < 2:
+        """How many leading rows of (n_group, n_joint, n_dim) points to share across the batches; 0 with one batch."""
+        if X_post_tensor.shape[0] < 2:
             return 0
         is_common_vec = (X_post_tensor == X_post_tensor[:1]).all(dim=-1).all(dim=0)  # (n_joint)
         n_common = int(torch.cumprod(is_common_vec.to(torch.int64), dim=0).sum())

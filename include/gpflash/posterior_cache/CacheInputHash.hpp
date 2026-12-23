@@ -137,10 +137,24 @@ inline arma::u64 calc_posterior_input_hash(
     // The gradients of the target function and their noise, folded in only where there are any, so a gradient-free
     // model's hash is unchanged and its existing files still verify.
     if (has_f_grad_train(train_data)) {
-        const arma::mat& f_grad_train_ndim_ntrain_mat = train_data.f_grad_train_ndim_ntrain_mat;
+        const arma::mat& f_grad_train_ndimwder_ntrainwder_mat = train_data.f_grad_train_ndimwder_ntrainwder_mat;
         hash_val = detail::fnv1a_bytes(
-                f_grad_train_ndim_ntrain_mat.memptr(), f_grad_train_ndim_ntrain_mat.n_elem * sizeof(double), hash_val);
+                f_grad_train_ndimwder_ntrainwder_mat.memptr(),
+                f_grad_train_ndimwder_ntrainwder_mat.n_elem * sizeof(double),
+                hash_val);
+        // The counts in force, only where some derivative is missing, so 0 and the largest count hash alike and the
+        // files of format 1.2 still verify.
+        const KernMatRowLayout kern_mat_row_layout = gpflash::detail::make_kern_mat_row_layout(train_data);
+        if (!kern_mat_row_layout.has_every_der()) {
+            const arma::u64 n_train_w_der = static_cast<arma::u64>(kern_mat_row_layout.n_train_w_der);
+            const arma::u64 n_dim_w_der = static_cast<arma::u64>(kern_mat_row_layout.n_dim_w_der);
+            hash_val = detail::fnv1a_bytes(&n_train_w_der, sizeof(n_train_w_der), hash_val);
+            hash_val = detail::fnv1a_bytes(&n_dim_w_der, sizeof(n_dim_w_der), hash_val);
+        }
         hash_val = detail::fnv1a_bytes(&sig2_f_grad, sizeof(sig2_f_grad), hash_val);
+        // Empty, and so without effect, unless the noise was given per input.
+        hash_val = detail::fnv1a_bytes(
+                train_data.sig2_f_grad_vec.memptr(), train_data.sig2_f_grad_vec.n_elem * sizeof(double), hash_val);
     }
     // The nugget's margin, which moves eta, folded in only where it is set, for the same reason.
     if (n_post_cond_obs_max > 0) {

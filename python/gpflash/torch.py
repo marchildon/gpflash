@@ -118,7 +118,7 @@ def eval_mll(
     _check_hp_tensor(hp_gamma_vec, 1, "hp_gamma_vec")
     _check_hp_tensor(hp_sig2_k, 0, "hp_sig2_k")
     is_sig2_f_val_estimated = train_data.sig2_f_val < 0.0 and len(train_data.sig2_f_val_vec) == 0
-    is_sig2_f_grad_estimated = train_data.sig2_f_grad < 0.0 and train_data.f_grad_train_ndim_ntrain_mat.size > 0
+    is_sig2_f_grad_estimated = train_data.sig2_f_grad < 0.0 and train_data.f_grad_train_ndimwder_ntrainwder_mat.size > 0
     for hp_tensor, is_estimated, name in (
         (hp_sig2_f_val, is_sig2_f_val_estimated, "hp_sig2_f_val"),
         (hp_sig2_f_grad, is_sig2_f_grad_estimated, "hp_sig2_f_grad"),
@@ -199,8 +199,8 @@ class _MarginalPosterior(torch.autograd.Function):
         post_opts = _core.PosteriorOptions()
         post_opts.return_var = return_var
         post_opts.include_mean_model_var = include_mean_model_var
-        post_opts.return_mean_gradient = needs_grad
-        post_opts.return_var_gradient = needs_grad and return_var
+        post_opts.return_mean_grad = needs_grad
+        post_opts.return_var_grad = needs_grad and return_var
         # The transpose of a C-ordered array is column-major, so the points reach GpFlash without a copy.
         X_post_points_mat = X_post_mat.detach().cpu().contiguous().numpy()
         posterior_result = gp_posterior.eval(X_post_points_mat.T, post_opts)
@@ -269,7 +269,7 @@ class _JointPosterior(torch.autograd.Function):
         needs_grad: bool,
     ) -> tuple[Tensor, Tensor]:
         joint_post_opts = _core.JointPosteriorOptions()
-        joint_post_opts.keep_gradient_data = needs_grad
+        joint_post_opts.keep_grad_data = needs_grad
         joint_post_opts.add_cov_nugget = add_cov_nugget
         joint_post_opts.include_mean_model_var = include_mean_model_var
         # A C-ordered (n_group, n_joint, n_dim) array's transpose is the (n_dim, n_joint, n_group) column-major cube
@@ -335,7 +335,7 @@ class _JointPosteriorBlocks(torch.autograd.Function):
         needs_grad: bool,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         joint_post_opts = _core.JointPosteriorOptions()
-        joint_post_opts.keep_gradient_data = needs_grad
+        joint_post_opts.keep_grad_data = needs_grad
         joint_post_opts.add_cov_nugget = add_cov_nugget
         joint_post_opts.include_mean_model_var = include_mean_model_var
         joint_post_opts.return_cov_blocks = True
@@ -419,7 +419,7 @@ class _MarginalLogLikelihood(torch.autograd.Function):
             hp_val_struct.hp_sig2_f_val = hp_sig2_f_val.item()
         if hp_sig2_f_grad is not None:
             hp_val_struct.hp_sig2_f_grad = hp_sig2_f_grad.item()
-        mll_result = _core.eval_mll(train_data, hp_val_struct, model_opts, return_mll_gradient=needs_grad)
+        mll_result = _core.eval_mll(train_data, hp_val_struct, model_opts, return_mll_grad=needs_grad)
         if needs_grad:
             ctx.mll_hp_grad_struct = mll_result.mll_hp_grad_struct
             # Each gradient goes to its own input's dtype and device.

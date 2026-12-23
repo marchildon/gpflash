@@ -42,6 +42,7 @@ inline void check_eval_mll_inputs(
     check_symmetry_applies(
             model_opts.symmetry_spec,
             train_data.X_ndim_ntrain_mat,
+            make_kern_mat_row_layout(train_data),
             kern_fun.is_symmetrizable(),
             kern_fun.kernel_name(),
             "eval_mll");
@@ -71,7 +72,7 @@ inline MllResult eval_mll(
 
     check_eval_mll_inputs(kern_fun, train_data, hp_val_struct, model_opts, eval_variances);
 
-    // The counts and has_f_grad, the kernel's center, the mean model and its basis at the training points.
+    // The row layout, the kernel's center, the mean model and its basis at the training points.
     const MllTrainInputs mll_train_inputs = build_mll_train_inputs(kern_fun, train_data, model_opts, "eval_mll");
 
     return eval_mll_inputs_unchecked(
@@ -83,7 +84,7 @@ inline MllResult eval_mll(
 // ── Public interface: the named-hyperparameter entry point ───────────────────
 // The hyperparameters arrive named and reach the kernel as its two blocks.
 //
-// return_mll_gradient is an argument and not a model_opts field: it says what is asked of the model, not which
+// return_mll_grad is an argument and not a model_opts field: it says what is asked of the model, not which
 // model it is. False leaves MllResult::mll_hp_grad_struct unset and never forms Sigma^-1.
 //
 // On noise-free data hp_sig2_k has a closed form, which is used unless hold_hp_sig2_k is set; then hp_val_struct's
@@ -93,14 +94,14 @@ inline MllResult eval_mll(
         const TrainingData& train_data,
         const HpVal& hp_val_struct,
         const ModelOptions& model_opts,
-        const bool return_mll_gradient = false,
+        const bool return_mll_grad = false,
         const bool hold_hp_sig2_k = false) {
     return detail::eval_mll(
             kernel::kernel_by_id(model_opts.kernel_id),
             train_data,
             hp_val_struct,
             model_opts,
-            return_mll_gradient,
+            return_mll_grad,
             hold_hp_sig2_k);
 }
 

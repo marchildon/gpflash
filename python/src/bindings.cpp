@@ -20,6 +20,7 @@
 #include <pybind11/pybind11.h>
 
 #include <algorithm>     // std::copy
+#include <atomic>        // std::atomic
 #include <cmath>         // std::floor
 #include <cstdint>       // std::int64_t
 #include <mutex>         // std::unique_lock
@@ -27,8 +28,13 @@
 #include <string>
 #include <type_traits>  // std::decay_t
 
+#if !defined(_WIN32)
+#include <dlfcn.h>  // dlsym
+#endif
+
 #include "gpflash/Version.hpp"
 #include "gpflash/core/Errors.hpp"
+#include "gpflash/core/Platform.hpp"
 #include "gpflash/kernels/KernelDispatch.hpp"
 #include "gpflash/optimization/HpOptimizer.hpp"
 #include "gpflash/optimization/MultistartReport.hpp"
@@ -42,6 +48,100 @@
 namespace py = pybind11;
 
 namespace {
+
+// ── Threads ──────────────────────────────────────────────────────────────────
+
+// What set_num_threads set, for every computation; 0 for OpenMP's own count, which OMP_NUM_THREADS sets.
+std::atomic<int> n_thread_set{0};
+
+int get_n_thread() {
+    const int n_thread = n_thread_set.load();
+    return n_thread > 0 ? n_thread : GPFLASH_OMP_MAX_THREADS();
+}
+
+// Held while a computation runs: releases the GIL and applies set_num_threads. OpenMP keeps one count per calling
+// thread, so it is set for each call, and restored after, as another library may share the runtime.
+class ComputeScope {
+   public:
+    ComputeScope() {
+#if defined(_OPENMP)
+        const int n_thread = n_thread_set.load();
+        if (n_thread == 0) return;
+        n_thread_restore_ = omp_get_max_threads();
+        omp_set_num_threads(n_thread);
+#endif
+    }
+    ~ComputeScope() {
+#if defined(_OPENMP)
+        if (n_thread_restore_ > 0) omp_set_num_threads(n_thread_restore_);
+#endif
+    }
+    ComputeScope(const ComputeScope&) = delete;
+    ComputeScope& operator=(const ComputeScope&) = delete;
+
+   private:
+    py::gil_scoped_release release_gil_;
+    int n_thread_restore_ = 0;  // 0: nothing to restore
+};
+
+// ── The build, for show_config ───────────────────────────────────────────────
+
+std::string describe_compiler() {
+#if defined(__clang__)
+    return "clang " __clang_version__;
+#elif defined(__GNUC__)
+    return "GCC " __VERSION__;
+#elif defined(_MSC_VER)
+    return "MSVC " GPFLASH_STR(_MSC_VER);
+#else
+    return "unknown";
+#endif
+}
+
+// What the BLAS loaded beside this module says of itself, for the two that say it through a function; else empty.
+std::string describe_loaded_blas() {
+#if !defined(_WIN32)
+    using GetText = const char* (*)();
+    for (const char* function_name : {"openblas_get_config", "bli_info_get_version_str"}) {
+        // POSIX makes this cast from an object to a function pointer valid.
+        const GetText get_text = reinterpret_cast<GetText>(dlsym(RTLD_DEFAULT, function_name));
+        if (get_text == nullptr) continue;
+        const std::string prefix = std::string(function_name) == "bli_info_get_version_str" ? "BLIS " : "";
+        return prefix + get_text();
+    }
+#endif
+    return "";
+}
+
+// The vector instructions the kernel loops use: chosen when the module loads where GPFLASH_SIMD_CLONES builds several
+// versions, else fixed by the compiler's target.
+std::string describe_simd() {
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12 && defined(__x86_64__) && defined(__GLIBC__) \
+        && !defined(GPFLASH_NO_SIMD_CLONES)
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("x86-64-v4")) return "AVX-512, chosen at load";
+    if (__builtin_cpu_supports("x86-64-v3")) return "AVX2, chosen at load";
+    return "SSE2, chosen at load";
+#elif defined(__AVX512F__)
+    return "AVX-512, fixed";
+#elif defined(__AVX2__)
+    return "AVX2, fixed";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    return "NEON, fixed";
+#else
+    return "SSE2, fixed";
+#endif
+}
+
+py::dict make_build_info() {
+    py::dict build_info;
+    build_info["compiler"] = describe_compiler();
+    build_info["simd"] = describe_simd();
+    build_info["blas_vendor"] = GPFLASH_PYTHON_BLA_VENDOR;
+    build_info["blas_loaded"] = describe_loaded_blas();
+    build_info["limits_threads"] = GPFLASH_LIMIT_THREADS != 0;
+    return build_info;
+}
 
 using F64ArrayC = py::array_t<double, py::array::c_style | py::array::forcecast>;
 using F64ArrayF = py::array_t<double, py::array::f_style | py::array::forcecast>;
@@ -217,7 +317,7 @@ auto copy_getter(Member Parent::*member) {
 // f() without the GIL, under the shared lock.
 template <class F>
 auto with_posterior_read(F&& f) -> decltype(f()) {
-    const py::gil_scoped_release release_gil;
+    const ComputeScope compute_scope;
     { const std::lock_guard<std::mutex> wait_for_writer(posterior_writer_priority_mutex); }
     const PosteriorReadLock read_lock(posterior_mutex);  // destroyed first, before the GIL returns
     return f();
@@ -374,6 +474,18 @@ gpflash::JointPosteriorGrad calc_joint_post_d_obj_d_x_post_blocks(
     });
 }
 
+// ── The noise fields in a repr: the one variance, or that a vector gives them ────────────────────────────────────────
+
+std::string to_f_val_noise_repr(const double sig2_f_val, const arma::vec& sig2_f_val_vec) {
+    if (!sig2_f_val_vec.is_empty()) return "sig2_f_val_vec=(n_train)";
+    return py::cast<std::string>(py::str("sig2_f_val={}").format(sig2_f_val));
+}
+
+std::string to_f_grad_noise_repr(const double sig2_f_grad, const arma::vec& sig2_f_grad_vec) {
+    if (!sig2_f_grad_vec.is_empty()) return "sig2_f_grad_vec=(n_dim_w_der)";
+    return py::cast<std::string>(py::str("sig2_f_grad={}").format(sig2_f_grad));
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_core, m) {
@@ -390,7 +502,10 @@ PYBIND11_MODULE(_core, m) {
 
     // ── Exceptions ───────────────────────────────────────────────────────────
     // Subclasses of the matching built-ins, so `except ValueError` also catches an invalid input.
-    py::register_exception<gpflash::ErrorInvalidInput>(m, "InvalidInputError", PyExc_ValueError);
+    // The derived one second: pybind11 tries the latest registered first.
+    const auto invalid_input_error =
+            py::register_exception<gpflash::ErrorInvalidInput>(m, "InvalidInputError", PyExc_ValueError);
+    py::register_exception<gpflash::ErrorFileAccess>(m, "FileAccessError", invalid_input_error);
     py::register_exception<gpflash::ErrorNumericalFailure>(m, "NumericalFailureError", PyExc_ArithmeticError);
     py::register_exception<gpflash::ErrorNotImplemented>(m, "NotImplementedFeatureError", PyExc_NotImplementedError);
 
@@ -438,6 +553,28 @@ PYBIND11_MODULE(_core, m) {
             .value("Mad", gpflash::XSpreadMethod::Mad)
             .finalize();
 
+    // ── Threads and the build ────────────────────────────────────────────────
+    m.def(
+            "set_num_threads",
+            [](const py::object& n_thread_obj) {
+                if (n_thread_obj.is_none()) {
+                    n_thread_set.store(0);
+                    return;
+                }
+                const int n_thread = n_thread_obj.cast<int>();
+                if (n_thread < 1)
+                    throw gpflash::ErrorInvalidInput(
+                            "gpflash.set_num_threads: n_thread must be at least 1, or None; got "
+                            + std::to_string(n_thread) + ".");
+                n_thread_set.store(n_thread);
+            },
+            py::arg("n_thread").none(true),
+            "Set the most threads each computation uses, from any Python thread, in place of OMP_NUM_THREADS; None "
+            "goes back to it. Small models and batches may use fewer. A BLAS that keeps its own thread count, as "
+            "Accelerate does, is not affected.");
+    m.def("get_num_threads", &get_n_thread, "The most threads a computation started from this Python thread uses.");
+    m.def("_make_build_info", &make_build_info, "How the module was built and what it loaded, for show_config.");
+
     // ── Kernels ──────────────────────────────────────────────────────────────
     m.def("kernel_name",
           &gpflash::kernel::to_kernel_name,
@@ -482,28 +619,40 @@ PYBIND11_MODULE(_core, m) {
             "be 0. Empty by default.");
     def_array_rw(
             training_data,
-            "f_grad_train_ndim_ntrain_mat",
-            &gpflash::TrainingData::f_grad_train_ndim_ntrain_mat,
-            "(n_dim, n_train) gradients of the target function at those points. Empty for a gradient-free model.");
+            "f_grad_train_ndimwder_ntrainwder_mat",
+            &gpflash::TrainingData::f_grad_train_ndimwder_ntrainwder_mat,
+            "(n_dim_w_der, n_train_w_der) gradients of the target function, one point per column: (n_dim, n_train) "
+            "unless a count is set. Empty for a gradient-free model.");
+    training_data.def_readwrite(
+            "n_train_w_der",
+            &gpflash::TrainingData::n_train_w_der,
+            "The derivatives are at the first n_train_w_der points; 0, the default, for all.");
+    training_data.def_readwrite(
+            "n_dim_w_der",
+            &gpflash::TrainingData::n_dim_w_der,
+            "The derivatives are in the first n_dim_w_der inputs; 0, the default, for all.");
     training_data.def_readwrite(
             "sig2_f_grad",
             &gpflash::TrainingData::sig2_f_grad,
             "Noise variance on the gradient data, by sig2_f_val's sign rule. Must be 0 without gradient data.");
+    def_array_rw(
+            training_data,
+            "sig2_f_grad_vec",
+            &gpflash::TrainingData::sig2_f_grad_vec,
+            "(n_dim_w_der) known noise variances, one per input with derivatives, each >= 0, in place of sig2_f_grad, "
+            "which must then be 0. Empty by default.");
     training_data.def("__repr__", [](const gpflash::TrainingData& data) {
-        if (!data.f_grad_train_ndim_ntrain_mat.is_empty() && !data.sig2_f_val_vec.is_empty())
-            return py::str("TrainingData(n_dim={}, n_train={}, sig2_f_val_vec=(n_train), sig2_f_grad={})")
-                    .format(data.X_ndim_ntrain_mat.n_rows, data.X_ndim_ntrain_mat.n_cols, data.sig2_f_grad);
-        if (!data.f_grad_train_ndim_ntrain_mat.is_empty())
-            return py::str("TrainingData(n_dim={}, n_train={}, sig2_f_val={}, sig2_f_grad={})")
-                    .format(data.X_ndim_ntrain_mat.n_rows,
-                            data.X_ndim_ntrain_mat.n_cols,
-                            data.sig2_f_val,
-                            data.sig2_f_grad);
-        if (!data.sig2_f_val_vec.is_empty())
-            return py::str("TrainingData(n_dim={}, n_train={}, sig2_f_val_vec=(n_train))")
-                    .format(data.X_ndim_ntrain_mat.n_rows, data.X_ndim_ntrain_mat.n_cols);
-        return py::str("TrainingData(n_dim={}, n_train={}, sig2_f_val={})")
-                .format(data.X_ndim_ntrain_mat.n_rows, data.X_ndim_ntrain_mat.n_cols, data.sig2_f_val);
+        std::string f_grad_str;
+        if (gpflash::has_f_grad_train(data)) {
+            if (data.n_train_w_der > 0) f_grad_str += ", n_train_w_der=" + std::to_string(data.n_train_w_der);
+            if (data.n_dim_w_der > 0) f_grad_str += ", n_dim_w_der=" + std::to_string(data.n_dim_w_der);
+            f_grad_str += ", " + to_f_grad_noise_repr(data.sig2_f_grad, data.sig2_f_grad_vec);
+        }
+        return py::str("TrainingData(n_dim={}, n_train={}, {}{})")
+                .format(data.X_ndim_ntrain_mat.n_rows,
+                        data.X_ndim_ntrain_mat.n_cols,
+                        to_f_val_noise_repr(data.sig2_f_val, data.sig2_f_val_vec),
+                        f_grad_str);
     });
 
     py::class_<gpflash::HpVal> hp_val(m, "HpVal", "The hyperparameters.");
@@ -687,8 +836,8 @@ PYBIND11_MODULE(_core, m) {
     posterior_options.def(py::init<const gpflash::PosteriorOptions&>(), "A copy.");
     posterior_options.def_readwrite("return_mean", &gpflash::PosteriorOptions::return_mean);
     posterior_options.def_readwrite("return_var", &gpflash::PosteriorOptions::return_var);
-    posterior_options.def_readwrite("return_mean_gradient", &gpflash::PosteriorOptions::return_mean_gradient);
-    posterior_options.def_readwrite("return_var_gradient", &gpflash::PosteriorOptions::return_var_gradient);
+    posterior_options.def_readwrite("return_mean_grad", &gpflash::PosteriorOptions::return_mean_grad);
+    posterior_options.def_readwrite("return_var_grad", &gpflash::PosteriorOptions::return_var_grad);
     posterior_options.def_readwrite(
             "include_mean_model_var",
             &gpflash::PosteriorOptions::include_mean_model_var,
@@ -732,8 +881,8 @@ PYBIND11_MODULE(_core, m) {
     joint_posterior_options.def(py::init<>());
     joint_posterior_options.def(py::init<const gpflash::JointPosteriorOptions&>(), "A copy.");
     joint_posterior_options.def_readwrite(
-            "keep_gradient_data",
-            &gpflash::JointPosteriorOptions::keep_gradient_data,
+            "keep_grad_data",
+            &gpflash::JointPosteriorOptions::keep_grad_data,
             "Keep what the gradient reads; clear it if no gradient will follow.");
     joint_posterior_options.def_readwrite(
             "add_cov_nugget",
@@ -916,7 +1065,7 @@ PYBIND11_MODULE(_core, m) {
           py::arg("report_path"),
           py::arg("mll_optz_result"),
           py::arg("label") = "",
-          py::call_guard<py::gil_scoped_release>(),
+          py::call_guard<ComputeScope>(),
           "Write the long fit report to a file, replacing any file there.");
 
     py::class_<gpflash::PosteriorResult> posterior_result(m, "PosteriorResult", "What a posterior query returns.");
@@ -934,23 +1083,33 @@ PYBIND11_MODULE(_core, m) {
             "(n_dim, n_post), or empty.");
 
     py::class_<gpflash::LeaveOneOutResult> leave_one_out_result(
-            m, "LeaveOneOutResult", "What GpPosterior.calc_leave_one_out computes: leave-one-out at every row.");
+            m, "LeaveOneOutResult", "What GpPosterior.calc_leave_one_out computes: leave-one-out at every point.");
     def_array_ro(
             leave_one_out_result,
             "residual_vec",
             &gpflash::LeaveOneOutResult::residual_vec,
-            "(n_train) the row's value minus the mean the other rows give at its point.");
+            "(n_train) the point's value minus the mean the other points give there.");
     def_array_ro(
             leave_one_out_result,
             "var_post_vec",
             &gpflash::LeaveOneOutResult::var_post_vec,
-            "(n_train) the target function's variance there, given the other rows.");
+            "(n_train) the target function's variance there, given the other points.");
     def_array_ro(
             leave_one_out_result,
             "nugget_noise_vec",
             &gpflash::LeaveOneOutResult::nugget_noise_vec,
-            "(n_train) the row's noise variance and the nugget; var_post_vec plus this is a new observation's "
-            "variance there.");
+            "(n_train) the value's noise variance and the nugget; var_post_vec plus this is a new observation's "
+            "variance there, s^2.");
+    def_array_ro(
+            leave_one_out_result,
+            "standardized_residual_vec",
+            &gpflash::LeaveOneOutResult::standardized_residual_vec,
+            "(n_train) residual_vec / s, a standard normal draw where the model is right.");
+    def_array_ro(
+            leave_one_out_result,
+            "log_predictive_density_vec",
+            &gpflash::LeaveOneOutResult::log_predictive_density_vec,
+            "(n_train) the log density of the point's value under that prediction, noise included; higher is better.");
 
     py::class_<gpflash::PriorResult> prior_result(m, "PriorResult", "What GpPosterior.eval_prior computes.");
     def_array_ro(prior_result, "mean_prior_vec", &gpflash::PriorResult::mean_prior_vec, "(n_post) the mean model.");
@@ -971,7 +1130,7 @@ PYBIND11_MODULE(_core, m) {
             sample_path_result,
             "d_path_val_d_x_post_ndim_npost_mat",
             &gpflash::SamplePathResult::d_path_val_d_x_post_ndim_npost_mat,
-            "(n_dim, n_post), or empty unless return_gradient.");
+            "(n_dim, n_post), or empty unless return_grad.");
 
     py::class_<gpflash::JointPosteriorResult> joint_post_result(
             m, "JointPosteriorResult", "What GpPosterior.eval_joint_post computes.");
@@ -1079,6 +1238,11 @@ PYBIND11_MODULE(_core, m) {
             "sig2_f_grad",
             &gpflash::cache::PosteriorModelInfo::sig2_f_grad,
             "The noise variance on the gradient data the fit used; 0 without gradient data.");
+    def_array_ro(
+            post_model_info,
+            "sig2_f_grad_vec",
+            &gpflash::cache::PosteriorModelInfo::sig2_f_grad_vec,
+            "(n_dim_w_der) the noise variances per input the fit used, where those were given; empty otherwise.");
     post_model_info.def_readonly(
             "is_sig2_f_val_estimated",
             &gpflash::cache::PosteriorModelInfo::is_sig2_f_val_estimated,
@@ -1109,14 +1273,15 @@ PYBIND11_MODULE(_core, m) {
         return gpflash::cache::to_summary_string(info);
     });
     post_model_info.def("__repr__", [](const gpflash::cache::PosteriorModelInfo& info) {
-        if (!info.sig2_f_val_vec.is_empty())
-            return py::str("PosteriorModelInfo(kernel_id={}, mll={}, sig2_f_val_vec=(n_train), cond_max={})")
-                    .format(py::cast(info.kernel_id), info.mll, info.cond_max);
-        if (info.sig2_f_grad != 0.0)
-            return py::str("PosteriorModelInfo(kernel_id={}, mll={}, sig2_f_val={}, sig2_f_grad={}, cond_max={})")
-                    .format(py::cast(info.kernel_id), info.mll, info.sig2_f_val, info.sig2_f_grad, info.cond_max);
-        return py::str("PosteriorModelInfo(kernel_id={}, mll={}, sig2_f_val={}, cond_max={})")
-                .format(py::cast(info.kernel_id), info.mll, info.sig2_f_val, info.cond_max);
+        std::string f_grad_noise_str;
+        if (info.sig2_f_grad != 0.0 || !info.sig2_f_grad_vec.is_empty())
+            f_grad_noise_str = ", " + to_f_grad_noise_repr(info.sig2_f_grad, info.sig2_f_grad_vec);
+        return py::str("PosteriorModelInfo(kernel_id={}, mll={}, {}{}, cond_max={})")
+                .format(py::cast(info.kernel_id),
+                        info.mll,
+                        to_f_val_noise_repr(info.sig2_f_val, info.sig2_f_val_vec),
+                        f_grad_noise_str,
+                        info.cond_max);
     });
 
     py::class_<gpflash::cache::CacheInfo> cache_info(
@@ -1147,6 +1312,18 @@ PYBIND11_MODULE(_core, m) {
     cache_info.def_readonly("has_mean_model_constant", &gpflash::cache::CacheInfo::has_mean_model_constant);
     cache_info.def_readonly(
             "has_f_grad", &gpflash::cache::CacheInfo::has_f_grad, "True for a gradient-enhanced model's file.");
+    cache_info.def_readonly(
+            "n_train_w_der",
+            &gpflash::cache::CacheInfo::n_train_w_der,
+            "The points with derivatives: n_train where all have them, 0 for a gradient-free model.");
+    cache_info.def_readonly(
+            "n_dim_w_der",
+            &gpflash::cache::CacheInfo::n_dim_w_der,
+            "The inputs with derivatives: n_dim where all have them, 0 for a gradient-free model.");
+    cache_info.def_readonly(
+            "has_sig2_f_grad_vec",
+            &gpflash::cache::CacheInfo::has_sig2_f_grad_vec,
+            "Whether the derivatives' noise was given per input; it is then in post_model_info.sig2_f_grad_vec.");
     cache_info.def_readonly("symmetry_kind", &gpflash::cache::CacheInfo::symmetry_kind);
     cache_info.def_readonly("note", &gpflash::cache::CacheInfo::note, "What the writer passed to save_precompute.");
     cache_info.def(
@@ -1159,12 +1336,12 @@ PYBIND11_MODULE(_core, m) {
     m.def("peek_info",
           &gpflash::cache::peek_info,
           py::arg("path"),
-          py::call_guard<py::gil_scoped_release>(),
+          py::call_guard<ComputeScope>(),
           "Read a cache file's header without loading its arrays.");
     m.def("peek_kernel_id",
           &gpflash::cache::peek_kernel_id,
           py::arg("path"),
-          py::call_guard<py::gil_scoped_release>(),
+          py::call_guard<ComputeScope>(),
           "The kernel a cache file was written with.");
     // Through Python's print rather than C's stdout, so the summary also appears in a notebook.
     m.def(
@@ -1197,7 +1374,7 @@ PYBIND11_MODULE(_core, m) {
                         const F64ArrayF x_arr = ensure_array<F64ArrayF>(x_obj, 2, "X_ndim_npost_mat");
                         arma::mat path_val_npost_npath_mat;
                         {
-                            const py::gil_scoped_release release_gil;
+                            const ComputeScope compute_scope;
                             path_val_npost_npath_mat = paths.eval(mat_view(x_arr));
                         }
                         return to_numpy(path_val_npost_npath_mat);
@@ -1209,16 +1386,16 @@ PYBIND11_MODULE(_core, m) {
                     [](const gpflash::PosteriorSamplePaths& paths,
                        const py::handle& x_obj,
                        const py::handle& idx_obj,
-                       const bool return_gradient) {
+                       const bool return_grad) {
                         const F64ArrayF x_arr = ensure_array<F64ArrayF>(x_obj, 2, "X_ndim_npost_mat");
                         const arma::uvec idx_path_vec = from_numpy<arma::uvec>(idx_obj, "idx_path_vec");
-                        const py::gil_scoped_release release_gil;
-                        return paths.eval_paired(mat_view(x_arr), idx_path_vec, return_gradient);
+                        const ComputeScope compute_scope;
+                        return paths.eval_paired(mat_view(x_arr), idx_path_vec, return_grad);
                     },
                     py::arg("X_ndim_npost_mat"),
                     py::arg("idx_path_vec"),
-                    py::arg("return_gradient") = false,
-                    "Point p of the (n_dim, n_post) points on path idx_path_vec[p], and with return_gradient the "
+                    py::arg("return_grad") = false,
+                    "Point p of the (n_dim, n_post) points on path idx_path_vec[p], and with return_grad the "
                     "gradient with respect to the point.")
             .def("n_path", &gpflash::PosteriorSamplePaths::n_path)
             .def("n_dim", &gpflash::PosteriorSamplePaths::n_dim)
@@ -1386,7 +1563,7 @@ PYBIND11_MODULE(_core, m) {
                         }
                         // Alone on the lock: no other thread's query reads this posterior mid-change.
                         {
-                            const py::gil_scoped_release release_gil;
+                            const ComputeScope compute_scope;
                             const std::lock_guard<std::mutex> hold_writer_priority(posterior_writer_priority_mutex);
                             const std::unique_lock<std::shared_timed_mutex> write_lock(posterior_mutex);
                             posterior.condition_on_observations_inplace(obs_data);
@@ -1449,10 +1626,10 @@ PYBIND11_MODULE(_core, m) {
           py::arg("train_data"),
           py::arg("hp_val_struct"),
           py::arg("model_opts"),
-          py::arg("return_mll_gradient") = false,
+          py::arg("return_mll_grad") = false,
           py::kw_only(),
           py::arg("hold_hp_sig2_k") = false,
-          py::call_guard<py::gil_scoped_release>(),
+          py::call_guard<ComputeScope>(),
           "The marginal log likelihood, and the MLL gradient when asked. On noise-free data hp_sig2_k is solved in "
           "closed form unless hold_hp_sig2_k is set, as for a fit with hp_sig2_k_fixed "
           "(MllOptzResult.is_hp_sig2_k_fixed()).");
@@ -1482,7 +1659,7 @@ PYBIND11_MODULE(_core, m) {
                const gpflash::EigMaxUbMethod eig_max_ub_method,
                const double eig_max_ub_margin) {
                 const arma::mat M_arma_mat = from_numpy<arma::mat>(M_mat, "M_mat");
-                py::gil_scoped_release release;
+                const ComputeScope compute_scope;
                 return gpflash::make_eta_result(M_arma_mat, cond_max, eig_max_ub_method, eig_max_ub_margin);
             },
             py::arg("M_mat"),
@@ -1499,7 +1676,7 @@ PYBIND11_MODULE(_core, m) {
             },
             py::arg("train_data"),
             py::arg_v("optz_opts", gpflash::OptzOptions(), "OptzOptions()"),
-            py::call_guard<py::gil_scoped_release>(),
+            py::call_guard<ComputeScope>(),
             "Fit the hyperparameters by maximizing the MLL.");
 
     m.def("make_posterior",
@@ -1508,7 +1685,7 @@ PYBIND11_MODULE(_core, m) {
           py::arg("hp_val_struct"),
           py::arg("model_opts"),
           py::arg_v("post_build_opts", gpflash::PosteriorBuildOptions(), "PosteriorBuildOptions()"),
-          py::call_guard<py::gil_scoped_release>(),
+          py::call_guard<ComputeScope>(),
           "Build a posterior from hyperparameters held directly.");
 
     m.def("make_posterior_from_fit",
@@ -1516,7 +1693,7 @@ PYBIND11_MODULE(_core, m) {
           py::arg("train_data"),
           py::arg("mll_optz_result"),
           py::arg_v("post_build_opts", gpflash::PosteriorBuildOptions(), "PosteriorBuildOptions()"),
-          py::call_guard<py::gil_scoped_release>(),
+          py::call_guard<ComputeScope>(),
           "Build the posterior of a fit; train_data must be the data the fit read.");
 
     m.def(
@@ -1526,13 +1703,13 @@ PYBIND11_MODULE(_core, m) {
             },
             py::arg("train_data"),
             py::arg_v("optz_opts", gpflash::OptzOptions(), "OptzOptions()"),
-            py::call_guard<py::gil_scoped_release>(),
+            py::call_guard<ComputeScope>(),
             "Fit, then build the posterior, in one call.");
 
     m.def("load_posterior",
           &gpflash::load_posterior,
           py::arg("path"),
-          py::call_guard<py::gil_scoped_release>(),
+          py::call_guard<ComputeScope>(),
           "Load a posterior saved with GpPosterior.save_precompute. Checks the file, not which fit wrote it.");
 
     m.def("load_posterior_verified",
@@ -1542,7 +1719,7 @@ PYBIND11_MODULE(_core, m) {
           py::arg("hp_val_struct"),
           py::arg("model_opts"),
           py::arg_v("post_build_opts", gpflash::PosteriorBuildOptions(), "PosteriorBuildOptions()"),
-          py::call_guard<py::gil_scoped_release>(),
+          py::call_guard<ComputeScope>(),
           "Load a posterior, refusing a file these inputs did not produce.");
 
     // ── Copies ───────────────────────────────────────────────────────────────

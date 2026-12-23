@@ -64,7 +64,7 @@ constexpr double kTolBatch = 1e-7;
 // uncertainty than the noise on that observation, so 1 is the ceiling; the slack absorbs roundoff only.
 constexpr double kTolTrainPointVar = 1.0 + 1e-9;
 
-// Field order: return_mean, return_var, return_mean_gradient, return_var_gradient.
+// Field order: return_mean, return_var, return_mean_grad, return_var_grad.
 constexpr gpflash::PosteriorOptions opts_mean_only{true, false, false, false};
 
 constexpr gpflash::PosteriorOptions opts_mean_var{true, true, false, false};

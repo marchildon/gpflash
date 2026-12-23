@@ -19,6 +19,7 @@
 #include <armadillo>
 
 #include "gpflash/core/Errors.hpp"                // check_lapack_info
+#include "gpflash/core/Platform.hpp"              // the SIMD macros, GPFLASH_LAPACK_SMALL_INV_IS_SLOW
 #include "gpflash/linear_algebra/BlasLapack.hpp"  // gpflash::blas and gpflash::lapack
 
 // info < 0 is the status worth guarding: it means a sub-block dimension was computed wrongly in this file, so
@@ -27,8 +28,85 @@
 namespace gpflash {
 namespace detail {
 
-// Measured recursion block size; kept with the algorithm it tunes.
+// Measured recursion block size, for the base case the platform takes; kept with the algorithm it tunes.
+#if GPFLASH_LAPACK_SMALL_INV_IS_SLOW
+constexpr int PERF_RECURSIVE_INV_BLOCK_SIZE = 32;
+#else
 constexpr int PERF_RECURSIVE_INV_BLOCK_SIZE = 128;
+#endif
+
+// ── The base case, one diagonal block ────────────────────────────────────────
+// LAPACK's DTRTRI and DLAUUM, or the same as plain loops, which GPFLASH_LAPACK_SMALL_INV_IS_SLOW selects.
+
+// info > 0 is a zero diagonal in the block, which makes it singular.
+inline void check_trtri_info(const arma::blas_int info, const int n) {
+    check_lapack_info(
+            info,
+            "recursive_trtri_lower/dtrtri",
+            n,
+            "a diagonal element of the triangular block is exactly "
+            "zero, so it is singular and was not inverted");
+}
+
+// A lower with diag memory: IN: L, OUT: L^-1
+inline void lapack_trtri_lower_block(double* A, const arma::blas_int ld, const int n) {
+    const char uplo = 'L', diag = 'N';
+    const arma::blas_int N = n, LDA = ld;
+    arma::blas_int info = 0;
+    gpflash::lapack::trtri(uplo, diag, N, A, LDA, &info);
+    check_trtri_info(info, n);
+}
+
+// A lower with diag memory: IN: W, OUT: W^T W
+inline void lapack_lauum_lower_block(double* A, const arma::blas_int ld, const int n) {
+    const char uplo = 'L';
+    const arma::blas_int N = n, LDA = ld;
+    arma::blas_int info = 0;
+    gpflash::lapack::lauum(uplo, N, A, LDA, &info);
+    check_lapack_info(info, "recursive_lauum_lower/dlauum", n, "unexpected non-zero status from a triangular product");
+}
+
+// The loops of loop_trtri_lower_block, which checks the diagonal.
+GPFLASH_SIMD_CLONES inline void trtri_lower_block_loops(double* A, const std::ptrdiff_t ld, const int n) {
+    for (int j = n - 1; j >= 0; --j) {
+        double* A_j = A + j * ld;
+        const double inv_diag = 1.0 / A_j[j];
+        A_j[j] = inv_diag;
+        // A(j+1:n, j) := -W22 A(j+1:n, j) inv_diag, with W22 the inverse already formed to the right.
+        for (int k = n - 1; k > j; --k) {
+            const double A_kj = A_j[k];
+            const double* W_k = A + k * ld;
+            GPFLASH_OMP_SIMD
+            for (int i = k + 1; i < n; ++i) A_j[i] += A_kj * W_k[i];
+            A_j[k] = A_kj * W_k[k];
+        }
+        GPFLASH_OMP_SIMD
+        for (int i = j + 1; i < n; ++i) A_j[i] *= -inv_diag;
+    }
+}
+
+// A lower with diag memory: IN: L, OUT: L^-1
+inline void loop_trtri_lower_block(double* A, const arma::blas_int ld, const int n) {
+    // The status DTRTRI returns: the 1-based index of the first zero on the diagonal.
+    for (int j = 0; j < n; ++j)
+        if (A[static_cast<std::ptrdiff_t>(j) * ld + j] == 0.0) check_trtri_info(j + 1, n);
+    trtri_lower_block_loops(A, static_cast<std::ptrdiff_t>(ld), n);
+}
+
+// A lower with diag memory: IN: W, OUT: W^T W. Row i of the product reads rows i and below of W, so it can overwrite
+// row i.
+GPFLASH_SIMD_CLONES inline void loop_lauum_lower_block(double* A, const std::ptrdiff_t ld, const int n) {
+    for (int i = 0; i < n; ++i) {
+        const double* A_i = A + i * ld;
+        for (int j = 0; j <= i; ++j) {
+            double* A_j = A + j * ld;
+            double prod = 0.0;
+            GPFLASH_OMP_SIMD_REDUCTION(+ : prod)
+            for (int k = i; k < n; ++k) prod += A_j[k] * A_i[k];
+            A_j[i] = prod;
+        }
+    }
+}
 
 // Recursion split point: half of n rounded up to a multiple of nb. The guard falls back to n/2 for n <= nb,
 // which the recursion never passes, so both sub-blocks stay non-empty.
@@ -44,19 +122,11 @@ inline int recursive_split(const int n, const int nb) {
 // A lower with diag memory: IN: L, OUT: W = L^-1
 inline void recursive_trtri_lower(double* A, const arma::blas_int ld, const int n, const int nb) {
     if (n <= nb) {
-        const char uplo = 'L', diag = 'N';
-        const arma::blas_int N = n, LDA = ld;
-        arma::blas_int info = 0;
-
-        gpflash::lapack::trtri(uplo, diag, N, A, LDA, &info);
-        // info > 0 is a zero diagonal in the block, which makes it singular.
-        check_lapack_info(
-                info,
-                "recursive_trtri_lower/dtrtri",
-                n,
-                "a diagonal element of the triangular block is exactly "
-                "zero, so it is singular and was not inverted");
-
+#if GPFLASH_LAPACK_SMALL_INV_IS_SLOW
+        loop_trtri_lower_block(A, ld, n);
+#else
+        lapack_trtri_lower_block(A, ld, n);
+#endif
         return;
     }
     const int n1 = recursive_split(n, nb);
@@ -89,13 +159,11 @@ inline void recursive_trtri_lower(double* A, const arma::blas_int ld, const int 
 // A lower with diag memory: IN: W, OUT: W^T W
 inline void recursive_lauum_lower(double* A, const arma::blas_int ld, const int n, const int nb) {
     if (n <= nb) {
-        const char uplo = 'L';
-        const arma::blas_int N = n, LDA = ld;
-        arma::blas_int info = 0;
-
-        gpflash::lapack::lauum(uplo, N, A, LDA, &info);
-        check_lapack_info(
-                info, "recursive_lauum_lower/dlauum", n, "unexpected non-zero status from a triangular product");
+#if GPFLASH_LAPACK_SMALL_INV_IS_SLOW
+        loop_lauum_lower_block(A, ld, n);
+#else
+        lapack_lauum_lower_block(A, ld, n);
+#endif
         return;
     }
     const int n1 = recursive_split(n, nb);

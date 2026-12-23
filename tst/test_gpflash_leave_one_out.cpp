@@ -8,7 +8,9 @@
 //                                      all of them
 //   4) nugget_noise                    what Sigma's diagonal adds to the signal's is the noise variance and the
 //                                      nugget that conditioning gives a new row
-//   5) prior_vs_kernel                 eval_prior's covariance is sigma_k^2 times the kernel, a symmetry model's
+//   5) scores                          the standardized residual and the log predictive density are the normal
+//                                      distribution's, by its distribution function and its difference
+//   6) prior_vs_kernel                 eval_prior's covariance is sigma_k^2 times the kernel, a symmetry model's
 //                                      included; its mean is the posterior's far from the data; no points give an
 //                                      empty result
 //
@@ -153,6 +155,32 @@ bool test_leave_one_out_counts_obs(const char* name) {
     return report(name, leave_one_out_result.var_post_vec.n_elem == kNtrain && err < kTolReferenceImpl, detail);
 }
 
+bool test_scores(const char* name) {
+    const gpflash::LeaveOneOutResult leave_one_out_result =
+            gpflash::make_posterior(
+                    make_train_data(kNtrain, 51), make_hp_val(), make_model_opts(KernelId::Matern52, true))
+                    .calc_leave_one_out();
+    double max_err = 0.0;
+    for (arma::uword i_train = 0; i_train < kNtrain; ++i_train) {
+        const double residual = leave_one_out_result.residual_vec(i_train);
+        const double stddev_obs =
+                std::sqrt(leave_one_out_result.var_post_vec(i_train) + leave_one_out_result.nugget_noise_vec(i_train));
+        max_err = std::max(
+                max_err,
+                std::fabs(leave_one_out_result.standardized_residual_vec(i_train) * stddev_obs - residual)
+                        / std::max(1.0, std::fabs(residual)));
+        // The density as the derivative of the distribution function 0.5 erfc(-z / sqrt(2)), by a fourth-order
+        // difference.
+        const double density_fd =
+                gpflash_test::calc_fd4_derivative(residual, 1e-3 * stddev_obs, [stddev_obs](const double val) {
+                    return 0.5 * std::erfc(-val / (stddev_obs * std::sqrt(2.0)));
+                });
+        max_err = std::max(
+                max_err, std::fabs(leave_one_out_result.log_predictive_density_vec(i_train) - std::log(density_fd)));
+    }
+    return report(name, max_err < kTolReferenceImpl, ("err " + format_err(max_err)).c_str());
+}
+
 bool test_nugget_noise(const char* name) {
     const gpflash::TrainingData train_data = make_train_data(kNtrain, 41);
     const gpflash::GpPosterior posterior =
@@ -246,6 +274,7 @@ int main() {
     ok &= test_leave_one_out_vs_refit("leave_one_out_vs_refit: matern_5_2", KernelId::Matern52);
     ok &= test_leave_one_out_mean_model_fixed("leave_one_out_mean_model_fixed");
     ok &= test_leave_one_out_counts_obs("leave_one_out_counts_obs");
+    ok &= test_scores("scores");
     ok &= test_nugget_noise("nugget_noise");
     ok &= test_prior_vs_kernel("prior_vs_kernel");
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");

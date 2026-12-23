@@ -40,7 +40,7 @@ test = ["pytest>=7"]
 botorch = ["botorch>=0.18.1"]
 ax = ["gpflash[botorch]", "ax-platform>=1.3.1"]
 # gpflash.sklearn, GpFlash as a scikit-learn regressor.
-sklearn = ["scikit-learn>=1.9.1"]
+sklearn = ["scikit-learn>=1.7.2"]
 
 [project.urls]
 Homepage = "https://github.com/marchildon/gpflash"

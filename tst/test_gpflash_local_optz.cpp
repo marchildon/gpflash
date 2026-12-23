@@ -10,7 +10,7 @@
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/optimization/local_optz/LocalOptzResult.hpp"  // LocalOptzResult, check_local_optz_result
 #include "gpflash/optimization/local_optz/OptimizerNlopt.hpp"   // run_local_optz, to_optz_algorithm_name
-#include "gpflash/optimization/search_space/ActiveBounds.hpp"   // calc_at_bound_flags_vec, calc_projected_gradient_norm
+#include "gpflash/optimization/search_space/ActiveBounds.hpp"   // calc_at_bound_flags_vec, calc_projected_grad_norm
 #include "gpflash/optimization/search_space/OptzOptions.hpp"    // OptzOptions, NumericalOptzAlgorithm
 
 using gpflash_test::accepts;
@@ -117,7 +117,7 @@ static bool run_backend_case() {
         arma::vec grad_at_bound_vec;
         make_quadratic(center_vec)(ln_hp_vec, &grad_at_bound_vec);
         raw_norm_out = arma::norm(grad_at_bound_vec);
-        return calc_projected_gradient_norm(ln_hp_vec, grad_at_bound_vec, lb_vec, ub_vec);
+        return calc_projected_grad_norm(ln_hp_vec, grad_at_bound_vec, lb_vec, ub_vec);
     };
     double raw_norm_upper = 0.0;
     double raw_norm_lower = 0.0;
@@ -128,14 +128,14 @@ static bool run_backend_case() {
     // At a bound with the gradient pointing inward, stepping against it is a feasible descent, so the component
     // counts in full.
     const double projected_norm_inward_upper =
-            calc_projected_gradient_norm(arma::vec{ub_vec(0), 0.0}, arma::vec{3.0, 0.0}, lb_vec, ub_vec);
+            calc_projected_grad_norm(arma::vec{ub_vec(0), 0.0}, arma::vec{3.0, 0.0}, lb_vec, ub_vec);
     const double projected_norm_inward_lower =
-            calc_projected_gradient_norm(arma::vec{0.0, lb_vec(1)}, arma::vec{0.0, -4.0}, lb_vec, ub_vec);
+            calc_projected_grad_norm(arma::vec{0.0, lb_vec(1)}, arma::vec{0.0, -4.0}, lb_vec, ub_vec);
     const bool projection_ok =
             raw_norm_upper > kMinRawGradNorm && projected_norm_upper < kTolOptzPoint && raw_norm_lower > kMinRawGradNorm
             && projected_norm_lower < kTolOptzPoint && projected_norm_inward_upper == 3.0
             && projected_norm_inward_lower == 4.0 && rejects([&] {
-                   calc_projected_gradient_norm(
+                   calc_projected_grad_norm(
                            local_optz_result_lower_box.ln_hp_vec, arma::vec(3, arma::fill::ones), lb_vec, ub_vec);
                });
 

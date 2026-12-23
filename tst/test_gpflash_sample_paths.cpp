@@ -148,7 +148,7 @@ bool test_paths_converge(const char* name) {
     const arma::mat path_val_npost_npath_mat =
             posterior.make_sample_paths(n_path, 5, make_sample_path_opts(n_fourier_term)).eval(X_ndim_npost_mat);
     gpflash::JointPosteriorOptions joint_post_opts;
-    joint_post_opts.keep_gradient_data = false;
+    joint_post_opts.keep_grad_data = false;
     joint_post_opts.add_cov_nugget = false;
     const gpflash::JointPosteriorEval joint_post_eval =
             posterior.eval_joint_post(arma::cube(X_ndim_npost_mat.memptr(), kNdim, 4, 1), joint_post_opts);
@@ -209,9 +209,8 @@ bool test_gradient_vs_fd(const char* name, const KernelId kernel_id, const TestM
             posterior.make_sample_paths(n_path, 9, make_sample_path_opts(256));
     const arma::mat X_ndim_npost_mat = make_points(n_path, 31);
     const arma::uvec idx_path_vec = arma::regspace<arma::uvec>(0, n_path - 1);
-    const arma::mat d_path_val_d_x_mat =
-            sample_paths.eval_paired(X_ndim_npost_mat, idx_path_vec, /*return_gradient=*/true)
-                    .d_path_val_d_x_post_ndim_npost_mat;
+    const arma::mat d_path_val_d_x_mat = sample_paths.eval_paired(X_ndim_npost_mat, idx_path_vec, /*return_grad=*/true)
+                                                 .d_path_val_d_x_post_ndim_npost_mat;
     double err = 0.0;
     for (arma::uword i_post = 0; i_post < X_ndim_npost_mat.n_cols; ++i_post) {
         const arma::vec grad_fd_vec = gpflash_test::calc_fd4_grad_vec(
@@ -256,7 +255,7 @@ bool test_eval_vs_paired(const char* name) {
                                              .eval_paired(
                                                      X_ndim_npost_mat,
                                                      arma::uvec(X_ndim_npost_mat.n_cols).fill(i_path),
-                                                     /*return_gradient=*/true)
+                                                     /*return_grad=*/true)
                                              .path_val_vec;
         err = std::max(err, arma::abs(paired_vec - path_val_npost_npath_mat.col(i_path)).max());
     }
@@ -300,7 +299,7 @@ bool test_blocks_match(const char* name) {
 
     const arma::mat path_val_npost_npath_mat = sample_paths.eval(X_ndim_npost_mat);
     const gpflash::SamplePathResult paired_result =
-            sample_paths.eval_paired(X_ndim_npost_mat, idx_path_vec, /*return_gradient=*/true);
+            sample_paths.eval_paired(X_ndim_npost_mat, idx_path_vec, /*return_grad=*/true);
     double val_err = 0.0, paired_err = 0.0, grad_err = 0.0;
     for (arma::uword idx_begin = 0; idx_begin < kNPost; idx_begin += kNPostPart) {
         const arma::uword idx_last = idx_begin + kNPostPart - 1;
@@ -309,7 +308,7 @@ bool test_blocks_match(const char* name) {
                 val_err,
                 arma::abs(sample_paths.eval(X_part_mat) - path_val_npost_npath_mat.rows(idx_begin, idx_last)).max());
         const gpflash::SamplePathResult part_result = sample_paths.eval_paired(
-                X_part_mat, arma::uvec(idx_path_vec.subvec(idx_begin, idx_last)), /*return_gradient=*/true);
+                X_part_mat, arma::uvec(idx_path_vec.subvec(idx_begin, idx_last)), /*return_grad=*/true);
         paired_err = std::max(
                 paired_err,
                 arma::abs(part_result.path_val_vec - paired_result.path_val_vec.subvec(idx_begin, idx_last)).max());

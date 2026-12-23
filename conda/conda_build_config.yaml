@@ -1,0 +1,4 @@
+# glibc's vector exp, log, pow, sin and cos (core/Platform.hpp) are newer than conda-forge's default glibc 2.17. 2.28 is
+# also what the PyPI wheels need.
+c_stdlib_version:  # [linux]
+  - "2.28"         # [linux]

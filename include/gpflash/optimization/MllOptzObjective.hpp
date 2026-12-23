@@ -35,9 +35,9 @@ namespace detail {
 
 class MllOptzObjective {
    public:
-    // The kernel and the MLL's training inputs (the counts and has_f_grad, the kernel's center, the mean model and its
-    // basis at the training points), resolved once here from optz_opts.model_options and read by every call below, so
-    // the objective cannot disagree with the options it reports. train_data must outlive this object;
+    // The kernel and the MLL's training inputs (the row layout, the kernel's center, the mean model and its basis at
+    // the training points), resolved once here from optz_opts.model_options and read by every call below, so the
+    // objective cannot disagree with the options it reports. train_data must outlive this object;
     // optz_opts.model_options, the fixed values, the priors and numerical_optz_algorithm are the only parts read, and
     // they are copied. caller names the entry point in any error raised here, including one for a malformed fixed-value
     // vector, which is checked here since the layout is built before check_optz_options runs.
@@ -72,10 +72,8 @@ class MllOptzObjective {
               // Only SLSQP asks for a gradient where it just evaluated the value; CCSAQ asks for both at once.
               keeps_value_only_factorization_(optz_opts.numerical_optz_algorithm == NumericalOptzAlgorithm::Sqp),
               Buffer_mat_(
-                      static_cast<arma::uword>(calc_n_row(
-                              mll_train_inputs_.n_train, mll_train_inputs_.n_dim, mll_train_inputs_.has_f_grad)),
-                      static_cast<arma::uword>(calc_n_row(
-                              mll_train_inputs_.n_train, mll_train_inputs_.n_dim, mll_train_inputs_.has_f_grad)),
+                      static_cast<arma::uword>(mll_train_inputs_.kern_mat_row_layout.n_row()),
+                      static_cast<arma::uword>(mll_train_inputs_.kern_mat_row_layout.n_row()),
                       arma::fill::none) {}
 
     const HpOptzLayout& hp_optz_layout() const { return hp_optz_layout_; }
@@ -201,8 +199,7 @@ class MllOptzObjective {
 
    private:
     const kernel::KernelBase& kern_fun_;
-    // The counts and has_f_grad, the kernel's center and the mean model basis at the training points, fixed through a
-    // fit.
+    // The row layout, the kernel's center and the mean model basis at the training points, fixed through a fit.
     const MllTrainInputs mll_train_inputs_;
     // The spread s_d of the inputs hp_gamma is searched relative to, empty for none; declared after
     // mll_train_inputs_, whose center it reads.

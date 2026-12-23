@@ -55,24 +55,24 @@ inline arma::uvec calc_at_bound_flags_vec(
 // Distance from the box-constrained (KKT) first-order conditions: ||g|| with the components pushing outward
 // through an active bound removed, since g, the objective's gradient, need not vanish where a constraint holds the
 // iterate. With no bound active this is ||g||.
-inline double calc_projected_gradient_norm(
+inline double calc_projected_grad_norm(
         const arma::vec& ln_hp_vec, const arma::vec& grad_vec, const arma::vec& lb_vec, const arma::vec& ub_vec) {
-    const char* caller = "calc_projected_gradient_norm";
+    const char* caller = "calc_projected_grad_norm";
     check_vec_len(grad_vec, ln_hp_vec.n_elem, "grad_vec", caller, "One gradient entry per optimized entry.");
     check_vec_len(lb_vec, ln_hp_vec.n_elem, "lb_vec", caller, "One bound per optimized entry.");
     check_vec_len(ub_vec, ln_hp_vec.n_elem, "ub_vec", caller, "One bound per optimized entry.");
 
     double sum_sq = 0.0;
     for (arma::uword i_hp_optz = 0; i_hp_optz < ln_hp_vec.n_elem; ++i_hp_optz) {
-        double grad_i = grad_vec(i_hp_optz);
+        double der_i = grad_vec(i_hp_optz);
         // Minimizing, so a feasible descent step needs grad < 0 at a lower bound and grad > 0 at an upper one.
         // The opposite sign is held by the constraint.
         const int bound_side = calc_active_bound_side(ln_hp_vec(i_hp_optz), lb_vec(i_hp_optz), ub_vec(i_hp_optz));
         if (bound_side < 0)
-            grad_i = std::min(grad_i, 0.0);
+            der_i = std::min(der_i, 0.0);
         else if (bound_side > 0)
-            grad_i = std::max(grad_i, 0.0);
-        sum_sq += grad_i * grad_i;
+            der_i = std::max(der_i, 0.0);
+        sum_sq += der_i * der_i;
     }
 
     return std::sqrt(sum_sq);

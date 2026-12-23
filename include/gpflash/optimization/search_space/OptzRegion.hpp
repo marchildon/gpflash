@@ -129,7 +129,7 @@ inline void fill_within_constraint_inplace(
 // gradient, and this scale needs only the units.
 inline double calc_f_grad_mean_sq(const TrainingData& train_data) {
     if (!has_f_grad_train(train_data)) return 0.0;
-    return arma::mean(arma::vectorise(arma::square(train_data.f_grad_train_ndim_ntrain_mat)));
+    return arma::mean(arma::vectorise(arma::square(train_data.f_grad_train_ndimwder_ntrainwder_mat)));
 }
 
 // The variance options are multiples of a variance scale in the units of what they bound: hp_sig2_k and hp_sig2_f_val
@@ -186,13 +186,15 @@ inline void fill_constraint_bound_natural_vecs(
             calc_hp_bound_block_vec(optz_opts.hp_kern_extra_ub_vec, n_hp_kern_extra, is_hp_kern_extra_searched);
     // No variance below POSITIVE_MIN, which a posterior refuses: bounds scaled by a tiny residual variance would
     // otherwise let the fit return one. A searched variance whose whole interval lies below the floor is refused here,
-    // naming the cause.
+    // naming the cause. The floor is a little above POSITIVE_MIN because the search is over logarithms, and
+    // exp(log(POSITIVE_MIN)) rounds to just below it.
+    constexpr double VARIANCE_FLOOR = POSITIVE_MIN * (1.0 + 1e-12);
     const auto check_ub_above_floor = [&](const double ub,
                                           const double scale,
                                           const HpBlock hp_block,
                                           const char* ub_field_name,
                                           const char* data_name) {
-        if (hp_optz_layout.is_searched(hp_block) && !(ub * scale > POSITIVE_MIN))
+        if (hp_optz_layout.is_searched(hp_block) && !(ub * scale > VARIANCE_FLOOR))
             throw ErrorInvalidInput(
                     error_prefix(caller, ub_field_name) + " scaled by the data's variance " + to_val_string(scale)
                     + " is " + to_val_string(ub * scale)
@@ -212,12 +214,12 @@ inline void fill_constraint_bound_natural_vecs(
             f_grad_var_scale,
             HpBlock::Sig2FGrad,
             "OptzOptions::hp_sig2_f_grad_ub",
-            "f_grad_train_ndim_ntrain_mat");
-    lb_hp_val.hp_sig2_k = std::max(optz_opts.hp_sig2_k_lb * var_scale, POSITIVE_MIN);
+            "f_grad_train_ndimwder_ntrainwder_mat");
+    lb_hp_val.hp_sig2_k = std::max(optz_opts.hp_sig2_k_lb * var_scale, VARIANCE_FLOOR);
     ub_hp_val.hp_sig2_k = optz_opts.hp_sig2_k_ub * var_scale;
-    lb_hp_val.hp_sig2_f_val = std::max(optz_opts.hp_sig2_f_val_lb * var_scale, POSITIVE_MIN);
+    lb_hp_val.hp_sig2_f_val = std::max(optz_opts.hp_sig2_f_val_lb * var_scale, VARIANCE_FLOOR);
     ub_hp_val.hp_sig2_f_val = optz_opts.hp_sig2_f_val_ub * var_scale;
-    lb_hp_val.hp_sig2_f_grad = std::max(optz_opts.hp_sig2_f_grad_lb * f_grad_var_scale, POSITIVE_MIN);
+    lb_hp_val.hp_sig2_f_grad = std::max(optz_opts.hp_sig2_f_grad_lb * f_grad_var_scale, VARIANCE_FLOOR);
     ub_hp_val.hp_sig2_f_grad = optz_opts.hp_sig2_f_grad_ub * f_grad_var_scale;
 
     constraint_lb_natural_vec_out = to_hp_optz_vec(hp_optz_layout, lb_hp_val);

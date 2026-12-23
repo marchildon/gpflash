@@ -575,7 +575,7 @@ def test_map_gradient_matches_gpytorch_autograd(data):
     hp_val_struct.hp_gamma_vec = 1.0 / lengthscale_vec
     hp_val_struct.hp_sig2_k = 1.0
     hp_val_struct.hp_sig2_f_val = sig2_f_val
-    mll_result = gpflash.eval_mll(train_data, hp_val_struct, optz_opts.model_options, return_mll_gradient=True)
+    mll_result = gpflash.eval_mll(train_data, hp_val_struct, optz_opts.model_options, return_mll_grad=True)
     noise_var = sig2_f_val + mll_result.kmat_eta  # hp_sig2_k = 1
 
     def calc_kmat_eta(lengthscale_eval_vec):
@@ -675,3 +675,21 @@ def test_tensor_observation_noise_with_per_point_noise(data):
         )
     Y_var_val = model.outcome_transform.stdvs.item() ** 2  # to the original units
     np.testing.assert_allclose(noise_var_tensor.numpy(), noise_tensor.numpy() * Y_var_val, rtol=1e-9)
+
+
+@pytest.mark.parametrize("field_name", ["x_spread_method", "x_scale_vec"])
+def test_input_spread_in_optz_opts_is_refused(data, field_name):
+    # The lengthscale's constraint and prior are in the inputs' units, not multiples of the spread.
+    X_train_mat, Y_train_mat, _ = data
+    optz_opts = gpflash.OptzOptions()
+    value = gpflash.XSpreadMethod.StdDev if field_name == "x_spread_method" else np.array([2.0])
+    setattr(optz_opts, field_name, value)
+    with pytest.raises(ValueError, match="must be unset"):
+        GpFlashFittedSingleTaskGP(X_train_mat, Y_train_mat, optz_opts=optz_opts)
+
+
+def test_bounded_mean_constant_is_refused(data):
+    X_train_mat, Y_train_mat, _ = data
+    mean_module = ConstantMean(constant_constraint=Interval(5.0, 6.0))
+    with pytest.raises(ValueError, match="no bounds on its constant"):
+        GpFlashFittedSingleTaskGP(X_train_mat, Y_train_mat, mean_module=mean_module)

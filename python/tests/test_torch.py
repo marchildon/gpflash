@@ -149,14 +149,14 @@ class _RecordingPosterior:
 
     def __init__(self, gp_posterior):
         self._gp_posterior = gp_posterior
-        self.gradient_request_list = []
+        self.grad_request_list = []
 
     def eval(self, X_post_mat, post_opts):
-        self.gradient_request_list.append((post_opts.return_mean_gradient, post_opts.return_var_gradient))
+        self.grad_request_list.append((post_opts.return_mean_grad, post_opts.return_var_grad))
         return self._gp_posterior.eval(X_post_mat, post_opts)
 
     def eval_joint_post(self, X_post_cube, joint_post_opts, X_shared_points=None):
-        self.gradient_request_list.append((joint_post_opts.keep_gradient_data,))
+        self.grad_request_list.append((joint_post_opts.keep_grad_data,))
         return self._gp_posterior.eval_joint_post(X_post_cube, joint_post_opts, X_shared_points)
 
 
@@ -179,10 +179,10 @@ def test_no_gradient_work_without_grad(gp_posterior, X_post_tensor):
 
     with torch.no_grad():
         no_grad_tuple = eval_all()
-    assert recording_posterior.gradient_request_list == [(False, False), (False,), (False,), (False,)]
+    assert recording_posterior.grad_request_list == [(False, False), (False,), (False,), (False,)]
     assert all(no_grad_tensor.grad_fn is None for no_grad_tensor in no_grad_tuple)
     grad_tuple = eval_all()
-    assert recording_posterior.gradient_request_list[4:] == [(True, True), (True,), (True,), (True,)]
+    assert recording_posterior.grad_request_list[4:] == [(True, True), (True,), (True,), (True,)]
     for no_grad_tensor, grad_tensor in zip(no_grad_tuple, grad_tuple, strict=True):
         np.testing.assert_allclose(no_grad_tensor.numpy(), grad_tensor.detach().numpy(), rtol=1e-12, atol=1e-15)
 
@@ -401,7 +401,9 @@ def _grad_enh_train_data(sig2_f_grad):
     X_mat = train_data.X_ndim_ntrain_mat[:, :6]
     train_data.X_ndim_ntrain_mat = np.asfortranarray(X_mat)
     train_data.f_val_train_vec = np.sin(3.0 * X_mat[0]) + X_mat[1]
-    train_data.f_grad_train_ndim_ntrain_mat = np.asfortranarray(np.stack([3.0 * np.cos(3.0 * X_mat[0]), np.ones(6)]))
+    train_data.f_grad_train_ndimwder_ntrainwder_mat = np.asfortranarray(
+        np.stack([3.0 * np.cos(3.0 * X_mat[0]), np.ones(6)])
+    )
     train_data.sig2_f_grad = sig2_f_grad
     return train_data
 

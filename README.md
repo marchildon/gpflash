@@ -71,8 +71,8 @@ an axis-aligned plane. The last column is whether it can fit
 | `SqExp` | `sq_exp` | squared exponential | radial | none | yes | yes |
 | `Matern52` | `matern_5_2` | Matérn 5/2, the default | radial | none | yes | yes |
 | `Matern32` | `matern_3_2` | Matérn 3/2 | radial | none | yes | no |
-| `RatQuad` | `rat_quad` | rational quadratic | radial | the shape `hp_rho` | yes | no |
-| `Periodic` | `periodic` | periodic | stationary | one amplitude per dimension | yes | no |
+| `RatQuad` | `rat_quad` | rational quadratic | radial | the shape `hp_rho` | yes | yes |
+| `Periodic` | `periodic` | periodic | stationary | one amplitude per dimension | yes | yes |
 | `Linear` | `linear` | inhomogeneous linear | inner product | none | no | no |
 | `Quadratic` | `quadratic` | inhomogeneous quadratic | inner product | none | no | no |
 
@@ -84,8 +84,8 @@ varies with the point. Adding a kernel means one header under `kernels/`, one en
 
 Names say what a value is and its shape: `_vec` and `_mat` suffixes, the shape in a matrix's name
 (`X_ndim_ntrain_mat` is `(n_dim, n_train)`), `hp_` for a hyperparameter, `sig2_` for a variance, and `f_val`,
-`f_grad` or `f_data` for what is observed of the target function. The full list is in
-[`NAMING_CONVENTIONS.md`](NAMING_CONVENTIONS.md).
+`f_grad` or `f_data` for what is observed of the target function. `grad` is a whole gradient and `der` one derivative of
+it. The full list is in [`NAMING_CONVENTIONS.md`](NAMING_CONVENTIONS.md).
 
 ## Model conventions
 
@@ -110,32 +110,57 @@ The sign of `sig2_f_val` decides which variances a fit searches; every gradient 
 
 | `sig2_f_val` | noise variance | `hp_sig2_k` |
 |---|---|---|
-| `0` (default) | none | closed form, if `sig2_f_grad` is also 0 |
+| `0` (default) | none | closed form, if the gradient data has no noise either |
 | `> 0` | `sig2_f_val`, as given | searched |
 | `< 0` | `hp_sig2_f_val`, searched | searched |
 
 ### Gradient-enhanced models
 
-Where the gradients of the target function are known at the training points, a model can fit them with the values. Set
-`TrainingData::f_grad_train_ndim_ntrain_mat`, `(n_dim, n_train)`, and every entry point takes it from there:
+Where derivatives of the target function are known at the training points, a model can fit them with the values. Set
+`TrainingData::f_grad_train_ndimwder_ntrainwder_mat`, `(n_dim, n_train)`, and every entry point takes it from there:
 
 ```cpp
-train_data.f_grad_train_ndim_ntrain_mat = f_grad_ndim_ntrain_mat;
+train_data.f_grad_train_ndimwder_ntrainwder_mat = f_grad_ndim_ntrain_mat;
 train_data.sig2_f_grad = 1e-4;  // the noise variance on the gradients: 0, known, or < 0 to estimate it
 ```
 
-- **Rows.** Each point owns its value row and then one gradient row per dimension, so `Sigma` has `n_row = n_train
-  (n_dim + 1)` rows, and every cost below in `n_row` is that many.
+The derivatives may cover only some of the points, some of the inputs, or both. **The order matters:** in the training
+data, put the points with derivatives before the others, and the inputs with derivatives before the others. Every query
+must list its inputs in that same order; its points can be in any order. GpFlash cannot detect a wrong order, which fits
+the wrong model without an error. Then set how many there are:
+
+```cpp
+train_data.n_train_w_der = 40;  // derivatives at the first 40 points, 0 (default) for all
+train_data.n_dim_w_der = 2;     // in the first 2 inputs, 0 (default) for all
+train_data.f_grad_train_ndimwder_ntrainwder_mat = f_grad_ndimwder_ntrainwder_mat;  // (2, 40)
+```
+
+- **Rows.** Each point owns its value row, followed by one derivative row per input with derivatives if it has any, so
+  `Sigma` has `n_row = n_train + n_train_w_der n_dim_w_der` rows, `n_train (n_dim + 1)` with every derivative. The
+  costs below are in terms of `n_row`.
 - **`K`.** The block of points `i` and `j`, with `r = x_i - x_j`, holds the covariances of the value and the gradient at
-  each: `[k, -d(k)/d(r)^T; d(k)/d(r), -d^2(k)/d(r)^2]`. The gradient rows' diagonal depends on `hp_gamma`, so `W` is not
-  `I`.
-- **`V`.** `sig2_f_val` on the value rows and `sig2_f_grad` on the gradient rows, one value for every dimension.
-  `sig2_f_grad` follows the table above, estimated as `hp_sig2_f_grad`.
-- **Mean model.** Its basis gains the derivative of each function on the gradient rows, with the same weights.
+  each: `[k, -d(k)/d(r)^T; d(k)/d(r), -d^2(k)/d(r)^2]`, less the rows and columns not given. The derivative rows'
+  diagonal depends on `hp_gamma`, so `W` is not `I`.
+- **`V`.** `sig2_f_val` on the value rows and `sig2_f_grad` on the derivative rows. `sig2_f_grad` follows the table
+  above, estimated as `hp_sig2_f_grad`. `sig2_f_grad_vec` gives a known noise variance per input instead, for inputs of
+  different units.
+- **Mean model.** Its basis gains the derivative of each function on the derivative rows, with the same weights.
 - **Fit.** `hp_sig2_f_grad` carries the units of a gradient squared, so `OptzOptions::hp_sig2_f_grad_lb`, `_ub` and
   `_init` are multiples of the mean square of the gradient data, not of the values' residual variance.
 - **Posterior.** It is the posterior of the target function, so a query, the posterior gradient, the joint posterior and
-  the cache all work as they do without gradient data.
+  the cache all work as they do without gradient data. They cover every input, with derivatives or not.
+
+More derivatives lower the error, and the fitting time follows `n_row`. So give every derivative when evaluating the
+target function dominates the cost, and those of the inputs that matter most when the fitting time does. Medians over 20
+sets of 60 noise-free points in 6 inputs, fitted with `sq_exp` on 4 threads of an M3 Pro; the error is the RMSE over the
+target function's standard deviation:
+
+| Derivatives given | `n_row` | Error, 2 inputs dominate | Error, all inputs matter | Fitting time |
+|---|---|---|---|---|
+| None | 60 | 0.081 | 0.39 | 1 ms |
+| In the first 2 inputs, which dominate in the first function | 180 | 0.045 | 0.25 | 5 to 8 ms |
+| In every input, at half the points | 240 | 0.048 | 0.19 | 7 to 11 ms |
+| All | 420 | 0.027 | 0.11 | 18 to 26 ms |
 
 ### Addressing the ill-conditioning problem
 
@@ -155,6 +180,8 @@ diagonal, the nugget is added there, and the factor is scaled back (`preconditio
 and returns the row that sets Gershgorin's bound, which the nugget's derivative needs.
 
 ## Usage
+
+[`examples/`](examples/README.md) holds complete programs in C++ and Python.
 
 Three inputs, separated by how often they change: the **data** (`TrainingData`) is fixed for a
 fit, the **hyperparameters** (`HpVal`) change every objective evaluation, and the **options**
@@ -180,7 +207,7 @@ gpflash::HpVal hp_val_struct;
 hp_val_struct.hp_gamma_vec = arma::vec(n_dim, arma::fill::ones);  // inverse length scales
 
 gpflash::ModelOptions model_opts;  // Matern52 and the constant mean model by default
-gpflash::MllResult mll_result = gpflash::eval_mll(train_data, hp_val_struct, model_opts, /*return_mll_gradient=*/true);
+gpflash::MllResult mll_result = gpflash::eval_mll(train_data, hp_val_struct, model_opts, /*return_mll_grad=*/true);
 // mll_result.mll, mll_result.mll_hp_grad_struct.d_mll_d_hp_gamma_vec, and, with sig2_f_val = 0, mll_result.hp_sig2_k
 
 // Another kernel. RatQuad reads its shape from hp_kern_extra_vec.
@@ -241,18 +268,20 @@ The posterior also offers:
 - `calc_sample_post_mat(X_ndim_npost_mat, n_sample, seed)`, joint samples of the target function. The same seed
   gives the same standard normals on every platform, so the samples agree up to rounding.
 - `condition_on_observations(obs_data)`, the posterior given `m` more observations at the same hyperparameters,
-  which extends the factor in `O(n_train^2 m)` rather than factorizing again.
+  which extends the factor in `O(n_row^2 m)` rather than factorizing again.
   `PosteriorBuildOptions::n_post_cond_obs_max` reserves room for them, at the cost of a slightly larger nugget, so
-  the posterior differs slightly from the fitted model. A gradient-enhanced posterior cannot be conditioned.
+  the posterior differs slightly from the fitted model. The observations are values, without derivatives, also for a
+  gradient-enhanced posterior.
 - `make_sample_paths(n_path, seed)`, functions drawn from the posterior, each evaluable anywhere with its gradient,
   by Matheron's rule on a random Fourier feature draw of the prior. For the squared exponential, Matérn and rational
   quadratic kernels. The paths hold the mean model weights fixed. Their variance is close to the posterior's where
   that is a fair part of `sigma_k^2`, but where it is far below, as near dense data, it can be off by a large
   factor, either way: at the default 1024 Fourier features (`SamplePathOptions::n_fourier_term`), from a few
   percent to a few times the posterior's where that is 1e-4 of `sigma_k^2`.
-- `calc_leave_one_out()`, each row predicted from all the others: its residual and variance, from one
-  `O(n_train^3)` inverse rather than `n_train` refits, at the same hyperparameters and mean model weights, and
-  `eval_prior(X_ndim_npost_mat)`, the prior at a set of points.
+- `calc_leave_one_out()`, each point predicted from all the others: its residual and variance, the standardized
+  residual and the log predictive density, from one `O(n_row^3)` inverse rather than `n_train` refits, at the same
+  hyperparameters and mean model weights. A point is left out with its derivatives.
+- `eval_prior(X_ndim_npost_mat)`, the prior at a set of points.
 - `lin_sol_sigma_residual_vec()`, the weights `v = Sigma^-1 (f_data_train - Basis hp_beta_vec)` of the posterior
   mean, `mean(x) = basis(x)^T hp_beta_vec + hp_sig2_k k_*^T v`, for code that works with the mean directly.
 
@@ -290,9 +319,9 @@ signatures.
   diagonal (`is_kern_diag_unity`) skips the preconditioner unless a symmetry model is on, the model is
   gradient-enhanced or the noise differs by point; `test_gpflash_kernel_contract` checks every kernel's
   declaration against its assembled diagonal.
-- A kernel with a varying diagonal and extra hyperparameters cannot be fitted: d(diag K)/d(extras)
-  is implemented only for symmetry models, so its gradient raises `ErrorNotImplemented`. No current
-  kernel has both.
+- A kernel with a varying diagonal and extra hyperparameters must define
+  `KernelBase::calc_d_kern_diag_d_hp_kern_extra_mat`, the diagonal's derivative in them, to be fitted. Without it, the
+  MLL gradient raises `ErrorNotImplemented`. The built-in kernels define it where they need it.
 
 **Model.**
 
@@ -312,11 +341,17 @@ signatures.
 - Repeated training points are accepted; the kernel nugget keeps `K` factorizable.
 - **An estimated noise variance is one value for every point.** Noise variances can be given per point, but
   estimating one per point is not identifiable.
-- **A gradient-enhanced model takes every gradient at every point,** for `sq_exp` and `matern_5_2`, without a symmetry
-  model. Others are refused with `ErrorNotImplemented`.
-- **One `sig2_f_grad` covers every dimension.** Where the inputs' scales differ widely, so do the gradients', and one
-  variance can only be a compromise between them. Rescale the inputs to a common range first, and the gradient data
-  with them.
+- **A gradient-enhanced model takes the same inputs' derivatives at every point that has any,** and a value at every
+  point.
+- **Gradient-enhanced models need `sq_exp`, `matern_5_2`, `rat_quad` or `periodic`,** with or without a symmetry
+  model. Other kernels are refused with `ErrorNotImplemented`. Sample paths are not available, and conditioning takes
+  values alone.
+- **A symmetry model refuses a training point on its mirror plane where the model fixes what is observed there:** an odd
+  model fixes the value at zero, and an even model the derivatives across the plane. Give such a point to an even model
+  without derivatives.
+- **An estimated `sig2_f_grad` is one value for every input.** Where the inputs' scales differ widely, so do the
+  derivatives', and one variance can only be a compromise between them. Rescale the inputs to a common range first, and
+  the gradient data with them, or give known variances in `sig2_f_grad_vec`.
 
 **Numerics.**
 
@@ -338,8 +373,9 @@ signatures.
   `[1e-3, 1e3]`, suit inputs of unit spread unless `x_spread_method` reads them relative to the spread.
 - Points far from that center, measured in length scales, lose accuracy, since a squared distance is computed from
   squared norms. A distant cluster of nearby points is the case where this matters.
-- No variance can fall below `POSITIVE_MIN` (`core/Errors.hpp`). A target too small in its units for that is refused;
-  rescale it.
+- No variance can fall below `POSITIVE_MIN` (`core/Errors.hpp`), 1e-20. Rescale a target whose values vary by less than
+  about 1e-9: a fit that estimates the noise is refused when its variance bounds fall below that, but a noise-free fit
+  is not, and only fits poorly.
 - `cond_max` must lie in `[COND_MAX_MIN, COND_MAX_LIMIT]` (`10` and `1e13`, `inputs/ModelOptions.hpp`); outside
   that the nuggets would change the model rather than regularize it.
 
@@ -394,6 +430,12 @@ cmake --build build && ctest --test-dir build
 pass `-DGPFLASH_CLANG_FORMAT=$(brew --prefix llvm@15)/bin/clang-format` to the configure step.
 
 
+`-DGPFLASH_SANITIZE=ON` builds the tests with AddressSanitizer and UndefinedBehaviorSanitizer (GCC or clang), which stop
+a test at a memory error or undefined behavior.
+
+`benchmarks/` holds a program that times GpFlash on your machine and compares two versions
+([its README](benchmarks/README.md)).
+
 ### Using GpFlash from CMake
 Install the package, then link the target `GpFlash::GpFlash`. It carries every define, compiler flag and library the
 headers need, except the optional speed flags `-funroll-loops` and `-fno-math-errno`
@@ -405,14 +447,21 @@ cmake --install build --prefix <dir>
 find_package(GpFlash CONFIG REQUIRED)  # with <dir> on CMAKE_PREFIX_PATH
 target_link_libraries(app PRIVATE GpFlash::GpFlash)
 ```
-A parent project can instead `add_subdirectory` the package, which builds no tests, and link the same target.
+A program that only evaluates saved posteriors ([Two build configurations](#two-build-configurations)) can link
+`GpFlash::Prediction` instead, which does not need NLopt:
+```cmake
+find_package(GpFlash CONFIG REQUIRED COMPONENTS Prediction)
+target_link_libraries(app PRIVATE GpFlash::Prediction)
+```
+A parent project can instead `add_subdirectory` the package, which builds no tests, and link the same targets.
 [Compiling the headers](#compiling-the-headers) is for a build that does not use CMake.
 
-Two options change what the target hands its consumers:
+Three options change what the targets hand their consumers:
 
 | Option | Default | Off |
 |---|---|---|
 | `GPFLASH_USE_HDF5` | `ON` | leaves out the [posterior cache](#posterior-caching) and HDF5; the Python module needs it on |
+| `GPFLASH_USE_NLOPT` | `ON` | leaves out `GpFlash::GpFlash`, the tests, the examples and NLopt; only `GpFlash::Prediction` remains |
 | `GPFLASH_ARMA_NO_DEBUG` | `ON` | leaves `ARMA_NO_DEBUG` to the consumer, so a Debug build keeps Armadillo's debug checks |
 
 ## Compiling the headers
@@ -457,6 +506,18 @@ Do not use `-ffast-math` or `-Ofast`: they fold `std::isfinite` to true, which d
 `core/Platform.hpp` rejects them.
 
 Link BLAS, LAPACK, HDF5's C library when the posterior cache is built, and NLopt when `optimization/` is included.
+
+### Threads
+
+`OMP_NUM_THREADS` sets the most threads GpFlash uses. Small models and small batches use fewer, because on many cores
+the waiting between threads costs more than they save. The limit also reaches a BLAS that takes its thread count from
+OpenMP, as AOCL and an OpenBLAS built with OpenMP do. An OpenBLAS built with its own threads, such as Ubuntu's default
+package, does not follow it: set `OPENBLAS_NUM_THREADS` there. With Accelerate, which chooses its own count, there is no
+limit. Define `GPFLASH_LIMIT_THREADS=0` for none elsewhere.
+
+On a machine with many cores, set `OMP_PROC_BIND=close` and `OMP_PLACES=cores`, which keep the threads on neighbouring
+cores: on 192 cores with AOCL, the log marginal likelihood with its gradient then took a third to two thirds of the time at
+500 to 2000 points. Leave both unset where several processes share the machine, or they may all bind to the same cores.
 
 ## License
 

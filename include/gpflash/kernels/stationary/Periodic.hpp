@@ -1,29 +1,218 @@
 /** Periodic.hpp -- periodic kernel: its feature map onto circles, and its derivatives. */
 #pragma once
 
-#include <armadillo>  // arma::mat, arma::vec, arma::rowvec
-#include <cmath>      // std::cos, std::sin, std::exp
-#include <cstddef>    // std::ptrdiff_t
+#include <armadillo>    // arma::mat, arma::vec
+#include <cmath>        // std::cos, std::sin
+#include <cstddef>      // std::ptrdiff_t
+#include <type_traits>  // std::true_type
 
-#include "gpflash/core/Errors.hpp"               // gpflash::ErrorInvalidInput
-#include "gpflash/core/Platform.hpp"             // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD_REDUCTION, GPFLASH_CHECK
-#include "gpflash/kernels/HpGradInputs.hpp"      // HpGradInputs
-#include "gpflash/kernels/KernelStationary.hpp"  // KernelStationary
+#include "gpflash/core/Errors.hpp"                    // gpflash::ErrorInvalidInput
+#include "gpflash/core/Platform.hpp"                  // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD_REDUCTION
+#include "gpflash/kernels/HpGradInputs.hpp"           // HpGradInputs
+#include "gpflash/kernels/KernelStationaryFGrad.hpp"  // KernelStationaryFGrad
+#include "gpflash/kernels/SqExpLoops.hpp"             // SqExpLoops
 
 namespace gpflash {
 namespace kernel {
 
+// KernelStationaryFGrad.hpp's terms of the periodic kernel. With amp = hp_amplitude_l, theta = pi gamma_l r_l and the
+// scaled features ydot = amp [cos, sin] of the phase 2 pi gamma_l (x_l - center_l), rdot_norm^2 is the sum over l of
+// 4 amp^2 sin^2(theta), so
+//
+//     hr_l       = 2 pi gamma_l amp^2 sin(2 theta)
+//     d_hr_d_r_l = (2 pi gamma_l)^2 amp^2 cos(2 theta)
+//
+// Its sine and cosine come from the two points' features by the angle-difference identities:
+//
+//     amp^2 sin(2 theta) = ydot_sin_i ydot_cos_j - ydot_cos_i ydot_sin_j
+//     amp^2 cos(2 theta) = ydot_cos_i ydot_cos_j + ydot_sin_i ydot_sin_j
+struct PeriodicHrTerms {
+    using HasExtrasInHr = std::true_type;
+
+    // d(2 theta_l)/d(r_l).
+    static double calc_phase_per_r(const double hp_gamma) { return 2.0 * arma::datum::pi * hp_gamma; }
+
+    // ydot_shared_ptr[i_feature shared_stride] is the feature of the point every pair shares. Its mirror image keeps
+    // the cosine and negates the sine.
+    class InputPairs {
+       public:
+        InputPairs(
+                const arma::mat& Ydot_ntrain_nfeature_mat,
+                const double* hp_gamma_ptr,
+                const std::ptrdiff_t n_dim,
+                const std::ptrdiff_t i_dim,
+                const double* ydot_shared_ptr,
+                const std::ptrdiff_t shared_stride,
+                const double mirror_sign)
+                : ydot_cos_ptr_(Ydot_ntrain_nfeature_mat.colptr(static_cast<arma::uword>(i_dim))),
+                  ydot_sin_ptr_(Ydot_ntrain_nfeature_mat.colptr(static_cast<arma::uword>(n_dim + i_dim))),
+                  ydot_cos_shared_(ydot_shared_ptr[i_dim * shared_stride]),
+                  ydot_sin_shared_(mirror_sign * ydot_shared_ptr[(n_dim + i_dim) * shared_stride]),
+                  phase_per_r_(calc_phase_per_r(hp_gamma_ptr[i_dim])) {}
+
+        double calc_hr(const std::ptrdiff_t i_train) const {
+            return phase_per_r_
+                    * (ydot_sin_ptr_[i_train] * ydot_cos_shared_ - ydot_cos_ptr_[i_train] * ydot_sin_shared_);
+        }
+        double calc_d_hr_d_r(const std::ptrdiff_t i_train) const {
+            return phase_per_r_ * phase_per_r_
+                    * (ydot_cos_ptr_[i_train] * ydot_cos_shared_ + ydot_sin_ptr_[i_train] * ydot_sin_shared_);
+        }
+        double calc_rdot_sq(const std::ptrdiff_t i_train) const {
+            const double rdot_cos = ydot_cos_ptr_[i_train] - ydot_cos_shared_;
+            const double rdot_sin = ydot_sin_ptr_[i_train] - ydot_sin_shared_;
+            return rdot_cos * rdot_cos + rdot_sin * rdot_sin;
+        }
+
+       private:
+        const double* ydot_cos_ptr_;
+        const double* ydot_sin_ptr_;
+        double ydot_cos_shared_;
+        double ydot_sin_shared_;
+        double phase_per_r_;
+    };
+
+    // From the features before hp_amplitude scales them.
+    template <bool kHasMirror>
+    class HpPair : public InputDifference<kHasMirror> {
+       public:
+        HpPair(const HpGradInputs& hp_grad_inputs,
+               const int idx_point_i,
+               const int idx_point_j,
+               const double* mirror_sign_ptr)
+                : InputDifference<kHasMirror>(hp_grad_inputs, idx_point_i, idx_point_j, mirror_sign_ptr),
+                  hp_gamma_ptr_(hp_grad_inputs.hp_gamma_vec.memptr()),
+                  hp_amplitude_ptr_(hp_grad_inputs.hp_kern_extra_vec.memptr()),
+                  y_i_ptr_(hp_grad_inputs.Y_ntrain_nfeature_mat.memptr() + idx_point_i),
+                  y_j_ptr_(hp_grad_inputs.Y_ntrain_nfeature_mat.memptr() + idx_point_j),
+                  sin_offset_(
+                          static_cast<std::ptrdiff_t>(hp_grad_inputs.Y_ntrain_nfeature_mat.n_rows)
+                          * static_cast<std::ptrdiff_t>(hp_grad_inputs.hp_gamma_vec.n_elem)),
+                  n_train_(static_cast<std::ptrdiff_t>(hp_grad_inputs.Y_ntrain_nfeature_mat.n_rows)),
+                  mirror_sign_ptr_(mirror_sign_ptr) {}
+
+        double calc_hr(const int i_dim, const double /*r_dim*/) const {
+            return calc_phase_per_r(hp_gamma_ptr_[i_dim]) * calc_amplitude_sq(i_dim) * calc_sin_2theta(i_dim);
+        }
+        double calc_d_hr_d_r(const int i_dim) const {
+            const double phase_per_r = calc_phase_per_r(hp_gamma_ptr_[i_dim]);
+            return phase_per_r * phase_per_r * calc_amplitude_sq(i_dim) * calc_cos_2theta(i_dim);
+        }
+        // Compiled but never called: only a kernel whose extras move its factors needs a pair's rdot_norm^2.
+        double calc_rdot_sq(const int i_dim) const {
+            return 2.0 * calc_amplitude_sq(i_dim) * (1.0 - calc_cos_2theta(i_dim));
+        }
+
+        // The derivative of 2 theta in gamma is 2 pi r, and hr and d_hr_d_r are proportional to amp^2. For input l:
+        //
+        //     h^(gamma,l) = r hr / gamma
+        //     d(hr)/d(gamma)       = hr / gamma + r d_hr_d_r / gamma
+        //     d(d_hr_d_r)/d(gamma) = 2 d_hr_d_r / gamma - (2 pi gamma)^2 r hr / gamma
+        //
+        //     h^(amp,l) = 2 amp (1 - cos(2 theta))
+        //     d(hr)/d(amp)       = 2 hr / amp
+        //     d(d_hr_d_r)/d(amp) = 2 d_hr_d_r / amp
+        void add_hp_grad(
+                const int i_dim,
+                const double r_dim,
+                const double A_val,
+                const double A_hr,
+                const double A_d_hr_d_r,
+                double* d_mll_d_hp_gamma_ptr,
+                double* d_mll_d_hp_kern_extra_ptr) const {
+            const double two_pi = 2.0 * arma::datum::pi;
+            const double phase_per_r = calc_phase_per_r(hp_gamma_ptr_[i_dim]);
+            const double hp_amplitude = hp_amplitude_ptr_[i_dim];
+            const double sin_2theta = calc_sin_2theta(i_dim);
+            const double cos_2theta = calc_cos_2theta(i_dim);
+            const double amplitude_sq = calc_amplitude_sq(i_dim);
+            const double hr_over_hp_gamma = two_pi * amplitude_sq * sin_2theta;
+            const double d_hr_d_r_over_hp_gamma = two_pi * phase_per_r * amplitude_sq * cos_2theta;
+            d_mll_d_hp_gamma_ptr[i_dim] += A_val * (r_dim * hr_over_hp_gamma)
+                    + A_hr * (hr_over_hp_gamma + r_dim * d_hr_d_r_over_hp_gamma)
+                    + A_d_hr_d_r
+                            * (2.0 * d_hr_d_r_over_hp_gamma - r_dim * (phase_per_r * phase_per_r) * hr_over_hp_gamma);
+            if (d_mll_d_hp_kern_extra_ptr)
+                d_mll_d_hp_kern_extra_ptr[i_dim] += 2.0 * hp_amplitude
+                        * (A_val * (1.0 - cos_2theta) + A_hr * (phase_per_r * sin_2theta)
+                           + A_d_hr_d_r * (phase_per_r * phase_per_r * cos_2theta));
+        }
+
+       private:
+        double calc_amplitude_sq(const int i_dim) const { return hp_amplitude_ptr_[i_dim] * hp_amplitude_ptr_[i_dim]; }
+        double calc_y_sin_j(const int i_dim) const {
+            const double y_sin_j = y_j_ptr_[sin_offset_ + i_dim * n_train_];
+            return kHasMirror ? mirror_sign_ptr_[i_dim] * y_sin_j : y_sin_j;
+        }
+        double calc_sin_2theta(const int i_dim) const {
+            return y_i_ptr_[sin_offset_ + i_dim * n_train_] * y_j_ptr_[i_dim * n_train_]
+                    - y_i_ptr_[i_dim * n_train_] * calc_y_sin_j(i_dim);
+        }
+        double calc_cos_2theta(const int i_dim) const {
+            return y_i_ptr_[i_dim * n_train_] * y_j_ptr_[i_dim * n_train_]
+                    + y_i_ptr_[sin_offset_ + i_dim * n_train_] * calc_y_sin_j(i_dim);
+        }
+
+        const double* hp_gamma_ptr_;
+        const double* hp_amplitude_ptr_;
+        const double* y_i_ptr_;  // point i's row of Y_ntrain_nfeature_mat, a feature every n_train_ entries
+        const double* y_j_ptr_;
+        std::ptrdiff_t sin_offset_;  // from an input's cosine to its sine
+        std::ptrdiff_t n_train_;
+        const double* mirror_sign_ptr_;
+    };
+
+    static double calc_d_hr_d_r_at_zero(
+            const double hp_gamma, const double* hp_amplitude_ptr, const std::ptrdiff_t i_dim) {
+        const double scaled_phase_per_r = calc_phase_per_r(hp_gamma) * hp_amplitude_ptr[i_dim];
+        return scaled_phase_per_r * scaled_phase_per_r;
+    }
+    static double calc_d2_hr_d_r_d_hp_gamma_at_zero(
+            const double hp_gamma, const double* hp_amplitude_ptr, const std::ptrdiff_t i_dim) {
+        const double hp_amplitude = hp_amplitude_ptr[i_dim];
+        return 4.0 * arma::datum::pi * calc_phase_per_r(hp_gamma) * hp_amplitude * hp_amplitude;
+    }
+    static double calc_d2_hr_d_r_d_hp_kern_extra_at_zero(
+            const double hp_gamma, const double* hp_amplitude_ptr, const std::ptrdiff_t i_dim) {
+        const double phase_per_r = calc_phase_per_r(hp_gamma);
+        return 2.0 * phase_per_r * phase_per_r * hp_amplitude_ptr[i_dim];
+    }
+
+    // hr_vec at r_vec = x' - x_i is linear in ydot', so hr_vec . lin_sol_der = ydot' . b_i, and ydot_i . b_i = 0.
+    static void fill_mean_post_b(
+            const int n_dim,
+            const int n_dim_w_der,
+            const double* ydot_train_ptr,
+            const double* hp_gamma_ptr,
+            const double* lin_sol_der_ptr,
+            double* b_ptr) {
+        for (int i_dim = 0; i_dim < n_dim; ++i_dim) {
+            const double scaled_lin_sol_der =
+                    i_dim < n_dim_w_der ? calc_phase_per_r(hp_gamma_ptr[i_dim]) * lin_sol_der_ptr[i_dim] : 0.0;
+            b_ptr[i_dim] = -scaled_lin_sol_der * ydot_train_ptr[n_dim + i_dim];
+            b_ptr[n_dim + i_dim] = scaled_lin_sol_der * ydot_train_ptr[i_dim];
+        }
+    }
+    // sum_i q_i hr_l, of which each term is a product of the query and the point: q_sum is not read.
+    static double calc_q_hr_sum(
+            const double hp_gamma,
+            const double* ydot_post_ptr,
+            const double /*q_sum*/,
+            const double* q_ydot_sum_ptr,
+            const int i_dim,
+            const int n_dim) {
+        return calc_phase_per_r(hp_gamma)
+                * (ydot_post_ptr[n_dim + i_dim] * q_ydot_sum_ptr[i_dim]
+                   - ydot_post_ptr[i_dim] * q_ydot_sum_ptr[n_dim + i_dim]);
+    }
+};
+
 // k = exp(-2 sum_d hp_amplitude_d^2 sin^2(theta_d)),   theta_d = pi hp_gamma_d r_d,   r_d = x_id - x_jd.
 //
-// In raw x that sum is no function of the scaled distance. Placing each coordinate on a circle at the per-point
-// phase 2 pi hp_gamma_d x_d makes it one, with hp_gamma the phase frequency and hp_amplitude the feature length
-// scales assembly reads. A pair's angle relates to the per-point phase by phase_i - phase_j = 2 theta, so the
-// gradients' sin(2 theta) is the sine of the phase difference.
-//
-// In those feature coordinates the kernel is exp(-0.5 ||rdot_vec||^2), so it derives KernelStationary and its
-// value loops below are the squared-exponential's. The feature map and the gradients are the kernel's own,
-// carrying hp_gamma through the map rather than as a length scale.
-class Periodic final : public KernelStationary {
+// In raw x that sum is no function of the scaled distance. Placing each coordinate on a circle of radius
+// hp_amplitude_d, at the per-point phase 2 pi hp_gamma_d x_d, makes it one: k = exp(-0.5 ||rdot_vec||^2), so the loops
+// are the squared exponential's. The feature map and the derivatives through it (PeriodicHrTerms) are the kernel's own.
+class Periodic final : public SqExpLoops<KernelStationaryFGrad<PeriodicHrTerms>> {
    public:
     const char* kernel_name() const override { return "periodic"; }
     KernelId kernel_id() const override { return KernelId::Periodic; }
@@ -123,45 +312,18 @@ class Periodic final : public KernelStationary {
         return ydot_nfeature_vec;
     }
 
-    // ── The value, squared-exponential in feature coordinates ─────────────────
-    // hp_amplitude is already in the feature length scales, so the loops ignore the extras pointer. s^(k) is 1,
-    // so the value is c^(k) itself and only c^(rdot) = s^(rdot) c^(k) needs a product, with s^(rdot) = -1.
-    void calc_kern_val_inplace(
-            double* GPFLASH_RESTRICT rdot_sq_norm_ptr,
-            const std::ptrdiff_t n_elem,
-            const double* /*hp_kern_extra_ptr*/) const override {
-        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem)
-            rdot_sq_norm_ptr[i_elem] = std::exp(-0.5 * rdot_sq_norm_ptr[i_elem]);
-    }
-
-    void calc_kern_val_and_common_rdot_inplace(
-            double* GPFLASH_RESTRICT rdot_sq_norm_ptr,
-            const std::ptrdiff_t n_elem,
-            const double* /*hp_kern_extra_ptr*/,
-            double* GPFLASH_RESTRICT kern_common_rdot_ptr_out) const override {
-        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) {
-            const double kern_common_k = std::exp(-0.5 * rdot_sq_norm_ptr[i_elem]);
-            rdot_sq_norm_ptr[i_elem] = kern_common_k;
-            kern_common_rdot_ptr_out[i_elem] = -kern_common_k;
-        }
-    }
-
     // ── The MLL gradient ──────────────────────────────────────────────────────
-    // alpha = gamma and alpha = hp_amplitude, both accumulated in one pass over [idx_b_begin, idx_b_end), with
+    // alpha = gamma and alpha = amp, the hp_amplitude, both accumulated in one pass over [idx_b_begin, idx_b_end), with
     // A_ptr already carrying c^(rdot):
     //
     //     sum_row_a = sum_b A_ab h^(gamma,l)_ab   into d_mll_d_hp_gamma_ptr
-    //     sum_row_a = sum_b A_ab h^(a,l)_ab       into d_mll_d_hp_kern_extra_ptr
+    //     sum_row_a = sum_b A_ab h^(amp,l)_ab     into d_mll_d_hp_kern_extra_ptr
     //
-    // with, from k = exp(-2 sum_d hp_amplitude_d^2 sin^2(theta_d)) and theta_d = pi hp_gamma_d r_d,
+    //     h^(gamma,l) = 2 pi hp_amplitude_l^2 r_l sin(2 theta_l),   h^(amp,l) = 4 hp_amplitude_l sin^2(theta_l)
     //
-    //     h^(gamma,l) = 2 pi hp_amplitude_l^2 r_l sin(2 theta_l),   h^(a,l) = 4 hp_amplitude_l sin^2(theta_l)
-    //
-    // Here 2 theta_l is the phase difference phase_i - phase_j, so sin(2 theta) and sin^2(theta) come from the
-    // two points' stored cosines and sines by the angle-difference identities, calling no trigonometric function.
-    // This kernel always declares hp_amplitude, so the caller always provides d_mll_d_hp_kern_extra_ptr and both
-    // sums are written.
-    void add_hp_gradient_contribution(
+    // from the two points' stored cosines and sines, calling no trigonometric function (PeriodicHrTerms). This kernel
+    // always declares hp_amplitude, so the caller always provides d_mll_d_hp_kern_extra_ptr.
+    void add_hp_grad_contribution(
             const HpGradInputs& hp_grad_inputs,
             const int idx_a,
             const int idx_b_begin,
@@ -169,7 +331,7 @@ class Periodic final : public KernelStationary {
             const double* GPFLASH_RESTRICT A_ptr,
             double* GPFLASH_RESTRICT d_mll_d_hp_gamma_ptr,
             double* GPFLASH_RESTRICT d_mll_d_hp_kern_extra_ptr) const override {
-        add_hp_gamma_and_amplitude_gradient_contribution</*kHasMirror=*/false>(
+        add_hp_gamma_and_amplitude_grad_contribution</*kHasMirror=*/false>(
                 hp_grad_inputs,
                 idx_a,
                 idx_b_begin,
@@ -182,7 +344,7 @@ class Periodic final : public KernelStationary {
 
     // The same at the pair (x_a, S x_b), for the mirrored term of a symmetry model. Negating x_bl keeps its cosine
     // and negates its sine, so only the sine and the separation take the sign.
-    void add_hp_gradient_contribution_mirrored(
+    void add_hp_grad_contribution_mirrored(
             const HpGradInputs& hp_grad_inputs,
             const int idx_a,
             const int idx_b_begin,
@@ -191,7 +353,7 @@ class Periodic final : public KernelStationary {
             const arma::vec& mirror_sign_vec,
             double* GPFLASH_RESTRICT d_mll_d_hp_gamma_ptr,
             double* GPFLASH_RESTRICT d_mll_d_hp_kern_extra_ptr) const override {
-        add_hp_gamma_and_amplitude_gradient_contribution</*kHasMirror=*/true>(
+        add_hp_gamma_and_amplitude_grad_contribution</*kHasMirror=*/true>(
                 hp_grad_inputs,
                 idx_a,
                 idx_b_begin,
@@ -202,78 +364,11 @@ class Periodic final : public KernelStationary {
                 d_mll_d_hp_kern_extra_ptr);
     }
 
-    // ── The posterior input-space gradient, in raw input space ────────────────
-    // q^T H^(r) for one query point, taken with respect to the raw input rather than its features:
-    //
-    //     (q^T H^(r))_l = sum_i q_i h^(r,l)_i,   h^(r,l)_i = 2 pi hp_gamma_l hp_amplitude_l^2 sin(2 theta_il)
-    //
-    // with c^(rdot) already folded into q. Pairing the cosine axis of one point against the sine axis of the other
-    // yields sin(2 theta) with no trigonometric call, and hp_amplitude_l^2 arrives with the arguments, both axes of
-    // dimension l having been scaled by hp_amplitude_l.
-    arma::vec calc_kern_q_Hr_prod_vec(
-            const arma::mat& Ydot_ntrain_nfeature_mat,  // (n_train, 2 n_dim) so each feature axis is unit-stride
-            const arma::vec& ydot_post_vec,
-            const arma::vec& hp_gamma_vec,
-            const arma::vec& q_vec) const override {
-        const int n_train = static_cast<int>(Ydot_ntrain_nfeature_mat.n_rows);
-        const int n_dim = static_cast<int>(hp_gamma_vec.n_elem);
-        // A postcondition on library-computed feature arrays: a mismatch would read the wrong dimension's sine
-        // axis and return a plausible gradient.
-        GPFLASH_CHECK(check_feature_width(ydot_post_vec.n_elem, Ydot_ntrain_nfeature_mat.n_cols, n_dim));
-
-        const double* GPFLASH_RESTRICT q_ptr = q_vec.memptr();
-        arma::vec q_Hr_prod_vec(n_dim);
-
-        // Per input dimension, from its two feature axes.
-        for (int i_dim = 0; i_dim < n_dim; ++i_dim) {
-            const double* GPFLASH_RESTRICT ydot_cos_train_ptr = Ydot_ntrain_nfeature_mat.colptr(i_dim);
-            const double* GPFLASH_RESTRICT ydot_sin_train_ptr = Ydot_ntrain_nfeature_mat.colptr(n_dim + i_dim);
-            const double ydot_cos_post = ydot_post_vec(i_dim);
-            const double ydot_sin_post = ydot_post_vec(n_dim + i_dim);
-
-            // The cross product of the query and training axes is sin(2 theta).
-            double q_sin_2theta_sum = 0.0;
-            GPFLASH_OMP_SIMD_REDUCTION(+ : q_sin_2theta_sum)
-            for (int i_train = 0; i_train < n_train; ++i_train)
-                q_sin_2theta_sum += q_ptr[i_train]
-                        * (ydot_sin_post * ydot_cos_train_ptr[i_train] - ydot_cos_post * ydot_sin_train_ptr[i_train]);
-
-            q_Hr_prod_vec(i_dim) = (2.0 * arma::datum::pi) * hp_gamma_vec(i_dim) * q_sin_2theta_sum;
-        }
-
-        return q_Hr_prod_vec;
-    }
-
-    // The same gradient for a batch of query points, returned as (n_dim_input, n_post), half the rows of the
-    // feature-space arguments it is built from.
-    arma::mat calc_kern_q_Hr_prod_mat(
-            const arma::mat& Ydot_nfeature_npost_mat,
-            const arma::mat& q_ydot_sum_nfeature_npost_mat,
-            const arma::rowvec& /*q_sum_row*/,
-            const arma::vec& hp_gamma_vec) const override {
-        const int n_dim = static_cast<int>(hp_gamma_vec.n_elem);
-        const int n_post = static_cast<int>(Ydot_nfeature_npost_mat.n_cols);
-        const arma::vec dim_scale_vec = (2.0 * arma::datum::pi) * hp_gamma_vec;
-        arma::mat q_Hr_prod_ndim_npost_mat(n_dim, n_post);
-
-        // The same axis cross product, the caller's q_ydot_sum_nfeature_npost_mat already holding the q-weighted
-        // training sums. Query outer, so all three matrices are walked down one column at a time.
-        for (int i_post = 0; i_post < n_post; ++i_post) {
-            for (int i_dim = 0; i_dim < n_dim; ++i_dim)
-                q_Hr_prod_ndim_npost_mat(i_dim, i_post) = dim_scale_vec(i_dim)
-                        * (Ydot_nfeature_npost_mat(n_dim + i_dim, i_post) * q_ydot_sum_nfeature_npost_mat(i_dim, i_post)
-                           - Ydot_nfeature_npost_mat(i_dim, i_post)
-                                   * q_ydot_sum_nfeature_npost_mat(n_dim + i_dim, i_post));
-        }
-
-        return q_Hr_prod_ndim_npost_mat;
-    }
-
    private:
     // Both sums over [idx_b_begin, idx_b_end), the second point mirrored where kHasMirror is set. The mirror is a
     // template parameter so the unmirrored path carries none of its arithmetic.
     template <bool kHasMirror>
-    static void add_hp_gamma_and_amplitude_gradient_contribution(
+    GPFLASH_SIMD_CLONES static void add_hp_gamma_and_amplitude_grad_contribution(
             const HpGradInputs& hp_grad_inputs,
             const int idx_a,
             const int idx_b_begin,
@@ -342,16 +437,6 @@ class Periodic final : public KernelStationary {
     // n_period_across_data periods across each dimension's range.
     static arma::vec calc_inv_period_vec(const arma::vec& data_range_vec, const double n_period_across_data) {
         return n_period_across_data / data_range_vec;
-    }
-
-    static void check_feature_width(
-            const arma::uword n_feature_post, const arma::uword n_feature_train, const int n_dim) {
-        const arma::uword n_feature_expected = static_cast<arma::uword>(2 * n_dim);
-        if (n_feature_post != n_feature_expected || n_feature_train != n_feature_expected)
-            throw gpflash::ErrorInvalidInput(
-                    "gpflash::kernel::Periodic::calc_kern_q_Hr_prod_vec: the feature-space arguments must hold "
-                    "twice as many features as hp_gamma_vec has elements, one cosine and one sine axis per input "
-                    "dimension.");
     }
 };
 

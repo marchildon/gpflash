@@ -188,8 +188,9 @@ class GpPosterior {
     }
 
     // ── Leave-one-out and the prior ──────────────────────────────────────────
-    // At every row, training point or conditioned observation: the residual and variance the other rows give there, at
-    // the same hyperparameters and mean model weights, from one O(n_train^3) inverse (PosteriorLeaveOneOut.hpp).
+    // At every point, conditioned observations included: the residual and variance the other points give there, and two
+    // scores of that prediction, at the same hyperparameters and mean model weights, from one O(n_row^3) inverse
+    // (PosteriorLeaveOneOut.hpp).
     LeaveOneOutResult calc_leave_one_out() const {
         return gpflash::detail::calc_leave_one_out_precompute(kern_fun(), post_precompute_);
     }
@@ -201,7 +202,7 @@ class GpPosterior {
 
     // ── Conditioning on more observations ────────────────────────────────────
     // Conditions this posterior on obs_data, with its known noise, at the same hyperparameters, nugget and mean model
-    // weights: the factor gains their rows, O(n_train^2 m) (PosteriorCondition.hpp). post_model_info()'s mll and
+    // weights: the factor gains their rows, O(n_row^2) each (PosteriorCondition.hpp). post_model_info()'s mll and
     // input_hash stay the build's.
     void condition_on_observations_inplace(const TrainingData& obs_data) {
         gpflash::detail::condition_precompute_inplace(kern_fun(), post_precompute_, post_model_info_, obs_data);
@@ -255,8 +256,8 @@ class GpPosterior {
     // ── The posterior mean's weights ─────────────────────────────────────────
     // v = Sigma^-1 (f_data_train - Basis hp_beta_vec), (n_row), so mean(x) = basis(x)^T hp_beta_vec + hp_sig2_k k_*^T
     // v, with k_* the kernel's correlation between the training rows and f(x), and Sigma the training covariance with
-    // its nugget and noise. Gradient-enhanced, each point owns n_dim + 1 consecutive rows: its value, then its gradient
-    // in the units of x. Conditioning on observations appends their rows.
+    // its nugget and noise. Gradient-enhanced, the row of each point's value is followed by those of its derivatives,
+    // if it has any, in the units of x (KernMatRowLayout.hpp). Conditioning on observations appends their rows.
     const arma::vec& lin_sol_sigma_residual_vec() const { return post_precompute_.lin_sol_sigma_residual_vec; }
 
     // ── What this posterior can answer ───────────────────────────────────────

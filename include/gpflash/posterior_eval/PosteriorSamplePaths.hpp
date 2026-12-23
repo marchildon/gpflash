@@ -37,6 +37,7 @@
 #include <utility>  // std::move
 
 #include "gpflash/core/Errors.hpp"                          // ErrorInvalidInput, ErrorNotImplemented, the checks
+#include "gpflash/core/Platform.hpp"                        // ScopedThreadLimit
 #include "gpflash/core/RandomDraw.hpp"                      // draw_std_normal_val, draw_uniform_val
 #include "gpflash/inputs/HpVal.hpp"                         // calc_hp_kern_extra_ptr
 #include "gpflash/kernels/KernelDispatch.hpp"               // kernel_by_id
@@ -73,10 +74,10 @@ class PosteriorSamplePaths {
             : kernel_id_(kern_fun.kernel_id()) {
         const char* caller = "GpPosterior::make_sample_paths";
         detail::check_positive_count(n_path, "n_path", caller);
-        if (post_precompute.has_f_grad)
+        if (post_precompute.has_f_grad())
             throw ErrorInvalidInput(
                     detail::error_prefix(caller, "the posterior")
-                    + " is gradient-enhanced, whose paths would need the gradient rows' features; sample paths of a "
+                    + " is gradient-enhanced, whose paths would need the derivative rows' features; sample paths of a "
                       "gradient-enhanced posterior are not supported.");
         detail::check_positive_count(sample_path_opts.n_fourier_term, "SamplePathOptions::n_fourier_term", caller);
         detail::check_has_variance_data(
@@ -90,6 +91,8 @@ class PosteriorSamplePaths {
         const arma::uword n_feature = static_cast<arma::uword>(post_precompute.n_feature);
         const arma::uword n_train = static_cast<arma::uword>(post_precompute.n_train);
         const arma::uword n_fourier_term = static_cast<arma::uword>(sample_path_opts.n_fourier_term);
+        const ScopedThreadLimit thread_limit(calc_n_thread_post_var(
+                static_cast<std::ptrdiff_t>(n_train * (n_fourier_term + static_cast<arma::uword>(n_path)))));
         const double* hp_kern_extra_ptr = detail::calc_hp_kern_extra_ptr(post_precompute.hp_kern_extra_vec);
         std::mt19937_64 rng(seed);
 
@@ -153,6 +156,7 @@ class PosteriorSamplePaths {
                     });
             return path_val_npost_npath_mat;
         }
+        const ScopedThreadLimit thread_limit(calc_n_thread_post_var(calc_n_eval_entry(n_post)));
         const kernel::KernelBase& kern_fun = kernel::kernel_by_id(kernel_id_);
         const detail::PostCrossCovBatch post_cross_cov =
                 detail::build_post_cross_cov_batch(kern_fun, post_precompute_, X_ndim_npost_mat, false);
@@ -164,10 +168,10 @@ class PosteriorSamplePaths {
         return path_val_npost_npath_mat;
     }
 
-    // Point p on path idx_path_vec(p), and with return_gradient its gradient: for a caller whose points differ by path,
+    // Point p on path idx_path_vec(p), and with return_grad its gradient: for a caller whose points differ by path,
     // as each path's own optimization does.
     SamplePathResult eval_paired(
-            const arma::mat& X_ndim_npost_mat, const arma::uvec& idx_path_vec, const bool return_gradient) const {
+            const arma::mat& X_ndim_npost_mat, const arma::uvec& idx_path_vec, const bool return_grad) const {
         const char* caller = "PosteriorSamplePaths::eval_paired";
         detail::check_post_points(
                 X_ndim_npost_mat, post_precompute_, /*check_finite=*/true, "X_ndim_npost_mat", caller);
@@ -182,31 +186,33 @@ class PosteriorSamplePaths {
         if (n_post > n_post_block) {
             SamplePathResult sample_path_result;
             sample_path_result.path_val_vec.set_size(n_post);
-            if (return_gradient)
+            if (return_grad)
                 sample_path_result.d_path_val_d_x_post_ndim_npost_mat.set_size(X_ndim_npost_mat.n_rows, n_post);
             detail::for_each_post_block(
                     n_post, n_post_block, [&](const arma::uword idx_begin, const arma::uword idx_last) {
                         const SamplePathResult block_result = eval_paired(
                                 arma::mat(X_ndim_npost_mat.cols(idx_begin, idx_last)),
                                 arma::uvec(idx_path_vec.subvec(idx_begin, idx_last)),
-                                return_gradient);
+                                return_grad);
                         sample_path_result.path_val_vec.subvec(idx_begin, idx_last) = block_result.path_val_vec;
-                        if (return_gradient)
+                        if (return_grad)
                             sample_path_result.d_path_val_d_x_post_ndim_npost_mat.cols(idx_begin, idx_last) =
                                     block_result.d_path_val_d_x_post_ndim_npost_mat;
                     });
             return sample_path_result;
         }
+        const ScopedThreadLimit thread_limit(calc_n_thread_post_var(calc_n_eval_entry(n_post)));
         const kernel::KernelBase& kern_fun = kernel::kernel_by_id(kernel_id_);
         // Not const: the gradient below scales its c^(rdot) in place.
         detail::PostCrossCovBatch post_cross_cov =
-                detail::build_post_cross_cov_batch(kern_fun, post_precompute_, X_ndim_npost_mat, return_gradient);
+                detail::build_post_cross_cov_batch(kern_fun, post_precompute_, X_ndim_npost_mat, return_grad);
         const arma::mat& Ydot_nfeature_npost_mat = post_cross_cov.Ydot_nfeature_npost_mat;
         const double parity_sign = post_precompute_.symmetry_spec.parity_sign();
         const bool is_symmetry = post_precompute_.symmetry_spec.is_on();
-        const arma::vec feature_mirror_sign_vec = is_symmetry
-                ? kern_fun.calc_feature_mirror_sign_vec(post_precompute_.symmetry_spec.mirror_sign_vec)
-                : arma::vec();
+        arma::vec feature_mirror_sign_vec;
+        if (is_symmetry)
+            feature_mirror_sign_vec =
+                    kern_fun.calc_feature_mirror_sign_vec(post_precompute_.symmetry_spec.mirror_sign_vec);
 
         // The update term, sigma_k^2 k_*^T v per point, and the mean model. Each point reads its own path's columns of
         // v and w in place, rather than through a gathered copy per point.
@@ -220,23 +226,23 @@ class PosteriorSamplePaths {
 
         // The prior draw, f(x) = w^T cos(Omega^T ydot + phase), and its mirrored term.
         arma::mat sin_nfourierterm_npost_mat;
+        arma::mat* sin_mat_ptr = return_grad ? &sin_nfourierterm_npost_mat : nullptr;
         path_val_vec += calc_paired_col_dot_vec(
-                calc_fourier_cos_mat(Ydot_nfeature_npost_mat, return_gradient ? &sin_nfourierterm_npost_mat : nullptr),
+                calc_fourier_cos_mat(Ydot_nfeature_npost_mat, sin_mat_ptr),
                 fourier_weight_nfourierterm_npath_mat_,
                 idx_path_vec);
         arma::mat Ydot_mirror_nfeature_npost_mat, sin_mirror_nfourierterm_npost_mat;
         if (is_symmetry) {
             Ydot_mirror_nfeature_npost_mat =
                     detail::calc_mirrored_points_mat(Ydot_nfeature_npost_mat, feature_mirror_sign_vec);
+            arma::mat* sin_mirror_mat_ptr = return_grad ? &sin_mirror_nfourierterm_npost_mat : nullptr;
             path_val_vec += parity_sign
                     * calc_paired_col_dot_vec(
-                                    calc_fourier_cos_mat(
-                                            Ydot_mirror_nfeature_npost_mat,
-                                            return_gradient ? &sin_mirror_nfourierterm_npost_mat : nullptr),
+                                    calc_fourier_cos_mat(Ydot_mirror_nfeature_npost_mat, sin_mirror_mat_ptr),
                                     fourier_weight_nfourierterm_npath_mat_,
                                     idx_path_vec);
         }
-        if (!return_gradient) return sample_path_result;
+        if (!return_grad) return sample_path_result;
 
         // The update term's gradient, as the posterior mean's with v in place of Sigma^-1 r (PosteriorGrad.hpp).
         // kern_common_rdot memory: IN c^(rdot), OUT q = c^(rdot) .* v, each point with its own path's v.
@@ -284,6 +290,11 @@ class PosteriorSamplePaths {
     // Points per block, for a query's (n_train, n_post) and (n_fourier_term, n_post) matrices.
     arma::uword calc_n_post_block() const {
         return detail::calc_n_post_block(std::max(update_weight_ntrain_npath_mat_.n_rows, phase_vec_.n_elem));
+    }
+
+    // The entries an evaluation at n_post points forms: the cross-covariance's and the Fourier features'.
+    std::ptrdiff_t calc_n_eval_entry(const arma::uword n_post) const {
+        return static_cast<std::ptrdiff_t>(n_post * (update_weight_ntrain_npath_mat_.n_rows + phase_vec_.n_elem));
     }
 
     kernel::KernelId kernel_id_;

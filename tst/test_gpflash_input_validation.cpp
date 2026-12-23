@@ -281,7 +281,7 @@ bool test_mean_model_train_basis(const char* name) {
         return gpflash::mean::calc_train_basis_mat(
                 make_mean_model_for(true, mean_model_degree_vec, n_dim),
                 X_ndim_ntrain_mat,
-                /*has_f_grad=*/false,
+                gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false),
                 "test");
     };
 
@@ -897,8 +897,8 @@ bool test_post_points(const char* name) {
             && !rejects_naming("X_ndim_npost_mat", eval_mat_unchecked);
     // A non-finite point in a batch gets NaN in every field, and the finite points beside it are unchanged.
     gpflash::PosteriorOptions all_fields_unchecked = post_opts_unchecked;
-    all_fields_unchecked.return_mean_gradient = true;
-    all_fields_unchecked.return_var_gradient = true;
+    all_fields_unchecked.return_mean_grad = true;
+    all_fields_unchecked.return_var_grad = true;
     gpflash::PosteriorOptions all_fields_checked = all_fields_unchecked;
     all_fields_checked.check_query_finite = true;
     arma::mat X_mixed_mat = X_good_mat;

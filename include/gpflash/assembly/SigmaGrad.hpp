@@ -16,7 +16,7 @@
 
 #include <armadillo>
 
-#include "gpflash/inputs/TrainingData.hpp"  // calc_n_row_per_point
+#include "gpflash/inputs/KernMatRowLayout.hpp"  // KernMatRowLayout
 
 namespace gpflash {
 namespace detail {
@@ -64,22 +64,22 @@ inline double calc_d_mll_d_hp_sig2_k(
     return (trace_psi_sigma - arma::dot(noise_var_vec, psi_diag_vec)) / hp_sig2_k;
 }
 
-// diag(Psi) summed over a gradient-enhanced model's value rows and over its gradient rows. d(Sigma)/d(sigma_f^2) is
-// the identity restricted to the value rows, and d(Sigma)/d(sigma_f_grad^2) the identity restricted to the gradient
+// diag(Psi) summed over a gradient-enhanced model's value rows and over its derivative rows. d(Sigma)/d(sigma_f^2) is
+// the identity restricted to the value rows, and d(Sigma)/d(sigma_f_grad^2) the identity restricted to the derivative
 // rows, so each noise derivative is diag(Psi) summed over its own rows.
 struct PsiDiagRowSums {
     double f_val_row_sum = 0.0;
-    double f_grad_row_sum = 0.0;
+    double f_der_row_sum = 0.0;
 };
 
-inline PsiDiagRowSums calc_psi_diag_row_sums(const arma::vec& psi_diag_vec, const int n_dim) {
+inline PsiDiagRowSums calc_psi_diag_row_sums(
+        const arma::vec& psi_diag_vec, const KernMatRowLayout& kern_mat_row_layout) {
     PsiDiagRowSums psi_diag_row_sums;
-    const arma::uword n_row_per_point = static_cast<arma::uword>(calc_n_row_per_point(n_dim, /*has_f_grad=*/true));
-    for (arma::uword i_row = 0; i_row < psi_diag_vec.n_elem; ++i_row) {
-        if (i_row % n_row_per_point == 0) {
+    for (int i_row = 0; i_row < kern_mat_row_layout.n_row(); ++i_row) {
+        if (kern_mat_row_layout.is_val_row(i_row)) {
             psi_diag_row_sums.f_val_row_sum += psi_diag_vec(i_row);
         } else {
-            psi_diag_row_sums.f_grad_row_sum += psi_diag_vec(i_row);
+            psi_diag_row_sums.f_der_row_sum += psi_diag_vec(i_row);
         }
     }
     return psi_diag_row_sums;

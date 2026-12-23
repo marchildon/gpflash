@@ -45,6 +45,13 @@ class ErrorInvalidInput : public std::invalid_argument {
     explicit ErrorInvalidInput(const std::string& what_arg) : std::invalid_argument(what_arg) {}
 };
 
+// A posterior cache file that could not be opened, written or replaced, as for a missing file, a permission or a full
+// disk, rather than one whose contents were refused. Retrying may help once the cause is fixed.
+class ErrorFileAccess : public ErrorInvalidInput {
+   public:
+    explicit ErrorFileAccess(const std::string& what_arg) : ErrorInvalidInput(what_arg) {}
+};
+
 // Another process sharing a collective computation raised, so this one stops with it. The process that raised
 // throws its own error; its peers throw this.
 class ErrorPeerFailure : public std::runtime_error {

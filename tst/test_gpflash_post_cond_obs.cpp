@@ -385,8 +385,8 @@ bool test_reserve_keeps_gradients(const char* name) {
     const gpflash::GpPosterior reference = gpflash::make_posterior(train_data, hp_val_struct, reference_opts);
 
     gpflash::PosteriorOptions post_opts;
-    post_opts.return_mean_gradient = true;
-    post_opts.return_var_gradient = true;
+    post_opts.return_mean_grad = true;
+    post_opts.return_var_grad = true;
     const arma::mat X_post_mat = gpflash_test::draw_uniform_mat(rng, kNdim, 4, -1.2, 1.2);
     double grad_err = 0.0;
     // The batch and the single-point paths.
@@ -521,14 +521,19 @@ bool test_refusals(const char* name) {
     const gpflash::ModelOptions model_opts = make_model_opts(model_case);
     const gpflash::GpPosterior posterior = gpflash::make_posterior(train_data, hp_val_struct, model_opts);
 
-    gpflash::TrainingData gradient_data = train_data;
-    gradient_data.f_grad_train_ndim_ntrain_mat = arma::mat(kNdim, kNtrain, arma::fill::ones);
-    gradient_data.sig2_f_grad = 0.01;
+    gpflash::TrainingData grad_data = train_data;
+    grad_data.f_grad_train_ndimwder_ntrainwder_mat = arma::mat(kNdim, kNtrain, arma::fill::ones);
+    grad_data.sig2_f_grad = 0.01;
     gpflash::ModelOptions sq_exp_opts;
     sq_exp_opts.kernel_id = KernelId::SqExp;
-    const gpflash::GpPosterior gradient_posterior = gpflash::make_posterior(gradient_data, hp_val_struct, sq_exp_opts);
-    gpflash::TrainingData gradient_obs_data = obs_data;
-    gradient_obs_data.f_grad_train_ndim_ntrain_mat = arma::mat(kNdim, kNobs, arma::fill::ones);
+    const gpflash::GpPosterior grad_posterior = gpflash::make_posterior(grad_data, hp_val_struct, sq_exp_opts);
+    gpflash::TrainingData grad_obs_data = obs_data;
+    grad_obs_data.f_grad_train_ndimwder_ntrainwder_mat = arma::mat(kNdim, kNobs, arma::fill::ones);
+    // Fields that describe gradients the observations do not have.
+    gpflash::TrainingData grad_noise_obs_data = obs_data;
+    grad_noise_obs_data.sig2_f_grad = 0.01;
+    gpflash::TrainingData grad_count_obs_data = obs_data;
+    grad_count_obs_data.n_dim_w_der = 1;
     gpflash::TrainingData estimated_noise_data = obs_data;
     estimated_noise_data.sig2_f_val = -1.0;
     gpflash::TrainingData wrong_dim_data = obs_data;
@@ -544,14 +549,10 @@ bool test_refusals(const char* name) {
 
     bool pass = gpflash_test::rejects(
                         [&] { gpflash::make_posterior(train_data, hp_val_struct, model_opts, make_build_opts(-1)); })
-            && gpflash_test::rejects([&] {
-                    gpflash::make_posterior(gradient_data, hp_val_struct, sq_exp_opts, make_build_opts(kNobs));
-                })
-            && gpflash_test::rejects([&] { gradient_posterior.condition_on_observations(obs_data); })
-            && gpflash_test::rejects([&] {
-                    gradient_posterior.calc_obs_nugget_noise_vec(obs_data.X_ndim_ntrain_mat, arma::vec(kNobs));
-                })
-            && gpflash_test::rejects([&] { posterior.condition_on_observations(gradient_obs_data); })
+            && gpflash_test::rejects([&] { posterior.condition_on_observations(grad_obs_data); })
+            && gpflash_test::rejects([&] { grad_posterior.condition_on_observations(grad_obs_data); })
+            && gpflash_test::rejects([&] { grad_posterior.condition_on_observations(grad_noise_obs_data); })
+            && gpflash_test::rejects([&] { grad_posterior.condition_on_observations(grad_count_obs_data); })
             && gpflash_test::rejects([&] { posterior.condition_on_observations(no_obs_data); })
             && gpflash_test::rejects([&] { posterior.condition_on_observations(non_finite_data); })
             && gpflash_test::rejects([&] { posterior.condition_on_observations(estimated_noise_data); })

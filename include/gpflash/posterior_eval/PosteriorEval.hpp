@@ -86,6 +86,33 @@ inline arma::vec calc_mean_post_val_vec(
 // k_*^T v_res, and for the gradient q = v_res .* c^(rdot), Ydot^T Q and Q's column sums, which
 // calc_kern_q_Hr_prod_mat finishes. A symmetry model's mirrored term is not handled here.
 
+// How a mean-only batch is split: threads by each query's work (Platform.hpp), and blocks of at most
+// PERF_POST_MEAN_QUERY_BLOCK queries, fewer where some thread would get no block. Shared with the gradient-enhanced
+// form at the end of this file.
+struct MeanPostBlocks {
+    int n_thread = 1;
+    arma::uword n_post_block_max = 1;
+    arma::uword n_block = 0;
+};
+
+inline MeanPostBlocks make_mean_post_blocks(
+        const arma::uword n_train, const arma::uword n_feature, const arma::uword n_post, const bool needs_mean_grad) {
+    // Two products of Ydot's size with the gradient, which costs as much as the mean, and one without.
+    const std::ptrdiff_t n_term_per_post = static_cast<std::ptrdiff_t>(n_train)
+            * ((needs_mean_grad ? 4 : 2) * static_cast<std::ptrdiff_t>(n_feature) + PERF_POST_MEAN_KERN_PASS_TERMS);
+    MeanPostBlocks blocks;
+    blocks.n_thread = calc_n_thread_post_batch(
+            n_term_per_post, static_cast<std::ptrdiff_t>(n_post), PERF_OMP_POST_MEAN_WORK_PER_THREAD);
+    const arma::uword n_thread = static_cast<arma::uword>(blocks.n_thread);
+    // At least one query per block, so an empty batch makes no block.
+    blocks.n_post_block_max = std::max<arma::uword>(
+            1,
+            std::min<arma::uword>(
+                    static_cast<arma::uword>(PERF_POST_MEAN_QUERY_BLOCK), (n_post + n_thread - 1) / n_thread));
+    blocks.n_block = (n_post + blocks.n_post_block_max - 1) / blocks.n_post_block_max;
+    return blocks;
+}
+
 // The mean at every query and, if d_mean_post_d_x_post_ndim_npost_mat_out is non-null, its gradient (n_dim, n_post).
 inline arma::vec calc_mean_post_val_vec_in_blocks(
         const kernel::KernelBase& kern_fun,
@@ -95,7 +122,7 @@ inline arma::vec calc_mean_post_val_vec_in_blocks(
         arma::mat* d_mean_post_d_x_post_ndim_npost_mat_out = nullptr) {
     const arma::uword n_train = static_cast<arma::uword>(post_precompute.n_train);
     const arma::uword n_post = X_ndim_npost_mat.n_cols;
-    const bool needs_mean_gradient = d_mean_post_d_x_post_ndim_npost_mat_out != nullptr;
+    const bool needs_mean_grad = d_mean_post_d_x_post_ndim_npost_mat_out != nullptr;
     const arma::mat& Ydot_ntrain_nfeature_mat = post_precompute.Ydot_ntrain_nfeature_mat;
     const double* lin_sol_sigma_residual_ptr = post_precompute.lin_sol_sigma_residual_vec.memptr();
 
@@ -104,24 +131,17 @@ inline arma::vec calc_mean_post_val_vec_in_blocks(
             calc_scaled_post_points_mat(kern_fun, post_precompute, X_ndim_npost_mat, ydot_post_sq_norm_vec);
     const arma::uword n_feature = Ydot_nfeature_npost_mat.n_rows;
 
-    // Threads by each query's work (Platform.hpp), and blocks small enough that every thread gets one.
-    const std::ptrdiff_t n_term_per_post = static_cast<std::ptrdiff_t>(n_train)
-            * ((needs_mean_gradient ? 4 : 2) * static_cast<std::ptrdiff_t>(n_feature) + PERF_POST_MEAN_KERN_PASS_TERMS);
-    const int n_thread = calc_n_thread_post_batch(
-            n_term_per_post, static_cast<std::ptrdiff_t>(n_post), PERF_OMP_POST_MEAN_WORK_PER_THREAD);
-    const arma::uword n_post_block_max = std::max<arma::uword>(
-            1,
-            std::min<arma::uword>(
-                    static_cast<arma::uword>(PERF_POST_MEAN_QUERY_BLOCK),
-                    (n_post + static_cast<arma::uword>(n_thread) - 1) / static_cast<arma::uword>(n_thread)));
-    const arma::uword n_block = (n_post + n_post_block_max - 1) / n_post_block_max;
+    const MeanPostBlocks blocks = make_mean_post_blocks(n_train, n_feature, n_post, needs_mean_grad);
+    const int n_thread = blocks.n_thread;
+    const arma::uword n_post_block_max = blocks.n_post_block_max;
+    const arma::uword n_block = blocks.n_block;
 
     // Per-thread scratch for a block's k_* and, with the gradient, its q. Allocated outside the parallel region, where
     // an allocation may throw.
-    const arma::uword n_elem_scratch_per_thread = n_train * n_post_block_max * (needs_mean_gradient ? 2 : 1);
+    const arma::uword n_elem_scratch_per_thread = n_train * n_post_block_max * (needs_mean_grad ? 2 : 1);
     arma::vec scratch_vec(n_elem_scratch_per_thread * static_cast<arma::uword>(n_thread), arma::fill::none);
     arma::vec mean_post_vec(n_post, arma::fill::none);
-    if (needs_mean_gradient) d_mean_post_d_x_post_ndim_npost_mat_out->set_size(post_precompute.n_dim, n_post);
+    if (needs_mean_grad) d_mean_post_d_x_post_ndim_npost_mat_out->set_size(post_precompute.n_dim, n_post);
 
 #pragma omp parallel for schedule(dynamic, 1) if (n_thread > 1) num_threads(n_thread)
     for (int i_block = 0; i_block < static_cast<int>(n_block); ++i_block) {
@@ -147,20 +167,20 @@ inline arma::vec calc_mean_post_val_vec_in_blocks(
                     post_precompute.ydot_train_sq_norm_vec.memptr(),
                     ydot_post_sq_norm_vec(idx_post));
             double* GPFLASH_RESTRICT q_ptr = q_block_ptr + i_post_block * n_train;
-            if (needs_mean_gradient)
+            if (needs_mean_grad)
                 kern_fun.calc_kern_val_and_common_rdot_inplace(
                         k_post_ptr, static_cast<std::ptrdiff_t>(n_train), hp_kern_extra_ptr, q_ptr);
             else
                 kern_fun.calc_kern_val_inplace(k_post_ptr, static_cast<std::ptrdiff_t>(n_train), hp_kern_extra_ptr);
             mean_post_vec(idx_post) = post_precompute.hp_sig2_k
                     * calc_dot_prod_simd(k_post_ptr, lin_sol_sigma_residual_ptr, static_cast<std::ptrdiff_t>(n_train));
-            if (!needs_mean_gradient) continue;
+            if (!needs_mean_grad) continue;
             // q_ptr memory: IN c^(rdot), OUT q = v_res .* c^(rdot).
             GPFLASH_OMP_SIMD
             for (arma::uword i_train = 0; i_train < n_train; ++i_train)
                 q_ptr[i_train] *= lin_sol_sigma_residual_ptr[i_train];
         }
-        if (!needs_mean_gradient) continue;
+        if (!needs_mean_grad) continue;
 
         // q^T H^(r) for the block, from Ydot^T Q and Q's column sums, as calc_q_Hr_prod_batch_mat forms it.
         const arma::mat q_ntrain_npostblock_mat(
@@ -185,7 +205,7 @@ inline arma::vec calc_mean_post_val_vec_in_blocks(
                         post_precompute.hp_gamma_vec);
     }
     mean_post_vec += post_precompute.mean_model.calc_prior_mean_val_vec(X_ndim_npost_mat, post_precompute.hp_beta_vec);
-    if (needs_mean_gradient) {
+    if (needs_mean_grad) {
         arma::mat& d_mean_post_d_x_post_ndim_npost_mat = *d_mean_post_d_x_post_ndim_npost_mat_out;
         d_mean_post_d_x_post_ndim_npost_mat *= post_precompute.hp_sig2_k;
         post_precompute.mean_model.add_d_prior_mean_d_x_post_inplace(
@@ -306,10 +326,10 @@ inline arma::vec calc_lin_sol_L_mean_model_gram_basis_residual_vec(
 // leaves where p was. A single query takes each product as one matrix-vector product, a batch as one matrix-matrix
 // product per block of queries.
 
-// The calling thread's scratch for a single query, at least n_elem doubles, 4 n_train, kept between queries: a fresh
-// allocation is paged in again on every query, which at a few thousand training points costs as much as the query.
-// Resized when too small or more than SCRATCH_SLACK times too large, so a thread holds at most that multiple of its
-// latest need. A batch allocates its own, which it amortizes.
+// The calling thread's scratch for a single query, at least n_elem doubles, 4 n_train + n_feature, kept between
+// queries: a fresh allocation is paged in again on every query, which at a few thousand training points costs as much
+// as the query. Resized when too small or more than SCRATCH_SLACK times too large, so a thread holds at most that
+// multiple of its latest need. A batch allocates its own, which it amortizes.
 inline double* get_mean_post_scratch_ptr(const arma::uword n_elem) {
     constexpr arma::uword SCRATCH_SLACK = 4;
     thread_local arma::vec scratch_vec;
@@ -353,35 +373,22 @@ inline double calc_mean_post_sum_from_prod_with_f_grad(
             rdot_sq_norm_ptr, t_ptr, n_train, hp_kern_extra_ptr, lin_sol_val_ptr, kern_scratch_ptr, q_sum_out);
 }
 
-// The gradient of one query's sum, d_mean_post_sum_ptr (n_dim), entry l hp_gamma_l (ydot'_l q_sum - grad_prod_l),
-// from grad_prod_ptr (n_dim), the product Ydot_B^T [q; c^(rdot)] of that query. The two may be the same array.
-inline void fill_d_mean_post_sum_with_f_grad(
-        const PosteriorPrecompute& post_precompute,
-        const double* ydot_post_ptr,
-        const double q_sum,
-        const double* grad_prod_ptr,
-        double* d_mean_post_sum_ptr) {
-    const double* hp_gamma_ptr = post_precompute.hp_gamma_vec.memptr();
-    for (int i_dim = 0; i_dim < post_precompute.n_dim; ++i_dim)
-        d_mean_post_sum_ptr[i_dim] = hp_gamma_ptr[i_dim] * (ydot_post_ptr[i_dim] * q_sum - grad_prod_ptr[i_dim]);
-}
-
-// One query: the mean, and with d_mean_post_d_x_post_vec_out non-null its gradient, (n_dim).
-inline double calc_mean_post_val_with_f_grad(
+// One scaled query's sum over the training points, k_*^T Sigma^-1 r with k_* the base kernel's, and with
+// d_mean_post_sum_d_x_post_vec_out non-null its gradient in x', (n_dim).
+inline double calc_mean_post_sum_val_with_f_grad(
         const kernel::KernelBase& kern_fun,
         const PosteriorPrecompute& post_precompute,
-        const arma::vec& x_post_vec,
         const arma::vec& ydot_post_vec,
         const double ydot_post_sq_norm,
         const double* hp_kern_extra_ptr,
-        arma::vec* d_mean_post_d_x_post_vec_out = nullptr) {
+        arma::vec* d_mean_post_sum_d_x_post_vec_out) {
     const MeanPostOperands& operands = post_precompute.mean_post_operands;
     const arma::uword n_train = static_cast<arma::uword>(post_precompute.n_train);
-    const bool has_grad = d_mean_post_d_x_post_vec_out != nullptr;
+    const bool has_grad = d_mean_post_sum_d_x_post_vec_out != nullptr;
 
-    // The product, then the kernel's scratch.
-    double* prod_ptr = get_mean_post_scratch_ptr(4 * n_train);
-    fill_mat_vec_prod(operands.Ydot_B_2ntrain_ndim_mat, ydot_post_vec.memptr(), prod_ptr);
+    // The product, the kernel's scratch, then the gradient's product.
+    double* prod_ptr = get_mean_post_scratch_ptr(4 * n_train + ydot_post_vec.n_elem);
+    fill_mat_vec_prod(operands.Ydot_B_2ntrain_nfeature_mat, ydot_post_vec.memptr(), prod_ptr);
     double q_sum = 0.0;
     const double mean_post_sum = calc_mean_post_sum_from_prod_with_f_grad(
             kern_fun,
@@ -394,16 +401,61 @@ inline double calc_mean_post_val_with_f_grad(
             q_sum);
 
     if (has_grad) {
-        // prod_ptr now holds [q; c^(rdot)]. The gradient's product is written to the output, then finished in place.
-        arma::vec& d_mean_post_d_x_post_vec = *d_mean_post_d_x_post_vec_out;
-        d_mean_post_d_x_post_vec.set_size(ydot_post_vec.n_elem);
-        double* d_mean_post_ptr = d_mean_post_d_x_post_vec.memptr();
-        fill_mat_transpose_vec_prod(operands.Ydot_B_2ntrain_ndim_mat, prod_ptr, d_mean_post_ptr);
-        fill_d_mean_post_sum_with_f_grad(
-                post_precompute, ydot_post_vec.memptr(), q_sum, d_mean_post_ptr, d_mean_post_ptr);
-        d_mean_post_d_x_post_vec *= post_precompute.hp_sig2_k;
+        // prod_ptr now holds [q; c^(rdot)].
+        double* q_ydot_b_sum_ptr = prod_ptr + 4 * n_train;
+        fill_mat_transpose_vec_prod(operands.Ydot_B_2ntrain_nfeature_mat, prod_ptr, q_ydot_b_sum_ptr);
+        d_mean_post_sum_d_x_post_vec_out->set_size(post_precompute.n_dim);
+        kern_fun.fill_q_Hr_prod(
+                ydot_post_vec.memptr(),
+                post_precompute.hp_gamma_vec,
+                q_sum,
+                q_ydot_b_sum_ptr,
+                d_mean_post_sum_d_x_post_vec_out->memptr());
+    }
+    return mean_post_sum;
+}
+
+// One query: the mean, and with d_mean_post_d_x_post_vec_out non-null its gradient, (n_dim). A symmetry model's
+// mirrored term is parity_sign times the same sum at the mirrored query S x', whose gradient in x' takes S once more.
+inline double calc_mean_post_val_with_f_grad(
+        const kernel::KernelBase& kern_fun,
+        const PosteriorPrecompute& post_precompute,
+        const arma::vec& x_post_vec,
+        const arma::vec& ydot_post_vec,
+        const double ydot_post_sq_norm,
+        const double* hp_kern_extra_ptr,
+        arma::vec* d_mean_post_d_x_post_vec_out = nullptr) {
+    double mean_post_sum = calc_mean_post_sum_val_with_f_grad(
+            kern_fun,
+            post_precompute,
+            ydot_post_vec,
+            ydot_post_sq_norm,
+            hp_kern_extra_ptr,
+            d_mean_post_d_x_post_vec_out);
+    if (post_precompute.symmetry_spec.is_on()) {
+        const double parity_sign = post_precompute.symmetry_spec.parity_sign();
+        const arma::vec& mirror_sign_vec = post_precompute.symmetry_spec.mirror_sign_vec;
+        const arma::vec ydot_mirror_post_vec =
+                calc_mirrored_point_vec(ydot_post_vec, kern_fun.calc_feature_mirror_sign_vec(mirror_sign_vec));
+        arma::vec d_mean_post_sum_mirror_d_x_post_vec;
+        arma::vec* d_mean_post_sum_mirror_out =
+                d_mean_post_d_x_post_vec_out ? &d_mean_post_sum_mirror_d_x_post_vec : nullptr;
+        const double mean_post_sum_mirror = calc_mean_post_sum_val_with_f_grad(
+                kern_fun,
+                post_precompute,
+                ydot_mirror_post_vec,
+                ydot_post_sq_norm,
+                hp_kern_extra_ptr,
+                d_mean_post_sum_mirror_out);
+        mean_post_sum += parity_sign * mean_post_sum_mirror;
+        if (d_mean_post_d_x_post_vec_out)
+            *d_mean_post_d_x_post_vec_out += parity_sign * (mirror_sign_vec % d_mean_post_sum_mirror_d_x_post_vec);
+    }
+
+    if (d_mean_post_d_x_post_vec_out) {
+        *d_mean_post_d_x_post_vec_out *= post_precompute.hp_sig2_k;
         post_precompute.mean_model.add_d_prior_mean_d_x_post_inplace(
-                x_post_vec, post_precompute.hp_beta_vec, d_mean_post_d_x_post_vec);
+                x_post_vec, post_precompute.hp_beta_vec, *d_mean_post_d_x_post_vec_out);
     }
     return post_precompute.mean_model.calc_prior_mean_val(x_post_vec, post_precompute.hp_beta_vec)
             + post_precompute.hp_sig2_k * mean_post_sum;
@@ -411,100 +463,128 @@ inline double calc_mean_post_val_with_f_grad(
 
 // Batch counterpart, in blocks of queries: per block one matrix-matrix product, one kernel pass per query and, for the
 // gradient, one more product, a block at a time on the threads its work earns. Each thread owns one slice of scratch,
-// so no block allocates. Returns the means; with d_mean_post_d_x_post_ndim_npost_mat_out non-null, also writes their
+// so no block allocates. Returns the sums; with d_mean_post_sum_d_x_post_ndim_npost_mat_out non-null, also writes their
 // gradients, (n_dim, n_post).
+inline arma::vec calc_mean_post_sum_vec_with_f_grad(
+        const kernel::KernelBase& kern_fun,
+        const PosteriorPrecompute& post_precompute,
+        const arma::mat& Ydot_nfeature_npost_mat,
+        const arma::vec& ydot_post_sq_norm_vec,
+        const double* hp_kern_extra_ptr,
+        arma::mat* d_mean_post_sum_d_x_post_ndim_npost_mat_out) {
+    const arma::uword n_train = static_cast<arma::uword>(post_precompute.n_train);
+    const arma::uword n_feature = Ydot_nfeature_npost_mat.n_rows;
+    const arma::uword n_post = Ydot_nfeature_npost_mat.n_cols;
+    const MeanPostOperands& operands = post_precompute.mean_post_operands;
+    const bool has_grad = d_mean_post_sum_d_x_post_ndim_npost_mat_out != nullptr;
+
+    const MeanPostBlocks blocks = make_mean_post_blocks(n_train, n_feature, n_post, has_grad);
+    const int n_thread = blocks.n_thread;
+    const arma::uword n_post_block_max = blocks.n_post_block_max;
+    const arma::uword n_block = blocks.n_block;
+
+    // Each thread's slice of the scratch: its block's products, a column per query, the kernel's scratch, the sums of
+    // q, and the gradient's products. Allocated here, outside the parallel region, where an allocation may raise.
+    const arma::uword n_scratch_per_thread =
+            2 * n_train * (n_post_block_max + 1) + (1 + (has_grad ? n_feature : 0)) * n_post_block_max;
+    arma::vec scratch_vec(n_scratch_per_thread * static_cast<arma::uword>(n_thread), arma::fill::none);
+    double* scratch_ptr = scratch_vec.memptr();
+    arma::vec mean_post_sum_vec(n_post, arma::fill::none);
+    if (has_grad) d_mean_post_sum_d_x_post_ndim_npost_mat_out->set_size(post_precompute.n_dim, n_post);
+
+#pragma omp parallel for schedule(dynamic, 1) if (n_thread > 1) num_threads(n_thread)
+    for (int i_block = 0; i_block < static_cast<int>(n_block); ++i_block) {
+        const arma::uword idx_post_first = static_cast<arma::uword>(i_block) * n_post_block_max;
+        const std::ptrdiff_t n_post_block =
+                static_cast<std::ptrdiff_t>(std::min(n_post_block_max, n_post - idx_post_first));
+        double* prod_ptr = scratch_ptr + static_cast<arma::uword>(GPFLASH_OMP_THREAD_NUM()) * n_scratch_per_thread;
+        double* kern_scratch_ptr = prod_ptr + 2 * n_train * n_post_block_max;
+        double* q_sum_ptr = kern_scratch_ptr + 2 * n_train;
+        double* q_ydot_b_sum_ptr = q_sum_ptr + n_post_block_max;
+
+        // The block's queries are consecutive columns, so the products read and write them in place.
+        fill_mat_mat_prod(
+                operands.Ydot_B_2ntrain_nfeature_mat,
+                Ydot_nfeature_npost_mat.colptr(idx_post_first),
+                n_post_block,
+                prod_ptr);
+        for (std::ptrdiff_t i_post_block = 0; i_post_block < n_post_block; ++i_post_block) {
+            const arma::uword idx_post = idx_post_first + static_cast<arma::uword>(i_post_block);
+            mean_post_sum_vec(idx_post) = calc_mean_post_sum_from_prod_with_f_grad(
+                    kern_fun,
+                    post_precompute,
+                    ydot_post_sq_norm_vec(idx_post),
+                    hp_kern_extra_ptr,
+                    prod_ptr + i_post_block * 2 * static_cast<std::ptrdiff_t>(n_train),
+                    kern_scratch_ptr,
+                    has_grad,
+                    q_sum_ptr[i_post_block]);
+        }
+        if (!has_grad) continue;
+
+        // prod_ptr now holds [q; c^(rdot)] per query.
+        fill_mat_transpose_mat_prod(operands.Ydot_B_2ntrain_nfeature_mat, prod_ptr, n_post_block, q_ydot_b_sum_ptr);
+        for (std::ptrdiff_t i_post_block = 0; i_post_block < n_post_block; ++i_post_block) {
+            const arma::uword idx_post = idx_post_first + static_cast<arma::uword>(i_post_block);
+            kern_fun.fill_q_Hr_prod(
+                    Ydot_nfeature_npost_mat.colptr(idx_post),
+                    post_precompute.hp_gamma_vec,
+                    q_sum_ptr[i_post_block],
+                    q_ydot_b_sum_ptr + i_post_block * static_cast<std::ptrdiff_t>(n_feature),
+                    d_mean_post_sum_d_x_post_ndim_npost_mat_out->colptr(idx_post));
+        }
+    }
+    return mean_post_sum_vec;
+}
+
+// The mean at every query and, with d_mean_post_d_x_post_ndim_npost_mat_out non-null, its gradient, (n_dim, n_post).
+// A symmetry model adds the mirrored queries' sums, as the single query does.
 inline arma::vec calc_mean_post_val_vec_with_f_grad(
         const kernel::KernelBase& kern_fun,
         const PosteriorPrecompute& post_precompute,
         const arma::mat& X_ndim_npost_mat,
         const double* hp_kern_extra_ptr,
         arma::mat* d_mean_post_d_x_post_ndim_npost_mat_out = nullptr) {
-    const arma::uword n_train = static_cast<arma::uword>(post_precompute.n_train);
-    const arma::uword n_dim = static_cast<arma::uword>(post_precompute.n_dim);
-    const arma::uword n_post = X_ndim_npost_mat.n_cols;
-    const MeanPostOperands& operands = post_precompute.mean_post_operands;
-    const bool has_grad = d_mean_post_d_x_post_ndim_npost_mat_out != nullptr;
-
-    // As build_post_cross_cov_batch forms them, for the only consumer on this path.
-    const arma::mat Ydot_nfeature_npost_mat = kern_fun.calc_scaled_feature_points_mat(
-            X_ndim_npost_mat,
-            post_precompute.x_center_vec,
-            post_precompute.hp_gamma_vec,
-            post_precompute.hp_kern_extra_vec);
-    const arma::vec ydot_post_sq_norm_vec = arma::sum(arma::square(Ydot_nfeature_npost_mat), 0).t();
-
-    // At most PERF_POST_MEAN_QUERY_BLOCK queries per block, and fewer where every thread would not get one. At least
-    // one, so an empty batch makes no block. The gradient's product costs what the first one does.
-    const std::ptrdiff_t n_term_per_post = static_cast<std::ptrdiff_t>(n_train)
-            * ((has_grad ? 4 : 2) * static_cast<std::ptrdiff_t>(n_dim) + PERF_POST_MEAN_KERN_PASS_TERMS);
-    const int n_thread = calc_n_thread_post_batch(
-            n_term_per_post, static_cast<std::ptrdiff_t>(n_post), PERF_OMP_POST_MEAN_WORK_PER_THREAD);
-    const arma::uword n_post_per_block = std::max<arma::uword>(
-            1,
-            std::min<arma::uword>(
-                    static_cast<arma::uword>(PERF_POST_MEAN_QUERY_BLOCK),
-                    (n_post + static_cast<arma::uword>(n_thread) - 1) / static_cast<arma::uword>(n_thread)));
-    const arma::uword n_block = (n_post + n_post_per_block - 1) / n_post_per_block;
-
-    // Each thread's slice of the scratch: its block's products, a column per query, the kernel's scratch, and the sums
-    // of q. Allocated here, outside the parallel region, where an allocation may raise.
-    const arma::uword n_scratch_per_thread = 2 * n_train * (n_post_per_block + 1) + n_post_per_block;
-    arma::vec scratch_vec(n_scratch_per_thread * static_cast<arma::uword>(n_thread), arma::fill::none);
-    double* scratch_ptr = scratch_vec.memptr();
-    arma::vec mean_post_vec(n_post, arma::fill::none);
-    if (has_grad) d_mean_post_d_x_post_ndim_npost_mat_out->set_size(n_dim, n_post);
-
-#pragma omp parallel for schedule(dynamic, 1) if (n_thread > 1) num_threads(n_thread)
-    for (int i_block = 0; i_block < static_cast<int>(n_block); ++i_block) {
-        const arma::uword idx_post_first = static_cast<arma::uword>(i_block) * n_post_per_block;
-        const std::ptrdiff_t n_post_block =
-                static_cast<std::ptrdiff_t>(std::min(n_post_per_block, n_post - idx_post_first));
-        double* prod_ptr = scratch_ptr + static_cast<arma::uword>(GPFLASH_OMP_THREAD_NUM()) * n_scratch_per_thread;
-        double* kern_scratch_ptr = prod_ptr + 2 * n_train * n_post_per_block;
-        double* q_sum_ptr = kern_scratch_ptr + 2 * n_train;
-
-        // The block's queries are consecutive columns, so the products read and write them in place.
-        fill_mat_mat_prod(
-                operands.Ydot_B_2ntrain_ndim_mat,
-                Ydot_nfeature_npost_mat.colptr(idx_post_first),
-                n_post_block,
-                prod_ptr);
-        for (std::ptrdiff_t i_post_block = 0; i_post_block < n_post_block; ++i_post_block) {
-            const arma::uword idx_post = idx_post_first + static_cast<arma::uword>(i_post_block);
-            mean_post_vec(idx_post) = post_precompute.hp_sig2_k
-                    * calc_mean_post_sum_from_prod_with_f_grad(
-                                              kern_fun,
-                                              post_precompute,
-                                              ydot_post_sq_norm_vec(idx_post),
-                                              hp_kern_extra_ptr,
-                                              prod_ptr + i_post_block * 2 * static_cast<std::ptrdiff_t>(n_train),
-                                              kern_scratch_ptr,
-                                              has_grad,
-                                              q_sum_ptr[i_post_block]);
-        }
-        if (!has_grad) continue;
-
-        // prod_ptr now holds [q; c^(rdot)] per query. The gradient's product is written to the output's columns, then
-        // finished in place.
-        double* d_mean_post_ptr = d_mean_post_d_x_post_ndim_npost_mat_out->colptr(idx_post_first);
-        fill_mat_transpose_mat_prod(operands.Ydot_B_2ntrain_ndim_mat, prod_ptr, n_post_block, d_mean_post_ptr);
-        for (std::ptrdiff_t i_post_block = 0; i_post_block < n_post_block; ++i_post_block) {
-            const arma::uword idx_post = idx_post_first + static_cast<arma::uword>(i_post_block);
-            double* d_mean_post_col_ptr = d_mean_post_ptr + i_post_block * static_cast<std::ptrdiff_t>(n_dim);
-            fill_d_mean_post_sum_with_f_grad(
-                    post_precompute,
-                    Ydot_nfeature_npost_mat.colptr(idx_post),
-                    q_sum_ptr[i_post_block],
-                    d_mean_post_col_ptr,
-                    d_mean_post_col_ptr);
+    arma::vec ydot_post_sq_norm_vec;
+    const arma::mat Ydot_nfeature_npost_mat =
+            calc_scaled_post_points_mat(kern_fun, post_precompute, X_ndim_npost_mat, ydot_post_sq_norm_vec);
+    // mean_post_vec memory: IN the sums over the training points, OUT the means. The gradient's likewise.
+    arma::vec mean_post_vec = calc_mean_post_sum_vec_with_f_grad(
+            kern_fun,
+            post_precompute,
+            Ydot_nfeature_npost_mat,
+            ydot_post_sq_norm_vec,
+            hp_kern_extra_ptr,
+            d_mean_post_d_x_post_ndim_npost_mat_out);
+    if (post_precompute.symmetry_spec.is_on()) {
+        const double parity_sign = post_precompute.symmetry_spec.parity_sign();
+        const arma::vec& mirror_sign_vec = post_precompute.symmetry_spec.mirror_sign_vec;
+        const arma::mat Ydot_mirror_nfeature_npost_mat = calc_mirrored_points_mat(
+                Ydot_nfeature_npost_mat, kern_fun.calc_feature_mirror_sign_vec(mirror_sign_vec));
+        arma::mat d_mean_post_sum_mirror_d_x_post_ndim_npost_mat;
+        arma::mat* d_mean_post_sum_mirror_out = nullptr;
+        if (d_mean_post_d_x_post_ndim_npost_mat_out)
+            d_mean_post_sum_mirror_out = &d_mean_post_sum_mirror_d_x_post_ndim_npost_mat;
+        const arma::vec mean_post_sum_mirror_vec = calc_mean_post_sum_vec_with_f_grad(
+                kern_fun,
+                post_precompute,
+                Ydot_mirror_nfeature_npost_mat,
+                ydot_post_sq_norm_vec,
+                hp_kern_extra_ptr,
+                d_mean_post_sum_mirror_out);
+        mean_post_vec += parity_sign * mean_post_sum_mirror_vec;
+        if (d_mean_post_d_x_post_ndim_npost_mat_out) {
+            d_mean_post_sum_mirror_d_x_post_ndim_npost_mat.each_col() %= parity_sign * mirror_sign_vec;
+            *d_mean_post_d_x_post_ndim_npost_mat_out += d_mean_post_sum_mirror_d_x_post_ndim_npost_mat;
         }
     }
+
+    mean_post_vec *= post_precompute.hp_sig2_k;
     mean_post_vec += post_precompute.mean_model.calc_prior_mean_val_vec(X_ndim_npost_mat, post_precompute.hp_beta_vec);
-    if (has_grad) {
-        arma::mat& d_mean_post_d_x_post_ndim_npost_mat = *d_mean_post_d_x_post_ndim_npost_mat_out;
-        d_mean_post_d_x_post_ndim_npost_mat *= post_precompute.hp_sig2_k;
+    if (d_mean_post_d_x_post_ndim_npost_mat_out) {
+        *d_mean_post_d_x_post_ndim_npost_mat_out *= post_precompute.hp_sig2_k;
         post_precompute.mean_model.add_d_prior_mean_d_x_post_inplace(
-                X_ndim_npost_mat, post_precompute.hp_beta_vec, d_mean_post_d_x_post_ndim_npost_mat);
+                X_ndim_npost_mat, post_precompute.hp_beta_vec, *d_mean_post_d_x_post_ndim_npost_mat_out);
     }
 
     return mean_post_vec;

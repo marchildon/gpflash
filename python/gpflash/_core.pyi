@@ -19,6 +19,7 @@ __all__: list[str] = [
     "CacheInfo",
     "EigMaxUbMethod",
     "EtaResult",
+    "FileAccessError",
     "GpPosterior",
     "HpAtBound",
     "HpPrior",
@@ -75,6 +76,9 @@ __all__: list[str] = [
 ]
 
 class InvalidInputError(ValueError):
+    pass
+
+class FileAccessError(InvalidInputError):
     pass
 
 class NumericalFailureError(ArithmeticError):
@@ -165,12 +169,13 @@ class TrainingData:
     @X_ndim_ntrain_mat.setter
     def X_ndim_ntrain_mat(self, arg1: typing.Any) -> None: ...
     @property
-    def f_grad_train_ndim_ntrain_mat(self) -> numpy.typing.NDArray[numpy.float64]:
+    def f_grad_train_ndimwder_ntrainwder_mat(self) -> numpy.typing.NDArray[numpy.float64]:
         """
-        (n_dim, n_train) gradients of the target function at those points. Empty for a gradient-free model.
+        (n_dim_w_der, n_train_w_der) gradients of the target function, one point per column: (n_dim, n_train) unless a
+        count is set. Empty for a gradient-free model.
         """
-    @f_grad_train_ndim_ntrain_mat.setter
-    def f_grad_train_ndim_ntrain_mat(self, arg1: typing.Any) -> None: ...
+    @f_grad_train_ndimwder_ntrainwder_mat.setter
+    def f_grad_train_ndimwder_ntrainwder_mat(self, arg1: typing.Any) -> None: ...
     @property
     def f_val_train_vec(self) -> numpy.typing.NDArray[numpy.float64]:
         """
@@ -179,12 +184,34 @@ class TrainingData:
     @f_val_train_vec.setter
     def f_val_train_vec(self, arg1: typing.Any) -> None: ...
     @property
+    def n_dim_w_der(self) -> int:
+        """
+        The derivatives are in the first n_dim_w_der inputs; 0, the default, for all.
+        """
+    @n_dim_w_der.setter
+    def n_dim_w_der(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None: ...
+    @property
+    def n_train_w_der(self) -> int:
+        """
+        The derivatives are at the first n_train_w_der points; 0, the default, for all.
+        """
+    @n_train_w_der.setter
+    def n_train_w_der(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None: ...
+    @property
     def sig2_f_grad(self) -> float:
         """
         Noise variance on the gradient data, by sig2_f_val's sign rule. Must be 0 without gradient data.
         """
     @sig2_f_grad.setter
     def sig2_f_grad(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None: ...
+    @property
+    def sig2_f_grad_vec(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_dim_w_der) known noise variances, one per input with derivatives, each >= 0, in place of sig2_f_grad, which
+        must then be 0. Empty by default.
+        """
+    @sig2_f_grad_vec.setter
+    def sig2_f_grad_vec(self, arg1: typing.Any) -> None: ...
     @property
     def sig2_f_val(self) -> float:
         """
@@ -583,9 +610,9 @@ class PosteriorOptions:
     """
 
     return_mean: bool
-    return_mean_gradient: bool
+    return_mean_grad: bool
     return_var: bool
-    return_var_gradient: bool
+    return_var_grad: bool
     def __copy__(self) -> PosteriorOptions: ...
     def __deepcopy__(self, memo: dict) -> PosteriorOptions: ...
     @typing.overload
@@ -691,12 +718,12 @@ class JointPosteriorOptions:
     @include_mean_model_var.setter
     def include_mean_model_var(self, arg0: bool) -> None: ...
     @property
-    def keep_gradient_data(self) -> bool:
+    def keep_grad_data(self) -> bool:
         """
         Keep what the gradient reads; clear it if no gradient will follow.
         """
-    @keep_gradient_data.setter
-    def keep_gradient_data(self, arg0: bool) -> None: ...
+    @keep_grad_data.setter
+    def keep_grad_data(self, arg0: bool) -> None: ...
     @property
     def return_cov_blocks(self) -> bool:
         """
@@ -945,23 +972,33 @@ class PosteriorResult:
 
 class LeaveOneOutResult:
     """
-    What GpPosterior.calc_leave_one_out computes: leave-one-out at every row.
+    What GpPosterior.calc_leave_one_out computes: leave-one-out at every point.
     """
+    @property
+    def log_predictive_density_vec(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_train) the log density of the point's value under that prediction, noise included; higher is better.
+        """
     @property
     def residual_vec(self) -> numpy.typing.NDArray[numpy.float64]:
         """
-        (n_train) the row's value minus the mean the other rows give at its point.
+        (n_train) the point's value minus the mean the other points give there.
         """
     @property
     def nugget_noise_vec(self) -> numpy.typing.NDArray[numpy.float64]:
         """
-        (n_train) the row's noise variance and the nugget; var_post_vec plus this is a new observation's variance
-        there.
+        (n_train) the value's noise variance and the nugget; var_post_vec plus this is a new observation's variance
+        there, s^2.
+        """
+    @property
+    def standardized_residual_vec(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_train) residual_vec / s, a standard normal draw where the model is right.
         """
     @property
     def var_post_vec(self) -> numpy.typing.NDArray[numpy.float64]:
         """
-        (n_train) the target function's variance there, given the other rows.
+        (n_train) the target function's variance there, given the other points.
         """
 
 class PriorResult:
@@ -986,7 +1023,7 @@ class SamplePathResult:
     @property
     def d_path_val_d_x_post_ndim_npost_mat(self) -> numpy.typing.NDArray[numpy.float64]:
         """
-        (n_dim, n_post), or empty unless return_gradient.
+        (n_dim, n_post), or empty unless return_grad.
         """
     @property
     def path_val_vec(self) -> numpy.typing.NDArray[numpy.float64]:
@@ -1143,6 +1180,11 @@ class PosteriorModelInfo:
         The noise variance on the gradient data the fit used; 0 without gradient data.
         """
     @property
+    def sig2_f_grad_vec(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_dim_w_der) the noise variances per input the fit used, where those were given; empty otherwise.
+        """
+    @property
     def sig2_f_val(self) -> float:
         """
         The noise variance on the values the fit used.
@@ -1178,6 +1220,11 @@ class CacheInfo:
         variance data, and for a file of format 1.0 or saved again from one.
         """
     @property
+    def has_sig2_f_grad_vec(self) -> bool:
+        """
+        Whether the derivatives' noise was given per input; it is then in post_model_info.sig2_f_grad_vec.
+        """
+    @property
     def has_sig2_f_val_vec(self) -> bool:
         """
         Whether the noise variances were given per point; they are then in post_model_info.sig2_f_val_vec.
@@ -1192,9 +1239,19 @@ class CacheInfo:
     @property
     def n_dim(self) -> int: ...
     @property
+    def n_dim_w_der(self) -> int:
+        """
+        The inputs with derivatives: n_dim where all have them, 0 for a gradient-free model.
+        """
+    @property
     def n_feature(self) -> int: ...
     @property
     def n_train(self) -> int: ...
+    @property
+    def n_train_w_der(self) -> int:
+        """
+        The points with derivatives: n_train where all have them, 0 for a gradient-free model.
+        """
     @property
     def note(self) -> str:
         """
@@ -1231,10 +1288,10 @@ class PosteriorSamplePaths:
         Every path at the (n_dim, n_post) points, (n_post, n_path).
         """
     def eval_paired(
-        self, X_ndim_npost_mat: typing.Any, idx_path_vec: typing.Any, return_gradient: bool = False
+        self, X_ndim_npost_mat: typing.Any, idx_path_vec: typing.Any, return_grad: bool = False
     ) -> SamplePathResult:
         """
-        Point p of the (n_dim, n_post) points on path idx_path_vec[p], and with return_gradient the gradient with
+        Point p of the (n_dim, n_post) points on path idx_path_vec[p], and with return_grad the gradient with
         respect to the point.
         """
     def n_dim(self) -> int: ...
@@ -1412,6 +1469,11 @@ class EtaResult:
         (n_row) sqrt(diag(M)).
         """
 
+def _make_build_info() -> dict[str, typing.Any]:
+    """
+    How the module was built and what it loaded, for show_config.
+    """
+
 def calc_default_cache_path(kernel_id: KernelId, train_data: TrainingData, directory: str = "") -> str:
     """
     A readable cache filename from the kernel and the training set's shape.
@@ -1421,7 +1483,7 @@ def eval_mll(
     train_data: TrainingData,
     hp_val_struct: HpVal,
     model_opts: ModelOptions,
-    return_mll_gradient: bool = False,
+    return_mll_grad: bool = False,
     *,
     hold_hp_sig2_k: bool = False,
 ) -> MllResult:
@@ -1433,6 +1495,11 @@ def eval_mll(
 def fit_and_make_posterior(train_data: TrainingData, optz_opts: OptzOptions = ...) -> GpPosterior:
     """
     Fit, then build the posterior, in one call.
+    """
+
+def get_num_threads() -> int:
+    """
+    The most threads a computation started from this Python thread uses.
     """
 
 def kernel_name(kernel_id: KernelId) -> str:
@@ -1522,6 +1589,13 @@ def save_multistart_report(report_path: str, mll_optz_result: MllOptzResult, lab
 def select_hp_with_max_mll(train_data: TrainingData, optz_opts: OptzOptions = ...) -> MllOptzResult:
     """
     Fit the hyperparameters by maximizing the MLL.
+    """
+
+def set_num_threads(n_thread: int | None) -> None:
+    """
+    Set the most threads each computation uses, from any Python thread, in place of OMP_NUM_THREADS; None goes back to
+    it. Small models and batches may use fewer. A BLAS that keeps its own thread count, as Accelerate does, is not
+    affected.
     """
 
 def to_multistart_report_string(mll_optz_result: MllOptzResult, label: str = "") -> str:

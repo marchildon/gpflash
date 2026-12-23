@@ -14,7 +14,7 @@
  * Two stages, a factorization and a gradient on it, each serving both cases ("The two cases" below), built from
  * the shared steps here and in EvalMllGrad.hpp. Validation and every checked entry point are EvalMllDispatch.hpp's,
  * including the public one: gpflash::MllResult mll_result = gpflash::eval_mll(train_data, hp_val_struct, model_opts,
- * return_mll_gradient);
+ * return_mll_grad);
  */
 #pragma once
 
@@ -57,8 +57,8 @@ namespace detail {
 // with W = diag(K), plus V / hp_sig2_k where the noise is preconditioned with K (calc_kern_diag_noise_vec), as it
 // always is for a gradient-enhanced model: Sigma = hp_sig2_k (K + eta diag(K)) + (1 + eta) V. V is diagonal, one noise
 // variance per row (calc_noise_var_vec): sig2_f_val, or the point's entry of TrainingData::sig2_f_val_vec, on a value
-// row, and sig2_f_grad on a gradient row. Every matrix order and data length below is n_row, the rows of Sigma:
-// n_train for a gradient-free model, n_train (n_dim + 1) for a gradient-enhanced one.
+// row, and sig2_f_grad on a derivative row. Every matrix order and data length below is n_row, the rows of Sigma:
+// n_train for a gradient-free model, and one more per derivative for a gradient-enhanced one.
 //
 // Noise-free: the factor is L_K_nugget, the MLL solves hp_sig2_k in closed form, and the MLL gradient's inputs need
 // a rescale into absolute coordinates. Noisy, or noise-free with hp_sig2_k fixed: the factor is L_Sigma, hp_sig2_k is
@@ -127,6 +127,7 @@ inline MllFactorization build_mll_factorization(
         const ModelOptions& model_opts,
         const bool keep_grad_data,
         double* const buffer_ptr = nullptr) {
+    const ScopedThreadLimit thread_limit(calc_n_thread_train(mll_train_inputs.kern_mat_row_layout.n_row()));
     GPFLASH_STAGE_BEGIN();
     MllFactorization mll_factorization;
     const bool is_closed_form = is_hp_sig2_k_closed_form(train_data, eval_variances);
@@ -137,7 +138,7 @@ inline MllFactorization build_mll_factorization(
     const arma::vec kern_diag_noise_vec = calc_model_kern_diag_noise_vec(
             kern_fun,
             model_opts.symmetry_spec,
-            mll_train_inputs.has_f_grad,
+            mll_train_inputs.kern_mat_row_layout.has_f_grad(),
             mll_factorization.noise_var_vec,
             eval_variances.hp_sig2_k);
     mll_factorization.has_noise_in_K_corr = !kern_diag_noise_vec.is_empty();
@@ -151,7 +152,7 @@ inline MllFactorization build_mll_factorization(
             model_opts.cond_max,
             model_opts.kmat_eig_max_ub_method,
             /*n_post_cond_obs_max=*/0,
-            mll_train_inputs.has_f_grad,
+            mll_train_inputs.kern_mat_row_layout,
             keep_grad_data,
             kern_diag_noise_vec,
             buffer_ptr);
@@ -224,6 +225,7 @@ inline void add_mll_hp_grad_inplace(
         throw ErrorInvalidInput(
                 "gpflash::add_mll_hp_grad_inplace: the factorization kept no gradient data, or a gradient already "
                 "consumed it.");
+    const ScopedThreadLimit thread_limit(calc_n_thread_train(mll_train_inputs.kern_mat_row_layout.n_row()));
     // The clock restarts here, as a kept factorization may have waited between the two stages.
     GPFLASH_STAGE_BEGIN();
     KernelAssembly& kern_assembly = mll_factorization.kern_assembly;
@@ -257,7 +259,7 @@ inline void add_mll_hp_grad_inplace(
             kern_assembly.Y_nfeature_ntrain_mat,
             hp_val_struct.hp_gamma_vec,
             hp_val_struct.hp_kern_extra_vec,
-            mll_train_inputs.has_f_grad);
+            mll_train_inputs.kern_mat_row_layout);
     mll_factorization.mll_result.mll_hp_grad_struct = calc_mll_hp_grad(
             kern_fun,
             hp_grad_inputs,
@@ -269,7 +271,7 @@ inline void add_mll_hp_grad_inplace(
             mll_factorization.has_noise_in_K_corr,
             hp_sig2_k,
             model_opts.symmetry_spec,
-            kern_assembly.kern_common_rdot_mirror_packed_vec);
+            kern_assembly.kern_common_mirror_packed_vec);
     check_mll_finite(mll_factorization.mll_result, "eval_mll");
     GPFLASH_CHECK(check_mll_result(mll_factorization.mll_result, "add_mll_hp_grad_inplace"));
 }

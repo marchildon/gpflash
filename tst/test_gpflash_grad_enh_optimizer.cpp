@@ -3,10 +3,13 @@
 //
 //    1) mean_sq             the mean square of the gradient data by hand, and its fallback
 //    2) search_box          the start and both bounds on hp_sig2_f_grad are the options times it
-//    3) fit_end_to_end      every noise case converges, improves on its start, and reports its search
+//    3) fit_end_to_end      every noise case, and partial gradients, converge, improve on their start, and report
+//                           their search
 //    4) input_scale         in other input units the MLL and its gradient move by exactly the units they carry, and a
 //                           fit started at the optimum in those units keeps its MLL
 //    5) fit_and_posterior   a fit serves a posterior that reproduces the target function away from the data
+//    6) symmetry_fit        a symmetry model fitted on one side of its plane predicts the values and gradients on the
+//                           other
 //
 // Every case is a few points and a few optimizations.
 #include <armadillo>
@@ -48,16 +51,16 @@ gpflash::TrainingData make_train_data(const int n_train, const double x_scale, c
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = x_scale * U_ndim_ntrain_mat;
     train_data.f_val_train_vec.set_size(n_train);
-    train_data.f_grad_train_ndim_ntrain_mat.set_size(2, n_train);
+    train_data.f_grad_train_ndimwder_ntrainwder_mat.set_size(2, n_train);
     for (int i_train = 0; i_train < n_train; ++i_train) {
         const double u_0 = U_ndim_ntrain_mat(0, i_train);
         const double u_1 = U_ndim_ntrain_mat(1, i_train);
         train_data.f_val_train_vec(i_train) = std::sin(3.0 * u_0) + 0.5 * std::cos(2.0 * u_1) + u_0 * u_1;
-        train_data.f_grad_train_ndim_ntrain_mat(0, i_train) = (3.0 * std::cos(3.0 * u_0) + u_1) / x_scale;
-        train_data.f_grad_train_ndim_ntrain_mat(1, i_train) = (-std::sin(2.0 * u_1) + u_0) / x_scale;
+        train_data.f_grad_train_ndimwder_ntrainwder_mat(0, i_train) = (3.0 * std::cos(3.0 * u_0) + u_1) / x_scale;
+        train_data.f_grad_train_ndimwder_ntrainwder_mat(1, i_train) = (-std::sin(2.0 * u_1) + u_0) / x_scale;
     }
     train_data.f_val_train_vec += 0.01 * draw_normal_vec(rng, n_train);
-    for (double& f_grad_val : train_data.f_grad_train_ndim_ntrain_mat)
+    for (double& f_grad_val : train_data.f_grad_train_ndimwder_ntrainwder_mat)
         f_grad_val += (f_grad_noise_std / x_scale) * draw_normal(rng);
     return train_data;
 }
@@ -83,14 +86,14 @@ bool test_mean_sq() {
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = {{0.1, 0.5, 0.9, 1.3}, {0.2, 0.7, 0.3, 1.1}};
     train_data.f_val_train_vec = {1.0, 2.0, 2.5, 4.0};
-    train_data.f_grad_train_ndim_ntrain_mat = {{1.0, -1.0, 2.0, 0.5}, {0.5, 1.5, -2.0, 1.0}};
+    train_data.f_grad_train_ndimwder_ntrainwder_mat = {{1.0, -1.0, 2.0, 0.5}, {0.5, 1.5, -2.0, 1.0}};
     const double err = std::fabs(gpflash::detail::calc_f_grad_mean_sq(train_data) - 13.75 / 8.0);
 
     gpflash::TrainingData grad_free_data = train_data;
-    grad_free_data.f_grad_train_ndim_ntrain_mat.reset();
+    grad_free_data.f_grad_train_ndimwder_ntrainwder_mat.reset();
     const bool is_grad_free_zero = gpflash::detail::calc_f_grad_mean_sq(grad_free_data) == 0.0;
 
-    train_data.f_grad_train_ndim_ntrain_mat.zeros();
+    train_data.f_grad_train_ndimwder_ntrainwder_mat.zeros();
     const double zero_scale = gpflash::detail::calc_variance_scale(
             gpflash::detail::calc_f_grad_mean_sq(train_data), gpflash::OptzOptions());
 
@@ -133,6 +136,7 @@ struct NoiseCase {
     const char* label;
     double sig2_f_val;
     double sig2_f_grad;
+    gpflash_test::DerCase der_case = {"all", 0, 0};
 };
 
 bool test_fit_end_to_end(const KernelId kernel_id, const char* kernel_label) {
@@ -141,13 +145,16 @@ bool test_fit_end_to_end(const KernelId kernel_id, const char* kernel_label) {
             {"none", 0.0, 0.0},
             {"known", 1e-4, 1e-2},
             {"both estimated", -1.0, -1.0},
-            {"gradient estimated", 1e-4, -1.0}};
+            {"gradient estimated", 1e-4, -1.0},
+            {"partial, both estimated", -1.0, -1.0, {"some of both", 7, 1}}};
 
     bool is_all_converged = true;
     bool is_all_improved = true;
     bool is_report_right = true;
     for (const NoiseCase& noise_case : noise_cases) {
         gpflash::TrainingData train_data = make_train_data(/*n_train=*/12, /*x_scale=*/1.0, 0.1);
+        gpflash_test::set_f_grad_train(
+                noise_case.der_case, arma::mat(train_data.f_grad_train_ndimwder_ntrainwder_mat), train_data);
         train_data.sig2_f_val = noise_case.sig2_f_val;
         train_data.sig2_f_grad = noise_case.sig2_f_grad;
         const gpflash::OptzOptions optz_opts = make_optz_opts(kernel_id);
@@ -179,7 +186,7 @@ bool test_fit_end_to_end(const KernelId kernel_id, const char* kernel_label) {
 }
 
 // The same problem in other units is the same problem. With x = c u, gamma / c and hp_sig2_f_grad / c^2 give the same
-// model, whose n_train n_dim gradient rows are each scaled by 1 / c, so the MLL gains n_train n_dim ln(c) and the
+// model, whose n_train n_dim derivative rows are each scaled by 1 / c, so the MLL gains n_train n_dim ln(c) and the
 // gradient in each hyperparameter is scaled by the inverse of what scales it. Away from an optimum, where the gradient
 // is not small. A fit started at the optimum in other units then keeps its MLL. The values' variance would not see c at
 // all, which is why it cannot scale these bounds.
@@ -203,11 +210,12 @@ bool test_input_scale(const KernelId kernel_id, const char* kernel_label) {
     const gpflash::TrainingData unit_data = make_estimated_data(1.0);
     gpflash::HpVal unit_hp_val;
     unit_hp_val.hp_gamma_vec = gpflash_test::make_gamma_vec(n_dim);
+    if (kernel_id == KernelId::RatQuad) unit_hp_val.hp_kern_extra_vec = {gpflash_test::kRatQuadHpRho};
     unit_hp_val.hp_sig2_k = 1.3;
     unit_hp_val.hp_sig2_f_val = 2e-3;
     unit_hp_val.hp_sig2_f_grad = 3e-3;
     const gpflash::MllResult unit_result =
-            gpflash::eval_mll(unit_data, unit_hp_val, optz_opts.model_options, /*return_mll_gradient=*/true);
+            gpflash::eval_mll(unit_data, unit_hp_val, optz_opts.model_options, /*return_mll_grad=*/true);
     const gpflash::MllHpGrad& unit_grad = unit_result.mll_hp_grad_struct;
     const gpflash::MllOptzResult unit_fit_result = gpflash::select_hp_with_max_mll(unit_data, optz_opts);
 
@@ -220,7 +228,7 @@ bool test_input_scale(const KernelId kernel_id, const char* kernel_label) {
                 scaled_data,
                 rescale_hp_val(unit_hp_val, x_scale),
                 optz_opts.model_options,
-                /*return_mll_gradient=*/true);
+                /*return_mll_grad=*/true);
         const gpflash::MllHpGrad& scaled_grad = scaled_result.mll_hp_grad_struct;
         const double mll_units = n_train * n_dim * std::log(x_scale);
         max_err = calc_max_err(max_err, calc_rel_diff(scaled_result.mll - mll_units, unit_result.mll));
@@ -280,17 +288,100 @@ bool test_fit_and_posterior(const KernelId kernel_id, const char* kernel_label) 
     return report(name.c_str(), max_err <= kTolFitMean, detail);
 }
 
+// f = cos(2 x_0) + x_1 for even symmetry in x_0, and f = sin(2 x_0) (1 + x_1) for odd. The points all have x_0 > 0 and
+// the queries x_0 < 0, which the base kernel alone would extrapolate to.
+bool test_symmetry_fit(const KernelId kernel_id, const char* kernel_label, const bool is_even_symmetry) {
+    const std::string name = std::string("symmetry_fit: ") + kernel_label + (is_even_symmetry ? " even" : " odd");
+    const auto calc_f_val = [&](const arma::vec& x_vec) {
+        return is_even_symmetry ? std::cos(2.0 * x_vec(0)) + x_vec(1) : std::sin(2.0 * x_vec(0)) * (1.0 + x_vec(1));
+    };
+    const auto calc_f_grad_vec = [&](const arma::vec& x_vec) {
+        if (is_even_symmetry) return arma::vec{-2.0 * std::sin(2.0 * x_vec(0)), 1.0};
+        return arma::vec{2.0 * std::cos(2.0 * x_vec(0)) * (1.0 + x_vec(1)), std::sin(2.0 * x_vec(0))};
+    };
+    const int n_train = 12;
+    std::mt19937_64 rng(11);
+    gpflash::TrainingData train_data;
+    train_data.X_ndim_ntrain_mat = draw_uniform_mat(rng, 2, n_train);
+    train_data.X_ndim_ntrain_mat.row(0) += 0.1;
+    train_data.f_val_train_vec.set_size(n_train);
+    train_data.f_grad_train_ndimwder_ntrainwder_mat.set_size(2, n_train);
+    for (int i_train = 0; i_train < n_train; ++i_train) {
+        const arma::vec x_vec = train_data.X_ndim_ntrain_mat.col(i_train);
+        train_data.f_val_train_vec(i_train) = calc_f_val(x_vec);
+        train_data.f_grad_train_ndimwder_ntrainwder_mat.col(i_train) = calc_f_grad_vec(x_vec);
+    }
+    train_data.sig2_f_val = 1e-6;
+    train_data.sig2_f_grad = 1e-5;
+    gpflash::OptzOptions optz_opts = make_optz_opts(kernel_id);
+    optz_opts.model_options.symmetry_spec.mirror_sign_vec = {-1.0, 1.0};
+    optz_opts.model_options.symmetry_spec.is_even_symmetry = is_even_symmetry;
+    optz_opts.model_options.has_mean_model_constant = is_even_symmetry;
+    const gpflash::GpPosterior posterior = gpflash::fit_and_make_posterior(train_data, optz_opts);
+
+    const arma::mat X_ndim_npost_mat = {{-0.3, -0.5, -0.8}, {0.4, 0.6, 0.5}};
+    gpflash::PosteriorOptions post_opts;
+    post_opts.return_mean_grad = true;
+    const gpflash::PosteriorResult post_result = posterior.eval(X_ndim_npost_mat, post_opts);
+    double max_err = 0.0;
+    for (arma::uword i_post = 0; i_post < X_ndim_npost_mat.n_cols; ++i_post) {
+        const arma::vec x_post_vec = X_ndim_npost_mat.col(i_post);
+        max_err = calc_max_err(max_err, calc_rel_diff(post_result.mean_post_vec(i_post), calc_f_val(x_post_vec)));
+        max_err = calc_max_err(
+                max_err,
+                gpflash_test::calc_max_abs_diff(
+                        post_result.d_mean_post_d_x_post_ndim_npost_mat.col(i_post), calc_f_grad_vec(x_post_vec)));
+    }
+
+    char detail[gpflash_test::kDetailLen];
+    std::snprintf(detail, sizeof(detail), "err %.1e", max_err);
+    return report(name.c_str(), max_err <= kTolFitMean, detail);
+}
+
+// f = sin(2 pi x_0) + cos(2 pi x_1) / 2 over a period and a half of each input, then up to three periods past the
+// points, where a kernel that only decays with distance has nothing to say.
+bool test_periodic_fit() {
+    const double two_pi = 2.0 * arma::datum::pi;
+    const int n_train = 14;
+    std::mt19937_64 rng(5);
+    gpflash::TrainingData train_data;
+    train_data.X_ndim_ntrain_mat = 1.5 * draw_uniform_mat(rng, 2, n_train);
+    const arma::mat Phase_ndim_ntrain_mat = two_pi * train_data.X_ndim_ntrain_mat;
+    train_data.f_val_train_vec =
+            (arma::sin(Phase_ndim_ntrain_mat.row(0)) + 0.5 * arma::cos(Phase_ndim_ntrain_mat.row(1))).t();
+    train_data.f_grad_train_ndimwder_ntrainwder_mat = arma::join_cols(
+            two_pi * arma::cos(Phase_ndim_ntrain_mat.row(0)), -0.5 * two_pi * arma::sin(Phase_ndim_ntrain_mat.row(1)));
+    train_data.sig2_f_val = 1e-6;
+    train_data.sig2_f_grad = 1e-5;
+    const gpflash::GpPosterior posterior =
+            gpflash::fit_and_make_posterior(train_data, make_optz_opts(KernelId::Periodic));
+
+    double max_err = 0.0;
+    for (const double x_0 : {2.1, 2.4, 4.7}) {
+        const arma::vec x_post_vec = {x_0, x_0 + 0.3};
+        const double f_val = std::sin(two_pi * x_post_vec(0)) + 0.5 * std::cos(two_pi * x_post_vec(1));
+        max_err = calc_max_err(max_err, calc_rel_diff(posterior.eval(x_post_vec).mean_post_vec(0), f_val));
+    }
+
+    char detail[gpflash_test::kDetailLen];
+    std::snprintf(detail, sizeof(detail), "err %.1e", max_err);
+    return report("periodic_fit", max_err <= kTolFitMean, detail);
+}
+
 }  // namespace
 
 int main() {
     std::printf("== GpFlash gradient-enhanced fit ==\n");
     bool ok = test_mean_sq();
     ok &= test_search_box();
+    ok &= test_periodic_fit();
     for (const auto& kernel_pair : std::vector<std::pair<KernelId, const char*>>{
-                 {KernelId::SqExp, "sq_exp"}, {KernelId::Matern52, "matern_5_2"}}) {
+                 {KernelId::SqExp, "sq_exp"}, {KernelId::Matern52, "matern_5_2"}, {KernelId::RatQuad, "rat_quad"}}) {
         ok &= test_fit_end_to_end(kernel_pair.first, kernel_pair.second);
         ok &= test_input_scale(kernel_pair.first, kernel_pair.second);
         ok &= test_fit_and_posterior(kernel_pair.first, kernel_pair.second);
+        for (const bool is_even_symmetry : {true, false})
+            ok &= test_symmetry_fit(kernel_pair.first, kernel_pair.second, is_even_symmetry);
     }
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
 

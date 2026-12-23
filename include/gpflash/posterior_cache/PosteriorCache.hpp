@@ -26,7 +26,7 @@
 #include "gpflash/mean/MeanModelWeights.hpp"                // calc_L_mean_model_gram_mat_lower
 #include "gpflash/posterior_cache/CacheInfo.hpp"            // CacheInfo
 #include "gpflash/posterior_cache/CacheLayout.hpp"          // the header packing and the named-array list
-#include "gpflash/posterior_cache/Hdf5Store.hpp"            // the file and named-array primitives, cache_error
+#include "gpflash/posterior_cache/Hdf5Store.hpp"            // the file and named-array primitives, the errors
 #include "gpflash/posterior_cache/PosteriorContents.hpp"    // PosteriorContents, check_posterior_contents
 #include "gpflash/posterior_cache/PosteriorModelInfo.hpp"   // PosteriorModelInfo, check_posterior_model_info
 #include "gpflash/posterior_cache/PosteriorPrecompute.hpp"  // PosteriorPrecompute
@@ -110,16 +110,19 @@ inline void write_precompute_file(
                     post_precompute.lin_sol_L_Basis_nrow_nbasis_mat,
                     "save_precompute");
         if (!list_files_opened_since(open_before_vec).empty())
-            throw cache_error("save_precompute", "cannot finish writing " + temp_path);
+            throw file_access_error("save_precompute", "cannot finish writing " + temp_path);
     } catch (...) {
         close_files_opened_since(open_before_vec);
         std::remove(temp_path.c_str());
         throw;
     }
 
-    if (!replace_file(temp_path, path)) {
+    std::string stranded_path;
+    if (!replace_file(temp_path, path, stranded_path)) {
         std::remove(temp_path.c_str());
-        throw cache_error("save_precompute", "cannot replace " + path);
+        std::string what_failed = "cannot replace " + path;
+        if (!stranded_path.empty()) what_failed += "; the previous file is now " + stranded_path;
+        throw file_access_error("save_precompute", what_failed);
     }
 }
 
@@ -148,19 +151,12 @@ namespace detail {
 // (calc_kern_diag_noise_vec), with the header's symmetry kind standing in for the mirror the arrays hold.
 inline bool calc_has_noise_in_K_corr(const CacheInfo& cache_info) {
     const PosteriorModelInfo& post_model_info = cache_info.post_model_info;
-    const arma::uword n_train = static_cast<arma::uword>(cache_info.n_train);
-    const arma::vec noise_val_vec = post_model_info.sig2_f_val_vec.is_empty()
-            ? arma::vec(post_model_info.sig2_f_val * arma::ones<arma::vec>(n_train))
-            : post_model_info.sig2_f_val_vec;
-    // Laid out per row of Sigma as calc_noise_var_vec does: a gradient-enhanced model's gradient rows take sig2_f_grad.
-    arma::vec noise_var_vec = noise_val_vec;
-    if (cache_info.has_f_grad) {
-        const arma::uword n_row_per_point = static_cast<arma::uword>(cache_info.n_dim) + 1;
-        noise_var_vec.set_size(n_train * n_row_per_point);
-        noise_var_vec.fill(post_model_info.sig2_f_grad);
-        for (arma::uword i_train = 0; i_train < n_train; ++i_train)
-            noise_var_vec(i_train * n_row_per_point) = noise_val_vec(i_train);
-    }
+    const arma::vec noise_var_vec = gpflash::detail::build_noise_var_vec(
+            cache_info.kern_mat_row_layout(),
+            post_model_info.sig2_f_val,
+            post_model_info.sig2_f_val_vec,
+            post_model_info.sig2_f_grad,
+            post_model_info.sig2_f_grad_vec);
     // As is_model_kern_diag_unity decides it, with the header's symmetry kind standing in for the mirror.
     const bool is_kern_diag_unity = kernel::kernel_by_id(post_model_info.kernel_id).is_kern_diag_unity()
             && cache_info.symmetry_kind == SymmetryKind::None && !cache_info.has_f_grad;
@@ -231,10 +227,6 @@ inline PosteriorContents load_precompute_after_header(
                         + "; pass the reserve it was saved with, or build and save it again");
     if (expected_input_hash_ptr != nullptr && cache_info.post_model_info.input_hash != *expected_input_hash_ptr)
         throw detail::cache_error(caller, path + " was built from different inputs; refit and save it again");
-    // A build refuses this pair, since a gradient-enhanced posterior cannot be conditioned.
-    if (cache_info.has_f_grad && cache_info.post_model_info.n_post_cond_obs_max > 0)
-        throw detail::cache_error(
-                caller, path + " reserves room for observations on a gradient-enhanced model, which no build writes");
     // Format 1.0 kept the noise out of K_corr for every model. This build preconditions it with K where k(x, x) is not
     // 1, which changes the posterior at the same inputs, so such a file of a noisy model would serve the old one.
     const bool has_noise_in_K_corr = calc_has_noise_in_K_corr(cache_info);
@@ -261,7 +253,8 @@ inline PosteriorContents load_precompute_after_header(
     // Ydot_train defines the shape that every other array, and the file's own stored counts, are checked against.
     post_precompute.n_train = static_cast<int>(post_precompute.Ydot_nfeature_ntrain_mat.n_cols);
     post_precompute.n_feature = static_cast<int>(post_precompute.Ydot_nfeature_ntrain_mat.n_rows);
-    post_precompute.has_f_grad = cache_info.has_f_grad;
+    post_precompute.n_train_w_der = cache_info.n_train_w_der;
+    post_precompute.n_dim_w_der = cache_info.n_dim_w_der;
     detail::check_loaded_array_shapes(
             post_precompute, cache_info.n_train, cache_info.n_feature, cache_info.symmetry_kind, caller);
 
@@ -342,7 +335,7 @@ inline PosteriorContents load_precompute_after_header(
 
     // Derived rather than stored, and rebuilt because a reloaded posterior serves gradients and the
     // gradient-enhanced mean too.
-    gpflash::detail::fill_derived_fields(post_precompute);
+    gpflash::detail::fill_derived_fields(kernel::kernel_by_id(expected_kernel_id), post_precompute);
 
     return PosteriorContents{std::move(post_precompute), cache_info.post_model_info};
 }

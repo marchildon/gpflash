@@ -2,9 +2,14 @@
 # targets file, which names their imported targets.
 include(CMakeFindDependencyMacro)
 
-# The BLAS the package was built against, so a consumer finds the same one, and whether it was built with HDF5.
+# The BLAS the package was built against, so a consumer finds the same one, and whether it was built with HDF5 and
+# NLopt. A consumer that asks for COMPONENTS Prediction alone does not need NLopt.
 set(GPFLASH_BLA_VENDOR "@GPFLASH_BLA_VENDOR@")
 set(GPFLASH_USE_HDF5 @GPFLASH_USE_HDF5@)
+set(GPFLASH_USE_NLOPT @GPFLASH_USE_NLOPT@)
+if(GpFlash_FIND_COMPONENTS STREQUAL "Prediction")
+    set(GPFLASH_USE_NLOPT OFF)
+endif()
 macro(gpflash_find_dependency)
     find_dependency(${ARGV})
 endmacro()
@@ -26,9 +31,20 @@ unset(_gpflash_bla_var)
 unset(_gpflash_saved_name)
 unset(GPFLASH_BLA_VENDOR)
 unset(GPFLASH_USE_HDF5)
+unset(GPFLASH_USE_NLOPT)
 # find_dependency returns from the included file only, so a missing dependency is caught here.
 if(DEFINED GpFlash_FOUND AND NOT GpFlash_FOUND)
     return()
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/GpFlashTargets.cmake")
+
+# The one component. Any other name asked for is reported as not found.
+set(GpFlash_Prediction_FOUND TRUE)
+foreach(_gpflash_component IN LISTS GpFlash_FIND_COMPONENTS)
+    if(GpFlash_FIND_REQUIRED_${_gpflash_component} AND NOT GpFlash_${_gpflash_component}_FOUND)
+        set(GpFlash_FOUND FALSE)
+        set(GpFlash_NOT_FOUND_MESSAGE "GpFlash has no component ${_gpflash_component}; it has Prediction.")
+    endif()
+endforeach()
+unset(_gpflash_component)

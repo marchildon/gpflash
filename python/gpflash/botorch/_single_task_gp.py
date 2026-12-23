@@ -193,6 +193,14 @@ class GpFlashFittedSingleTaskGP(SingleTaskGP):
                 f"mean_module must be a ConstantMean, GpFlash's constant mean model; got "
                 f"{type(self.mean_module).__name__}."
             )
+        constant_constraint = getattr(self.mean_module, "raw_constant_constraint", None)
+        if constant_constraint is not None and (
+            math.isfinite(constant_constraint.lower_bound) or math.isfinite(constant_constraint.upper_bound)
+        ):
+            raise ValueError(
+                f"mean_module must have no bounds on its constant, which GpFlash solves for without any; got "
+                f"{constant_constraint}."
+            )
         if isinstance(self.likelihood, FixedNoiseGaussianLikelihood):
             if self.likelihood.second_noise_covar is None:
                 raise ValueError(
@@ -247,6 +255,11 @@ class GpFlashFittedSingleTaskGP(SingleTaskGP):
             )
         if model_opts.symmetry_spec.is_on():
             raise ValueError("optz_opts.model_options.symmetry_spec must be off: GPyTorch's kernels have no mirror.")
+        if self._optz_opts.x_spread_method != _core.XSpreadMethod.None_ or self._optz_opts.x_scale_vec.size > 0:
+            raise ValueError(
+                "optz_opts.x_spread_method and optz_opts.x_scale_vec must be unset: the lengthscale's constraint and "
+                "prior are in the inputs' units. Scale the inputs with an input_transform instead."
+            )
         for field_name in ("hp_gamma_prior", "hp_sig2_k_prior", "hp_sig2_f_val_prior"):
             if getattr(self._optz_opts, field_name).kind != _core.HpPriorKind.None_:
                 raise ValueError(

@@ -3,6 +3,95 @@
 Every release of GpFlash and what it changed. Version numbers follow
 [semantic versioning](https://semver.org); before 1.0, a minor release may change the interface.
 
+## 0.7.0 (2026-12-23)
+
+### Added
+
+- **Partial gradients:** the derivatives may be given at some of the points and in some of the inputs. They are those
+  in the first `TrainingData::n_dim_w_der` inputs at the first `n_train_w_der` points, both 0 by default for all, so
+  order the points and the inputs to put them first. Training, the posterior and the cache take them. **Python:**
+  `n_train_w_der` and `n_dim_w_der` on `GaussianProcess`, where `None` means all.
+- **Known noise per input for the derivatives:** `TrainingData::sig2_f_grad_vec`, in place of `sig2_f_grad`. **Python:**
+  `sig2_f_grad` also takes an array.
+- **Gradient-enhanced models for `rat_quad` and `periodic`, and with a symmetry model** for every kernel that can fit
+  gradients. An even symmetry model then refuses a training point on its mirror plane that has a derivative across the
+  plane, which is zero by construction. Give such a point without derivatives.
+- **Conditioning and leave-one-out for gradient-enhanced models:** `condition_on_observations` takes values, without
+  derivatives, and `calc_leave_one_out` leaves a point out with its derivatives.
+- **CMake target `GpFlash::Prediction`,** for a program that only evaluates saved posteriors, does not need NLopt.
+  `find_package(GpFlash COMPONENTS Prediction)` finds the package without it, and `-DGPFLASH_USE_NLOPT=OFF` builds the
+  package without it.
+- **`ErrorFileAccess`,** in Python `FileAccessError`, for a cache file that cannot be opened, written or replaced. It
+  derives from `ErrorInvalidInput`, which these raised before.
+- **Python: `set_num_threads` and `get_num_threads`** set the most threads from Python, and **`show_config`** prints the
+  versions, BLAS, CPU features and thread settings a bug report needs; `get_config` returns them.
+- **Example programs,** in `examples/`, in C++ and Python. The tests run them.
+- **Sanitizers:** `-DGPFLASH_SANITIZE=ON` builds the tests with AddressSanitizer and UndefinedBehaviorSanitizer.
+- **A benchmark program,** in `benchmarks/`: it times training and posterior evaluations, and compares two versions.
+- **Two scores in `LeaveOneOutResult`,** for every model: `standardized_residual_vec` and `log_predictive_density_vec`.
+
+### Changed
+
+- **Faster on machines with many cores.** Where the work is small, fits and queries use fewer threads than
+  `OMP_NUM_THREADS` allows, and restore the count on return. On 192 cores with AOCL, the log marginal
+  likelihood with its gradient went from 257 to 2.2 ms at 500 points and from 1186 to 33 ms at 2000. Builds that link
+  Accelerate keep the thread count they had; define `GPFLASH_LIMIT_THREADS=0` to keep it elsewhere. A batch without the
+  variance uses at most 64 threads on every platform: with more, one stalled with an OpenBLAS built for 64.
+- **Faster gradient-enhanced fits and leave-one-out on several threads.** The threads that sum the MLL gradient no longer
+  write to the same cache lines: with 8 threads, an evaluation at 100 points in 2 inputs takes 17% less time.
+  Leave-one-out now runs in parallel throughout, up to 2.6 times as fast with 8 threads for a gradient-enhanced model.
+- **Faster on one thread for small models and for `rat_quad` and `periodic`,** with GCC on x86-64 Linux: more of the
+  kernel loops use the CPU's full vector width. Without Accelerate, the inverse's smallest blocks no longer call LAPACK.
+- **Cache format 1.3** records which derivatives a model has and their noise per input. Files of formats 1.0 to 1.2 load
+  and verify as before; earlier releases refuse a file of this one.
+- **Renamed, with no alias for the old name:** `gradient` is now `grad` in every name, and the gradient data's matrix
+  is named for the shape it can now have.
+
+  | Old name | New name |
+  |---|---|
+  | `return_mean_gradient`, `return_var_gradient` | `return_mean_grad`, `return_var_grad` |
+  | `return_mll_gradient`, `return_gradient` | `return_mll_grad`, `return_grad` |
+  | `keep_gradient_data` | `keep_grad_data` |
+  | `TrainingData::f_grad_train_ndim_ntrain_mat` | `f_grad_train_ndimwder_ntrainwder_mat` |
+  | `KernelBase::add_hp_gradient_contribution`, `_mirrored`, `_with_f_grad` | `add_hp_grad_contribution`, same endings |
+  | `KernelBase::add_hp_kern_extra_gradient_contribution`, `_mirrored` | `add_hp_kern_extra_grad_contribution`, same ending |
+
+- **`TrainingData` has new fields** before `sig2_f_grad`, so C++ code that sets its fields by position must be updated.
+- **Python: the `sklearn` extra** accepts scikit-learn 1.7.2 and later, in place of 1.9.1.
+- **`Version.hpp` includes no other header.** Code that relied on it for `core/Platform.hpp` must include that itself.
+- **`GpFlashFittedSingleTaskGP` refuses before the fit** what it cannot honor: `x_spread_method` or `x_scale_vec`, whose
+  units differ from the length scale's constraint and prior, and bounds on the mean's constant.
+- **Custom kernels that fit gradients:** the `KernelBase` methods that fill or read the rows of the kernel matrix take a
+  first argument `KernMatRowLayout`, which says what each row holds, and `HpGradInputs` carries it in place of
+  `has_f_grad`. A point without derivatives has its value's row alone, and the kernel factors stored for the MLL
+  gradient moved (`KernelBase::calc_kmat_point_column_with_f_grad_inplace`).
+  `KernelBase::add_hp_grad_contribution_with_f_grad` takes a last argument for the derivatives in the kernel's extra
+  hyperparameters. A kernel that has any implements `add_hp_kern_extra_grad_contribution_with_f_grad`, and one that
+  supports symmetry `add_kmat_point_column_mirrored_with_f_grad_inplace` and
+  `add_hp_grad_contribution_mirrored_with_f_grad`. The posterior mean reads a new method, `fill_mean_post_b`. A kernel
+  derived from `KernelRadial` inherits all of these but `add_hp_kern_extra_grad_contribution_with_f_grad`.
+- **Custom kernels define one method for the posterior gradient,** `KernelBase::fill_q_Hr_prod`, for one query.
+  `calc_kern_q_Hr_prod_vec` and `calc_kern_q_Hr_prod_mat` call it and are no longer virtual. A kernel derived from
+  `KernelRadial` or `KernelInnerProduct` inherits it.
+- **Custom kernels with a varying diagonal and extra hyperparameters** can now be fitted, by defining
+  `KernelBase::calc_d_kern_diag_d_hp_kern_extra_mat`, the diagonal's derivative in them.
+- **`periodic` shares `sq_exp`'s loops and the common posterior gradient,** which may change the last digits of a
+  result.
+
+### Fixed
+
+- **A gradient-enhanced `matern_5_2` fit with points so far apart that their squared scaled distance overflows** failed
+  to factorize. The pair is now uncorrelated, as in a gradient-free fit.
+- **A fit whose signal variance ended at the smallest one accepted,** 1e-20, could not build its posterior.
+- **`GpFlashBoTorchModel` gave the first batch the gradients of all** where every batch of the points being optimized
+  started at the same training point. Each batch now gets its own.
+- **`find_package(GpFlash)` failed** in a project whose C compiler has no OpenMP. Only the C++ one needs it.
+- **A cache save that fails on Windows and cannot put the previous file back** now says where that file is.
+
+### Removed
+
+- **Python:** wheels for macOS on Intel. Building from source still works there.
+
 ## 0.6.0 (2026-12-15)
 
 ### Added

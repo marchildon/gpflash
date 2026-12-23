@@ -128,6 +128,9 @@ constexpr int PERF_POST_MEAN_KERN_PASS_TERMS = 80;
 constexpr std::ptrdiff_t PERF_OMP_POST_MEAN_WORK_PER_THREAD = 230000;
 // Queries per block in that batch, so a block stays in cache; fewer if needed to give every thread a block.
 constexpr int PERF_POST_MEAN_QUERY_BLOCK = 64;
+// The most threads for a batch, whose threads each call the BLAS. An OpenBLAS built for 64 threads, as the Linux
+// wheel's is, all but stops when more call it at once, and AOCL's slows down.
+constexpr std::ptrdiff_t PERF_OMP_POST_N_THREAD_MAX = 64;
 // A batch that forms (n_row, n_post) matrices, as one with the variance or of sample paths does, takes its queries in
 // blocks that keep each near this many entries, 32 MB, but of at least the minimum queries, for BLAS-3 speed.
 constexpr std::ptrdiff_t PERF_POST_VAR_BLOCK_N_ELEM = std::ptrdiff_t(1) << 22;
@@ -142,10 +145,12 @@ constexpr std::ptrdiff_t PERF_ACCELERATE_GEMM_MIN_N_RHS = 16;
 // the stack, long enough to amortize each fill_exp call.
 constexpr std::ptrdiff_t PERF_EXP_CHUNK_LEN = 256;
 
-// Threads for a batch: one per n_work_per_thread units of work, at least one and at most one per query.
+// Threads for a batch: one per n_work_per_thread units of work, at least one, and at most one per query and
+// PERF_OMP_POST_N_THREAD_MAX.
 inline int calc_n_thread_post_batch(
         const std::ptrdiff_t n_work_per_post, const std::ptrdiff_t n_post, const std::ptrdiff_t n_work_per_thread) {
-    const std::ptrdiff_t n_thread_max = std::min<std::ptrdiff_t>(GPFLASH_OMP_MAX_THREADS(), n_post);
+    const std::ptrdiff_t n_thread_max =
+            std::min({static_cast<std::ptrdiff_t>(GPFLASH_OMP_MAX_THREADS()), n_post, PERF_OMP_POST_N_THREAD_MAX});
     const std::ptrdiff_t n_thread = std::min(n_work_per_post * n_post / n_work_per_thread, n_thread_max);
     return static_cast<int>(std::max<std::ptrdiff_t>(n_thread, 1));
 }
@@ -170,6 +175,27 @@ inline int calc_n_thread_post_batch(
 // ships with Accelerate, so it follows the BLAS probe above.
 #if !defined(GPFLASH_HAVE_VFORCE)
 #define GPFLASH_HAVE_VFORCE GPFLASH_BLAS_SKINNY_GEMV_IS_SLOW
+#endif
+
+// Whether LAPACK's DTRTRI and DLAUUM are slow on a small block, so RecursiveInv.hpp ends its recursion in plain loops.
+// AOCL's and OpenBLAS's are. Accelerate keeps LAPACK, with which its block size was tuned; the loops are unmeasured
+// there.
+#if !defined(GPFLASH_LAPACK_SMALL_INV_IS_SLOW)
+#if GPFLASH_BLAS_SKINNY_GEMV_IS_SLOW
+#define GPFLASH_LAPACK_SMALL_INV_IS_SLOW 0
+#else
+#define GPFLASH_LAPACK_SMALL_INV_IS_SLOW 1
+#endif
+#endif
+
+// Whether to use fewer threads than the caller allows where the work is small (ScopedThreadLimit). Accelerate chooses
+// its own thread count, whatever OpenMP's is, and the limits are unmeasured there, so the caller's count stands.
+#if !defined(GPFLASH_LIMIT_THREADS)
+#if GPFLASH_BLAS_SKINNY_GEMV_IS_SLOW
+#define GPFLASH_LIMIT_THREADS 0
+#else
+#define GPFLASH_LIMIT_THREADS 1
+#endif
 #endif
 
 // Whether std::rename replaces an existing destination. Windows runtimes fail instead, MinGW's included.
@@ -203,3 +229,86 @@ inline int calc_n_thread_post_batch(
 #if !defined(GPFLASH_HAVE_MPI)
 #define GPFLASH_HAVE_MPI 0
 #endif
+
+// ── Thread limit ─────────────────────────────────────────────────────────────
+// Every BLAS call and parallel region waits for all its threads, so on a machine with many cores a small model runs
+// slower on all of them than on a few. Measured with AOCL and OpenBLAS on two 96-core AMD EPYC 9655.
+namespace gpflash {
+// Doubles in 128 bytes, the largest cache line of the CPUs GpFlash runs on. Arrays that different threads write are a
+// multiple of this apart, so no two threads write one line.
+constexpr std::ptrdiff_t PERF_CACHE_LINE_N_ELEM = 16;
+
+// n_elem rounded up to whole cache lines, plus one, since the array itself need not start on one.
+inline std::ptrdiff_t calc_n_elem_unshared(const std::ptrdiff_t n_elem) {
+    return ((n_elem + PERF_CACHE_LINE_N_ELEM - 1) / PERF_CACHE_LINE_N_ELEM + 1) * PERF_CACHE_LINE_N_ELEM;
+}
+
+// Up to PERF_OMP_N_THREAD_FEW threads, which can share a cache, a thread is worth starting for less work than beyond.
+constexpr std::ptrdiff_t PERF_OMP_N_THREAD_FEW = 8;
+// Past PERF_OMP_N_THREAD_LARGE, threads reach across more of the machine, and each needs twice the work.
+constexpr std::ptrdiff_t PERF_OMP_N_THREAD_LARGE = 32;
+// Training and the posterior build use one thread per this many rows of the kernel matrix. The smaller number holds
+// where the caller allows only few threads: where it allows more, they are often far apart, unless the caller binds
+// them.
+constexpr std::ptrdiff_t PERF_OMP_N_ROW_PER_THREAD = 128;
+constexpr std::ptrdiff_t PERF_OMP_N_ROW_PER_THREAD_FEW = 64;
+// A query that forms the cross-covariance uses one thread per this many of its entries, n_row by n_post: the smaller
+// number up to PERF_OMP_N_THREAD_FEW threads.
+constexpr std::ptrdiff_t PERF_OMP_POST_VAR_ENTRY_PER_THREAD = 65536;
+constexpr std::ptrdiff_t PERF_OMP_POST_VAR_ENTRY_PER_THREAD_FEW = 4096;
+
+// The threads n_work units of work can use, at least one.
+inline std::ptrdiff_t calc_n_thread_for_work(const std::ptrdiff_t n_work, const std::ptrdiff_t n_work_per_thread) {
+    const std::ptrdiff_t n_thread = std::max<std::ptrdiff_t>(1, n_work / n_work_per_thread);
+    // A copy, as std::max takes a reference, which a C++14 constexpr constant has no definition for.
+    const std::ptrdiff_t n_thread_large = PERF_OMP_N_THREAD_LARGE;
+    return n_thread <= n_thread_large ? n_thread : std::max(n_thread_large, n_thread / 2);
+}
+
+// For training and the posterior build on a kernel matrix of order n_row, where the caller allows n_thread_caller.
+inline std::ptrdiff_t calc_n_thread_train(
+        const std::ptrdiff_t n_row, const std::ptrdiff_t n_thread_caller = GPFLASH_OMP_MAX_THREADS()) {
+    return calc_n_thread_for_work(
+            n_row,
+            n_thread_caller <= PERF_OMP_N_THREAD_FEW ? PERF_OMP_N_ROW_PER_THREAD_FEW : PERF_OMP_N_ROW_PER_THREAD);
+}
+
+// For a query that forms n_entry entries of the cross-covariance.
+inline std::ptrdiff_t calc_n_thread_post_var(const std::ptrdiff_t n_entry) {
+    const std::ptrdiff_t n_thread_few = std::min<std::ptrdiff_t>(
+            calc_n_thread_for_work(n_entry, PERF_OMP_POST_VAR_ENTRY_PER_THREAD_FEW),
+            std::ptrdiff_t(PERF_OMP_N_THREAD_FEW));
+    return std::max(n_thread_few, calc_n_thread_for_work(n_entry, PERF_OMP_POST_VAR_ENTRY_PER_THREAD));
+}
+
+// While it lives, limits the calling thread's OpenMP thread count to n_thread_max, for GpFlash's parallel regions and
+// for a BLAS that follows OpenMP's count, then restores the caller's. It never raises the count. Two computations that
+// must round alike need the same limit, as a BLAS may round differently at another thread count.
+class ScopedThreadLimit {
+   public:
+    explicit ScopedThreadLimit(const std::ptrdiff_t n_thread_max) {
+#if defined(_OPENMP) && GPFLASH_LIMIT_THREADS
+        // Inside a caller's parallel region the count is left alone: some runtimes refuse a change there.
+        if (omp_in_parallel()) return;
+        const int n_thread_caller = omp_get_max_threads();
+        if (n_thread_max >= n_thread_caller) return;
+        n_thread_restore_ = n_thread_caller;
+        omp_set_num_threads(static_cast<int>(n_thread_max));
+#else
+        (void)n_thread_max;
+#endif
+    }
+    ~ScopedThreadLimit() {
+#if defined(_OPENMP) && GPFLASH_LIMIT_THREADS
+        if (n_thread_restore_ > 0) omp_set_num_threads(n_thread_restore_);
+#endif
+    }
+    ScopedThreadLimit(const ScopedThreadLimit&) = delete;
+    ScopedThreadLimit& operator=(const ScopedThreadLimit&) = delete;
+
+#if defined(_OPENMP) && GPFLASH_LIMIT_THREADS
+   private:
+    int n_thread_restore_ = 0;  // 0: nothing to restore
+#endif
+};
+}  // namespace gpflash

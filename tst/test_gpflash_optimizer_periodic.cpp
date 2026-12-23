@@ -209,11 +209,11 @@ static bool run_periodic_case(
     return pass;
 }
 
-// The periodic counterpart of run_exact_gradient_case in test_gpflash_optimizer. Two choices matter for
+// The periodic counterpart of run_exact_grad_case in test_gpflash_optimizer. Two choices matter for
 // this to measure anything: low frequencies, so the oscillatory periodic objective admits an accurate
 // finite difference, and a point away from the optimum, so the objective's gradient magnitude is not near zero (at
 // the optimum the relative comparison is meaningless).
-static bool run_exact_gradient_periodic_case() {
+static bool run_exact_grad_periodic_case() {
     std::mt19937_64 rng(11);
     const int n_dim = 2, n_train = 70;
     arma::mat X_ndim_ntrain_mat(n_dim, n_train);
@@ -279,7 +279,7 @@ static bool timed(const char* label, Function&& function) {
 
 int main() {
     bool ok = true;
-    ok &= timed("run_exact_gradient_periodic_case", [] { return run_exact_gradient_periodic_case(); });
+    ok &= timed("run_exact_grad_periodic_case", [] { return run_exact_grad_periodic_case(); });
     ok &= timed("Periodic1D", [] {
         return run_periodic_case(
                 "Periodic1D",

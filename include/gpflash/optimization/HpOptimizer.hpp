@@ -30,7 +30,7 @@
 #include "gpflash/optimization/MllOptzResult.hpp"                // MllOptzResult, check_mll_optz_result
 #include "gpflash/optimization/multistart/MultistartResult.hpp"  // MultistartResult
 #include "gpflash/optimization/multistart/RunMultistart.hpp"   // run_multistart, agree_fit_error_inplace, FitErrorKind
-#include "gpflash/optimization/search_space/ActiveBounds.hpp"  // calc_projected_gradient_norm
+#include "gpflash/optimization/search_space/ActiveBounds.hpp"  // calc_projected_grad_norm
 #include "gpflash/optimization/search_space/OptzOptions.hpp"   // OptzOptions, check_optz_options, the priors
 #include "gpflash/optimization/search_space/OptzRegion.hpp"    // OptzRegion, build_optz_region
 #include "gpflash/posterior_build/PosteriorBuild.hpp"          // make_posterior
@@ -58,8 +58,16 @@ inline arma::u64 calc_training_data_hash(const TrainingData& train_data) {
     hash_val = cache::detail::fnv1a_bytes(
             train_data.sig2_f_val_vec.memptr(), train_data.sig2_f_val_vec.n_elem * sizeof(double), hash_val);
 
-    const arma::mat& f_grad_mat = train_data.f_grad_train_ndim_ntrain_mat;
+    const arma::mat& f_grad_mat = train_data.f_grad_train_ndimwder_ntrainwder_mat;
     hash_val = cache::detail::fnv1a_bytes(f_grad_mat.memptr(), f_grad_mat.n_elem * sizeof(double), hash_val);
+    // The counts in force, since asking for every derivative by 0 or by the maximum is the same data.
+    const KernMatRowLayout kern_mat_row_layout = make_kern_mat_row_layout(train_data);
+    const arma::u64 n_train_w_der = static_cast<arma::u64>(kern_mat_row_layout.n_train_w_der);
+    const arma::u64 n_dim_w_der = static_cast<arma::u64>(kern_mat_row_layout.n_dim_w_der);
+    hash_val = cache::detail::fnv1a_bytes(&n_train_w_der, sizeof(n_train_w_der), hash_val);
+    hash_val = cache::detail::fnv1a_bytes(&n_dim_w_der, sizeof(n_dim_w_der), hash_val);
+    hash_val = cache::detail::fnv1a_bytes(
+            train_data.sig2_f_grad_vec.memptr(), train_data.sig2_f_grad_vec.n_elem * sizeof(double), hash_val);
     return cache::detail::fnv1a_bytes(&train_data.sig2_f_grad, sizeof(train_data.sig2_f_grad), hash_val);
 }
 
@@ -143,7 +151,7 @@ inline MllOptzResult build_mll_optz_result(
     MllOptzResult mll_optz_result;
     mll_optz_result.hp_val_struct = std::move(objective_eval.hp_val_struct);
     mll_optz_result.model_options = optz_objective.model_options();
-    mll_optz_result.optimality = calc_projected_gradient_norm(
+    mll_optz_result.optimality = calc_projected_grad_norm(
             ln_hp_best_vec, objective_eval.grad_vec, optz_region.constraint_lb_vec, optz_region.constraint_ub_vec);
     mll_optz_result.hp_beta_vec = std::move(objective_eval.mll_result.hp_beta_vec);
     mll_optz_result.ln_det_sigma = objective_eval.mll_result.ln_det_sigma;
@@ -234,6 +242,7 @@ inline MllOptzResult select_hp_with_max_mll(
         detail::check_symmetry_applies(
                 optz_opts.model_options.symmetry_spec,
                 train_data.X_ndim_ntrain_mat,
+                detail::make_kern_mat_row_layout(train_data),
                 kern_fun.is_symmetrizable(),
                 kern_fun.kernel_name(),
                 caller);

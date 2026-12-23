@@ -7,11 +7,13 @@
  */
 #pragma once
 
-#include "gpflash/core/Platform.hpp"  // GPFLASH_STR
-
 #define GPFLASH_VERSION_MAJOR 0
-#define GPFLASH_VERSION_MINOR 6
+#define GPFLASH_VERSION_MINOR 7
 #define GPFLASH_VERSION_PATCH 0
+
+// A number's text. Its own macro, so that reading the version includes no other header.
+#define GPFLASH_VERSION_STR_(x) #x
+#define GPFLASH_VERSION_STR(x) GPFLASH_VERSION_STR_(x)
 
 namespace gpflash {
 
@@ -21,8 +23,8 @@ inline int version_patch() { return GPFLASH_VERSION_PATCH; }
 
 // Composed rather than a fourth macro, so the string cannot disagree with the three numbers above.
 inline const char* version_string() {
-    return GPFLASH_STR(GPFLASH_VERSION_MAJOR) "." GPFLASH_STR(GPFLASH_VERSION_MINOR) "." GPFLASH_STR(
-            GPFLASH_VERSION_PATCH);
+    return GPFLASH_VERSION_STR(GPFLASH_VERSION_MAJOR) "." GPFLASH_VERSION_STR(
+            GPFLASH_VERSION_MINOR) "." GPFLASH_VERSION_STR(GPFLASH_VERSION_PATCH);
 }
 
 }  // namespace gpflash

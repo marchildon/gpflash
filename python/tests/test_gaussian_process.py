@@ -119,7 +119,7 @@ def test_defaults_match_posterior_options(gp, data):
 
 def test_one_pass_matches_separate_requests(gp, data):
     _, _, X_post_mat = data
-    everything = gp.predict(X_post_mat, return_mean_gradient=True, return_var_gradient=True)
+    everything = gp.predict(X_post_mat, return_mean_grad=True, return_var_grad=True)
     # Without the variance, k_*^T v is summed in another order, so the two agree to rounding, eps sum |k_i v_i|:
     # about 3e-11 here, as the near-interpolating fit has weights near 5e3. Other hardware rounds differently, by a few
     # times, so the tolerance sits well above that.
@@ -176,7 +176,7 @@ def test_points_must_be_2d(gp, data):
 def test_gradient_matches_finite_difference(gp, data):
     _, _, X_post_mat = data
     prediction = gp.predict(
-        X_post_mat[:3], return_mean=False, return_var=False, return_mean_gradient=True, return_var_gradient=True
+        X_post_mat[:3], return_mean=False, return_var=False, return_mean_grad=True, return_var_grad=True
     )
     assert prediction.d_mean_post_d_x_post_mat.shape == prediction.d_var_post_d_x_post_mat.shape == (3, 2)
     step = 1e-6
@@ -650,7 +650,7 @@ def test_eval_mll_and_make_posterior_at_given_hyperparameters(gp, data):
     X_train_mat, f_val_train_vec, X_post_mat = data
     hp_val_struct = gp.hp_val_struct()
     model = gpflash.GaussianProcess(make_optz_opts(gpflash.KernelId.SqExp))
-    mll_result = model.eval_mll(X_train_mat, f_val_train_vec, hp_val_struct, return_mll_gradient=True)
+    mll_result = model.eval_mll(X_train_mat, f_val_train_vec, hp_val_struct, return_mll_grad=True)
     assert mll_result.mll == pytest.approx(gp.mll())
     assert mll_result.mll_hp_grad_struct.d_mll_d_hp_gamma_vec.shape == (2,)
     model.make_posterior(X_train_mat, f_val_train_vec, hp_val_struct)
@@ -902,7 +902,7 @@ def test_sample_post(gp, data):
     sample_by_option_list = []
     for add_cov_nugget, include_mean_model_var in ((True, False), (False, False), (True, True)):
         joint_post_opts = gpflash.JointPosteriorOptions()
-        joint_post_opts.keep_gradient_data = False
+        joint_post_opts.keep_grad_data = False
         joint_post_opts.add_cov_nugget = add_cov_nugget
         joint_post_opts.include_mean_model_var = include_mean_model_var
         joint_post_result = posterior.eval_joint_post(X_post_mat.T, joint_post_opts).result()
@@ -939,7 +939,7 @@ def test_sample_paths_take_points_as_rows(gp, data):
     path_val_mat = sample_paths.eval(X_post_mat)
     np.testing.assert_array_equal(path_val_mat, sample_paths.sample_paths().eval(X_post_mat.T))
     idx_path_vec = np.arange(len(X_post_mat)) % 3
-    prediction = sample_paths.eval_paired(X_post_mat, idx_path_vec, return_gradient=True)
+    prediction = sample_paths.eval_paired(X_post_mat, idx_path_vec, return_grad=True)
     core_result = sample_paths.sample_paths().eval_paired(X_post_mat.T, idx_path_vec, True)
     np.testing.assert_array_equal(prediction.path_val_vec, core_result.path_val_vec)
     np.testing.assert_array_equal(prediction.d_path_val_d_x_post_mat, core_result.d_path_val_d_x_post_ndim_npost_mat.T)
@@ -953,3 +953,17 @@ def test_leave_one_out_is_the_posterior_s(gp):
     np.testing.assert_array_equal(
         gp.calc_leave_one_out().residual_vec, gp.posterior().calc_leave_one_out().residual_vec
     )
+
+
+def test_fit_at_the_variance_floor_builds_its_posterior():
+    # Noise alone, of a variance near the smallest accepted, so the signal variance ends at its lower bound.
+    rng = np.random.default_rng(0)
+    gp = gpflash.GaussianProcess().fit(rng.random((60, 2)), 1e-10 * rng.standard_normal(60), sig2_f_val=-1.0)
+    assert gp.hp_val_struct().hp_sig2_k < 2e-20
+    assert np.isfinite(gp.predict(rng.random((3, 2))).var_post_vec).all()
+
+
+def test_missing_cache_file_raises_file_access_error(tmp_path):
+    with pytest.raises(gpflash.FileAccessError, match="cannot open"):
+        gpflash.load_posterior(str(tmp_path / "missing.h5"))
+    assert issubclass(gpflash.FileAccessError, gpflash.InvalidInputError)

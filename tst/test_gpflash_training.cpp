@@ -335,7 +335,7 @@ static bool test_degenerate_noise_free_stays_finite() {
             gpflash::HpVal hp_val_struct;
             hp_val_struct.hp_gamma_vec = arma::ones<arma::vec>(2);
             const gpflash::MllResult mll_result =
-                    gpflash::eval_mll(train_data, hp_val_struct, gpflash::ModelOptions{}, /*return_mll_gradient=*/true);
+                    gpflash::eval_mll(train_data, hp_val_struct, gpflash::ModelOptions{}, /*return_mll_grad=*/true);
             const gpflash::MllHpGrad& mll_hp_grad_struct = mll_result.mll_hp_grad_struct;
             return std::isfinite(mll_result.mll) && mll_result.hp_sig2_k > 0.0 && mll_result.hp_beta_vec.is_finite()
                     && std::isfinite(mll_hp_grad_struct.d_mll_d_hp_sig2_k)
@@ -359,7 +359,7 @@ static bool test_degenerate_noise_free_stays_finite() {
         gpflash::HpVal hp_val_struct;
         hp_val_struct.hp_gamma_vec = arma::ones<arma::vec>(2);
         const gpflash::MllResult mll_result =
-                gpflash::eval_mll(train_data, hp_val_struct, gpflash::ModelOptions{}, /*return_mll_gradient=*/true);
+                gpflash::eval_mll(train_data, hp_val_struct, gpflash::ModelOptions{}, /*return_mll_grad=*/true);
         // Clamped, so the reported variance is POSITIVE_MIN itself rather than the ~1e-320 the data implies.
         tiny_nonzero_finite = std::isfinite(mll_result.mll) && mll_result.hp_sig2_k == gpflash::detail::POSITIVE_MIN
                 && mll_result.mll_hp_grad_struct.d_mll_d_hp_gamma_vec.is_finite();
@@ -461,7 +461,7 @@ static bool test_public_eval_mll_reports_what_it_solved() {
     train_data.sig2_f_val = 0.0;
     const gpflash::MllResult noise_free_no_grad = gpflash::eval_mll(train_data, hp_val_struct, model_opts);
     const gpflash::MllResult noise_free_with_grad =
-            gpflash::eval_mll(train_data, hp_val_struct, model_opts, /*return_mll_gradient=*/true);
+            gpflash::eval_mll(train_data, hp_val_struct, model_opts, /*return_mll_grad=*/true);
 
     // Known noise: sigma_k^2 is supplied, so it is not reported back.
     train_data.sig2_f_val = 1e-2;
@@ -586,7 +586,7 @@ static bool test_kern_term_hp_grad_vs_dense(const gpflash::kernel::KernelBase& k
                     X_ndim_ntrain_mat,
                     hp_gamma_vec,
                     arma::vec(),
-                    /*has_f_grad=*/false),
+                    gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false)),
             lin_sol_sigma_residual_vec,
             Sigma_mat,
             kmat_eta_terms.idx_M_precon_max_abs_row_sum,
@@ -965,7 +965,7 @@ static bool test_mean_model_mll_and_grad(
         const gpflash::TrainingData train_data_at =
                 gpflash_test::make_train_data(X_ndim_ntrain_mat, f_val_train_vec, sig2_f_val);
         const gpflash::HpVal hp_val_at_struct = gpflash::detail::build_hp_val(hp_gamma_vec, arma::vec(), hp_sig2_k);
-        return gpflash::eval_mll(train_data_at, hp_val_at_struct, model_opts, /*return_mll_gradient=*/false).mll;
+        return gpflash::eval_mll(train_data_at, hp_val_at_struct, model_opts, /*return_mll_grad=*/false).mll;
     };
     const double hp_sig2_k = eval_variances.hp_sig2_k, sig2_f_val = eval_variances.sig2_f_val;
     const double d_mll_d_hp_sig2_k_fd = (calc_mll_at_variances(hp_sig2_k + gpflash_test::kFdStepObj, sig2_f_val)
@@ -1059,7 +1059,7 @@ static bool test_ill_conditioned_mean_model_basis(const char* name) {
         std::string error_message;
         try {
             const gpflash::MllResult mll_result =
-                    gpflash::eval_mll(train_data, hp_val_struct, model_opts, /*return_mll_gradient=*/true);
+                    gpflash::eval_mll(train_data, hp_val_struct, model_opts, /*return_mll_grad=*/true);
             double mll_ref = 0.0;
             arma::vec grad_ref_vec;
             reference_mll_grad(
@@ -1157,7 +1157,7 @@ bool test_same_at_any_thread_count(const char* name) {
             Ydot_nfeature_ntrain_mat,
             hp_val_struct.hp_gamma_vec,
             hp_val_struct.hp_kern_extra_vec,
-            /*has_f_grad=*/false);
+            gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false));
     const int idx_active_row = n_train / 3;
 
     struct AtThreads {
@@ -1177,7 +1177,7 @@ bool test_same_at_any_thread_count(const char* name) {
                 gpflash::SymmetrySpec{},
                 arma::vec{});
         at_threads.eta_result = gpflash::make_eta_result(K_mat_lower);
-        at_threads.mll_result = gpflash::eval_mll(train_data, hp_val_struct, model_opts, /*return_mll_gradient=*/true);
+        at_threads.mll_result = gpflash::eval_mll(train_data, hp_val_struct, model_opts, /*return_mll_grad=*/true);
         return at_threads;
     };
     const AtThreads serial = eval_at_threads(1);

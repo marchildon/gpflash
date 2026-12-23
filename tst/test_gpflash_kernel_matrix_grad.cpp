@@ -89,7 +89,7 @@ bool test_kern_diag_term(
             X_ndim_ntrain_mat,
             hp_gamma_vec,
             hp_kern_extra_vec,
-            /*has_f_grad=*/false);
+            gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false));
     const arma::vec psi_diag_vec =
             gpflash::detail::calc_psi_diag_vec(make_points(n_train, 1), grad_fixture.Sigma_inv_mat_lower);
 
@@ -129,7 +129,7 @@ bool test_kern_grad_vs_fd(const gpflash::kernel::KernelBase& kern_fun, const cha
             X_ndim_ntrain_mat,
             hp_gamma_vec,
             hp_kern_extra_vec,
-            /*has_f_grad=*/false);
+            gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false));
     const gpflash::detail::KernTermHpGrad kern_term_hp_grad = gpflash::detail::calc_kern_term_hp_grad(
             kern_fun,
             hp_grad_inputs,
@@ -211,7 +211,7 @@ bool test_active_row_harvest(const char* name, const int idx_active_row) {
             X_ndim_ntrain_mat,
             hp_gamma_vec,
             hp_kern_extra_vec,
-            /*has_f_grad=*/false);
+            gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false));
     const arma::vec active_row_vec = gpflash::detail::calc_kern_term_hp_grad(
                                              kern_fun,
                                              hp_grad_inputs,
@@ -251,7 +251,7 @@ bool test_inside_parallel(const char* name) {
             X_ndim_ntrain_mat,
             hp_gamma_vec,
             hp_kern_extra_vec,
-            /*has_f_grad=*/false);
+            gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false));
     const auto calc_grad_vec = [&]() {
         return gpflash::detail::calc_kern_term_hp_grad(
                        kern_fun,

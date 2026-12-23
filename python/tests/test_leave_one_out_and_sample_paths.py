@@ -85,7 +85,7 @@ def test_sample_paths_binding(gp_posterior, X_post_mat):
 
     # Point p on path p mod N_PATH: eval_paired's value is eval's entry there, by another order of the same sums.
     idx_path_vec = np.arange(N_POST) % N_PATH
-    sample_path_result = sample_paths.eval_paired(X_post_mat.T, idx_path_vec, return_gradient=True)
+    sample_path_result = sample_paths.eval_paired(X_post_mat.T, idx_path_vec, return_grad=True)
     np.testing.assert_allclose(
         sample_path_result.path_val_vec,
         path_val_mat[np.arange(N_POST), idx_path_vec],
@@ -184,7 +184,7 @@ def test_empty_queries(gp_posterior):
     assert gp_posterior.eval_prior(X_empty_mat).cov_prior_mat.size == 0
     sample_paths = gp_posterior.make_sample_paths(N_PATH)
     assert sample_paths.eval(X_empty_mat).shape == (0, N_PATH)
-    sample_path_result = sample_paths.eval_paired(X_empty_mat, np.zeros(0), return_gradient=True)
+    sample_path_result = sample_paths.eval_paired(X_empty_mat, np.zeros(0), return_grad=True)
     assert sample_path_result.path_val_vec.shape == (0,)
 
 

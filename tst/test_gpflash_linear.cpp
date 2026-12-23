@@ -296,8 +296,8 @@ bool test_posterior_grad_vs_fd(const char* name) {
 
     const arma::vec x_post_vec = 0.45 + 0.2 * make_points(n_dim, 1).col(0);
     gpflash::PosteriorOptions grad_opts;
-    grad_opts.return_mean_gradient = true;
-    grad_opts.return_var_gradient = true;
+    grad_opts.return_mean_grad = true;
+    grad_opts.return_var_grad = true;
     const auto grad_result = posterior.eval(x_post_vec, grad_opts);
 
     gpflash::PosteriorOptions val_opts;

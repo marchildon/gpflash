@@ -17,7 +17,7 @@ header-only C++ library [GpFlash](https://github.com/marchildon/gpflash).
 pip install gpflash
 ```
 
-Wheels for Linux, macOS and Windows need nothing else installed: BLAS/LAPACK, HDF5, NLopt and the
+Wheels for Linux, macOS on Apple silicon and Windows need nothing else installed: BLAS/LAPACK, HDF5, NLopt and the
 OpenMP runtime are included.
 
 ## Quick start
@@ -46,6 +46,8 @@ var_post_vec = posterior_prediction.var_post_vec  # (n_post)
 print(gp.to_summary_string())  # MLL, optimality, evaluations, bounds hit
 print(gp.hp_val_struct())  # hp_sig2_k, hp_sig2_f_val, hp_gamma_vec, hp_kern_extra_vec
 ```
+
+More complete programs are in [`examples/`](https://github.com/marchildon/gpflash/tree/main/examples).
 
 ## `GaussianProcess`
 
@@ -79,25 +81,26 @@ and must be 2-D: a 1-D problem's points are `(n_points, 1)`, a single point is `
 
 | Method | Returns |
 |---|---|
-| `fit(X_train_mat, f_val_train_vec, *, sig2_f_val=0.0, f_grad_train_mat=None, sig2_f_grad=0.0, hp_val_init_struct=None, n_post_cond_obs_max=0)` | `self`. `sig2_f_val` is the noise variance on the values: `0.0` for noise-free data, a known variance > 0, a negative value to estimate it, or a 1-D array of known noise variances, one per point, each >= 0. `hp_val_init_struct`, such as a previous fit's `hp_val_struct()`, is where the first optimization starts. `n_post_cond_obs_max` leaves room in the posterior for that many observations `GpPosterior.condition_on_observations` may add, which makes the posterior differ slightly from the fitted model |
-| `predict(X_post_mat, *, return_mean=True, return_var=True, return_mean_gradient=False, return_var_gradient=False, include_mean_model_var=False, check_query_finite=True)` | A `PosteriorPrediction` with `mean_post_vec`, `var_post_vec`, `d_mean_post_d_x_post_mat` and `d_var_post_d_x_post_mat`; the gradients are `(n_post, n_dim)`, and a field not asked for is `None`. The variance costs `O(n_row^2)` per point against `O(n_row)` for the mean. `include_mean_model_var` adds the uncertainty in the mean model weights to the variance, as universal Kriging does. With `check_query_finite=False`, a NaN or infinite point is not refused and gives NaN in every field |
+| `fit(X_train_mat, f_val_train_vec, *, sig2_f_val=0.0, f_grad_train_mat=None, sig2_f_grad=0.0, n_train_w_der=None, n_dim_w_der=None, hp_val_init_struct=None, n_post_cond_obs_max=0)` | `self`. `sig2_f_val` is the noise variance on the values: `0.0` for noise-free data, a known variance > 0, a negative value to estimate it, or a 1-D array of known noise variances, one per point, each >= 0. `hp_val_init_struct`, such as a previous fit's `hp_val_struct()`, is where the first optimization starts. `n_post_cond_obs_max` leaves room in the posterior for that many observations `GpPosterior.condition_on_observations` may add, which makes the posterior differ slightly from the fitted model |
+| `predict(X_post_mat, *, return_mean=True, return_var=True, return_mean_grad=False, return_var_grad=False, include_mean_model_var=False, check_query_finite=True)` | A `PosteriorPrediction` with `mean_post_vec`, `var_post_vec`, `d_mean_post_d_x_post_mat` and `d_var_post_d_x_post_mat`; the gradients are `(n_post, n_dim)`, and a field not asked for is `None`. The variance costs `O(n_row^2)` per point against `O(n_row)` for the mean. `include_mean_model_var` adds the uncertainty in the mean model weights to the variance, as universal Kriging does. With `check_query_finite=False`, a NaN or infinite point is not refused and gives NaN in every field |
 | `sample_post(X_post_mat, n_sample, *, seed=0, include_mean_model_var=False)` | `n_sample` joint samples of the target function at the points, `(n_post, n_sample)`, one column per sample; the same seed gives the same standard normals on every platform, so the samples agree up to rounding |
-| `make_sample_paths(n_path, *, seed=0, n_fourier_term=1024)` | A `SamplePaths`: `n_path` functions drawn from the posterior, each evaluable anywhere. `eval(X_post_mat)` gives every path at the points, `(n_post, n_path)`, and `eval_paired(X_post_mat, idx_path_vec, *, return_gradient=False)` point `p` on path `idx_path_vec[p]`, with its gradient as a row. The paths hold the mean model weights fixed, and where the posterior variance is far below `sigma_k^2`, as near dense data, their variance can be off by a large factor, low or high |
-| `calc_leave_one_out()` | Each training point predicted from all the others, without refits: a `LeaveOneOutResult` with each point's `residual_vec` (its value minus that prediction), `var_post_vec` and `nugget_noise_vec` |
-| `eval_mll(X_train_mat, f_val_train_vec, hp_val_struct, *, return_mll_gradient=False, sig2_f_val=0.0, f_grad_train_mat=None, sig2_f_grad=0.0)` | The MLL at given hyperparameters, an `MllResult`. On noise-free data it solves `hp_sig2_k` in closed form, unless `OptzOptions.hp_sig2_k_fixed` holds it, as the fit does |
-| `make_posterior(X_train_mat, f_val_train_vec, hp_val_struct, *, sig2_f_val=0.0, f_grad_train_mat=None, sig2_f_grad=0.0, n_post_cond_obs_max=0)` | `self`, with a posterior at given hyperparameters, without fitting |
+| `make_sample_paths(n_path, *, seed=0, n_fourier_term=1024)` | A `SamplePaths`: `n_path` functions drawn from the posterior, each evaluable anywhere. `eval(X_post_mat)` gives every path at the points, `(n_post, n_path)`, and `eval_paired(X_post_mat, idx_path_vec, *, return_grad=False)` point `p` on path `idx_path_vec[p]`, with its gradient as a row. The paths hold the mean model weights fixed, and where the posterior variance is far below `sigma_k^2`, as near dense data, their variance can be off by a large factor, low or high |
+| `calc_leave_one_out()` | Each training point predicted from all the others, without refits: a `LeaveOneOutResult` with each point's `residual_vec` (its value minus that prediction), `var_post_vec` and `nugget_noise_vec`, and two scores with the noise included, `standardized_residual_vec` and `log_predictive_density_vec`. A gradient-enhanced model's point is left out with its derivatives |
+| `eval_mll(X_train_mat, f_val_train_vec, hp_val_struct, *, return_mll_grad=False, sig2_f_val=0.0, f_grad_train_mat=None, sig2_f_grad=0.0, n_train_w_der=None, n_dim_w_der=None)` | The MLL at given hyperparameters, an `MllResult`. On noise-free data it solves `hp_sig2_k` in closed form, unless `OptzOptions.hp_sig2_k_fixed` holds it, as the fit does |
+| `make_posterior(X_train_mat, f_val_train_vec, hp_val_struct, *, sig2_f_val=0.0, f_grad_train_mat=None, sig2_f_grad=0.0, n_train_w_der=None, n_dim_w_der=None, n_post_cond_obs_max=0)` | `self`, with a posterior at given hyperparameters, without fitting |
 | `hp_val_struct()`, `hp_beta_vec()`, `mll()`, `kernel_id()`, `optz_opts()` | The hyperparameters, the mean model weights, the MLL, the kernel and the options |
 | `posterior()`, `mll_optz_result()` | The `GpPosterior` that `predict` evaluates, and the fit's `MllOptzResult`, for the C++ interface below |
 | `to_summary_string()` | A short report of the fit |
 | `save_precompute(path)` / `GaussianProcess.load_posterior(path)` | An HDF5 file the C++ library also reads; a loaded model predicts but holds no fit |
-| `load_posterior_verified(path, X_train_mat, f_val_train_vec, hp_val_struct, *, sig2_f_val=0.0, f_grad_train_mat=None, sig2_f_grad=0.0, n_post_cond_obs_max=0)` | `self`, loaded from a file only if these data, hyperparameters and `n_post_cond_obs_max` produced it |
+| `load_posterior_verified(path, X_train_mat, f_val_train_vec, hp_val_struct, *, sig2_f_val=0.0, f_grad_train_mat=None, sig2_f_grad=0.0, n_train_w_der=None, n_dim_w_der=None, n_post_cond_obs_max=0)` | `self`, loaded from a file only if these data, hyperparameters and `n_post_cond_obs_max` produced it |
 
 The joint posterior of groups of points and conditioning on new observations are on the posterior itself,
 `gp.posterior()`: `eval_joint_post` and `condition_on_observations` ([The C++ interface](#the-c-interface)).
 
 Invalid inputs raise `gpflash.InvalidInputError`, a
 `ValueError`, from either layer, except that an array of the wrong shape raises a plain `ValueError` and an argument
-of the wrong type a `TypeError`.
+of the wrong type a `TypeError`. A cache file that cannot be opened, written or replaced raises its subclass
+`gpflash.FileAccessError`.
 
 A noise-free fit adds a small nugget to the kernel matrix's diagonal, sized from `ModelOptions.cond_max`, so the factorization is
 always well conditioned; predictions at the training points then match the data closely rather
@@ -107,14 +110,26 @@ than exactly.
 
 Where the gradients of the target function are known, `f_grad_train_mat` of shape `(n_train, n_dim)`, one gradient per
 row, makes the model gradient-enhanced. `sig2_f_grad` is the noise variance on those gradients, by `sig2_f_val`'s sign
-rule, so a negative value estimates it as `hp_sig2_f_grad`. `predict` and everything else are unchanged. It needs the
-`sq_exp` or `matern_5_2` kernel, and no symmetry model; the
-[main README](https://github.com/marchildon/gpflash#gradient-enhanced-models) sets out the model.
+rule, so a negative value estimates it as `hp_sig2_f_grad`; a 1-D array gives known ones instead, one per input with
+derivatives. `predict` and everything else are unchanged. It needs the `sq_exp`, `matern_5_2`, `rat_quad` or `periodic`
+kernel; the [main README](https://github.com/marchildon/gpflash#gradient-enhanced-models) sets out the model.
 
 ```python
 f_grad_train_mat = np.column_stack((3 * np.cos(3 * X_train_mat[:, 0]), 2 * X_train_mat[:, 1]))  # (n_train, n_dim)
 
 gp = gpflash.GaussianProcess().fit(X_train_mat, f_val_train_vec, f_grad_train_mat=f_grad_train_mat)
+```
+
+When only some derivatives are known, `n_train_w_der` says that they are at the first points, `n_dim_w_der` that they
+are in the first inputs, and `f_grad_train_mat` is `(n_train_w_der, n_dim_w_der)`; `None` means all. Order the points and
+the inputs to put those with derivatives first, the inputs in every query too: GpFlash cannot detect a wrong order.
+Predictions and their gradients still cover every input.
+
+```python
+# The derivative in the first input alone, at the first 10 points.
+gp = gpflash.GaussianProcess().fit(
+    X_train_mat, f_val_train_vec, f_grad_train_mat=f_grad_train_mat[:10, :1], n_train_w_der=10, n_dim_w_der=1
+)
 ```
 
 The BoTorch models below take values alone, since BoTorch has no model for gradient data.
@@ -135,7 +150,7 @@ train_data.f_val_train_vec = f_val_train_vec
 
 hp_val_struct = gpflash.HpVal()
 hp_val_struct.hp_gamma_vec = [1.0, 1.0]  # inverse length scales
-mll_result = gpflash.eval_mll(train_data, hp_val_struct, gpflash.ModelOptions(), return_mll_gradient=True)
+mll_result = gpflash.eval_mll(train_data, hp_val_struct, gpflash.ModelOptions(), return_mll_grad=True)
 print(mll_result.mll, mll_result.mll_hp_grad_struct.d_mll_d_hp_gamma_vec)
 ```
 
@@ -313,10 +328,17 @@ meanwhile. The cache calls (`peek_info`, `peek_kernel_id`, `load_posterior`,
 them) read and write HDF5, which is not built thread-safe, so GpFlash runs them one at a time: a
 second cache call waits for the first, even on another file. Conditioning a posterior in place waits
 for running queries of any posterior to finish, and queries started meanwhile wait for it.
-`OMP_NUM_THREADS` sets the thread count. On macOS the module carries its own OpenMP runtime, linked
-in and hidden, so it loads beside another library's, such as PyTorch's. Two runtimes in one process
-can still slow each other down when both run threads at once; if that happens, set
-`OMP_NUM_THREADS`.
+`OMP_NUM_THREADS` sets the most threads used; except on macOS, small models and batches use fewer.
+On macOS the module carries its own OpenMP runtime, linked in and hidden, so it loads beside another
+library's, such as PyTorch's. Two runtimes in one process can still slow each other down when both
+run threads at once; if that happens, use fewer.
+
+`gpflash.set_num_threads(4)` sets the count from Python instead, for calls from every Python thread, and
+`gpflash.set_num_threads(None)` goes back to `OMP_NUM_THREADS`. Neither reaches a BLAS that keeps its own
+thread count: Accelerate on macOS, and the OpenBLAS in the Windows wheel.
+
+`gpflash.show_config()` prints the versions, the BLAS, the CPU features in use and the thread settings.
+Please include it when you report a problem; it holds no path, host or user name.
 
 ## Building from source
 

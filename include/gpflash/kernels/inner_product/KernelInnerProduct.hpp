@@ -26,7 +26,7 @@
  */
 #pragma once
 
-#include <armadillo>  // arma::mat, arma::vec, arma::rowvec
+#include <armadillo>  // arma::mat, arma::vec
 #include <cstddef>    // std::ptrdiff_t
 
 #include "gpflash/core/Platform.hpp"         // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD_REDUCTION
@@ -70,7 +70,7 @@ class KernelInnerProduct : public KernelBase {
     //     h^(gamma,l)_ab = 2 hp_gamma_l x_al x_bl
     //
     // so each dimension is one inner product over the range times a per-a constant.
-    void add_hp_gradient_contribution(
+    void add_hp_grad_contribution(
             const HpGradInputs& hp_grad_inputs,
             const int idx_a,
             const int idx_b_begin,
@@ -94,7 +94,7 @@ class KernelInnerProduct : public KernelBase {
         // Reached only by a kernel that has hp_kern_extra, and only when the caller asks for its MLL gradient. The
         // KernelBase default throws for a kernel that declares extras without defining it.
         if (d_mll_d_hp_kern_extra_ptr)
-            add_hp_kern_extra_gradient_contribution(
+            add_hp_kern_extra_grad_contribution(
                     hp_grad_inputs, idx_a, idx_b_begin, idx_b_end, A_ptr, d_mll_d_hp_kern_extra_ptr);
     }
 
@@ -146,30 +146,15 @@ class KernelInnerProduct : public KernelBase {
     }
 
     // ── The posterior input-space gradient ────────────────────────────────────
-    // q^T H^(r), as for a radial kernel (KernelRadial.hpp), with this family's h^(r,l):
-    //
-    //     (q^T H^(r))_l = sum_i q_i h^(r,l)_i,   h^(r,l)_i = hp_gamma_l xdot_il
-    //
-    // with c^(rdot) = dk/d(xdot_inner_prod) already folded into q, so the sum over i is one matrix-vector product. The
-    // query point does not enter, the inner product being linear in it.
-    arma::vec calc_kern_q_Hr_prod_vec(
-            const arma::mat& Xdot_ntrain_ndim_mat,
-            const arma::vec& /*xdot_post_vec*/,
+    // h^(r,l)_i = hp_gamma_l xdot_il, the inner product being linear in the query, which so does not enter.
+    void fill_q_Hr_prod(
+            const double* /*xdot_post_ptr*/,
             const arma::vec& hp_gamma_vec,
-            const arma::vec& q_vec) const final {
-        return hp_gamma_vec % (Xdot_ntrain_ndim_mat.t() * q_vec);
-    }
-
-    // The same for a batch, (n_dim, n_post). Only q_xdot_sum_ndim_npost_mat = Xdot_train Q is read.
-    arma::mat calc_kern_q_Hr_prod_mat(
-            const arma::mat& /*Xdot_ndim_npost_mat*/,
-            const arma::mat& q_xdot_sum_ndim_npost_mat,
-            const arma::rowvec& /*q_sum_row*/,
-            const arma::vec& hp_gamma_vec) const final {
-        arma::mat q_Hr_prod_ndim_npost_mat = q_xdot_sum_ndim_npost_mat;
-        q_Hr_prod_ndim_npost_mat.each_col() %= hp_gamma_vec;
-
-        return q_Hr_prod_ndim_npost_mat;
+            const double /*q_sum*/,
+            const double* q_xdot_sum_ptr,
+            double* q_Hr_prod_ptr_out) const final {
+        for (arma::uword i_dim = 0; i_dim < hp_gamma_vec.n_elem; ++i_dim)
+            q_Hr_prod_ptr_out[i_dim] = hp_gamma_vec(i_dim) * q_xdot_sum_ptr[i_dim];
     }
 
    protected:

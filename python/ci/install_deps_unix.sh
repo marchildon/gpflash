@@ -71,10 +71,11 @@ build_openblas() {
     tar -xzf "$WORK_DIR/openblas.tar.gz" -C "$WORK_DIR"
     # Upstream fixes made after 0.3.34, as on Windows; each file names its pull request. Here they matter only where
     # OPENBLAS_CORETYPE forces an older kernel on AMD Zen 4 or 5, whose DGEMM then overflows a stack buffer. The third
-    # touches a kernel only clang builds on Windows use.
+    # touches a kernel only clang builds on Windows use. The ceiling hides a git repository around WORK_DIR, inside which
+    # git apply would skip every file and still succeed.
     local patch
     for patch in "$SCRIPT_DIR"/openblas_patches/*.diff; do
-        git -C "$WORK_DIR/OpenBLAS-${OPENBLAS_VERSION}" apply "$patch"
+        GIT_CEILING_DIRECTORIES="$WORK_DIR" git -C "$WORK_DIR/OpenBLAS-${OPENBLAS_VERSION}" apply "$patch"
     done
     # DYNAMIC_ARCH picks the kernels for the CPU at run time; TARGET is only the baseline. NOFORTRAN builds LAPACK
     # from its C translation, so the wheel needs no libgfortran. USE_OPENMP shares GpFlash's OpenMP runtime rather

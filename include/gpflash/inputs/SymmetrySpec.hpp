@@ -15,7 +15,8 @@
 #include <cmath>   // std::sqrt
 #include <string>  // std::to_string
 
-#include "gpflash/core/Errors.hpp"  // the field checks check_symmetry_spec composes
+#include "gpflash/core/Errors.hpp"              // the field checks check_symmetry_spec composes
+#include "gpflash/inputs/KernMatRowLayout.hpp"  // KernMatRowLayout
 
 namespace gpflash {
 
@@ -54,24 +55,48 @@ inline void check_symmetry_spec(const SymmetrySpec& symmetry_spec, const char* c
                 error_prefix(caller, "SymmetrySpec::mirror_sign_vec") + " flips no dimension, so it is not a mirror.");
 }
 
-// Rejects an odd model's training point on the mirror plane, every flipped coordinate exactly 0, where the model is
-// zero by construction for every kernel and hyperparameter: k_sym(x, x) = 0 there and the point's row of K vanishes.
+// How many of the first training points may not lie on the mirror plane, where every flipped coordinate is 0. There
+// some rows of K vanish, for every kernel and hyperparameter: in an odd model every point's value row, and in an even
+// one the rows of the derivatives across the plane.
+inline int calc_n_point_off_mirror_plane(
+        const SymmetrySpec& symmetry_spec, const KernMatRowLayout& kern_mat_row_layout) {
+    if (!symmetry_spec.is_on()) return 0;
+    if (symmetry_spec.is_odd_symmetry()) return kern_mat_row_layout.n_train;
+    const bool has_der_across_plane =
+            arma::any(symmetry_spec.mirror_sign_vec.head(kern_mat_row_layout.n_dim_w_der) < 0.0);
+    return has_der_across_plane ? kern_mat_row_layout.n_train_w_der : 0;
+}
+
+// The end of the message that refuses such a point, after "on the mirror plane of an ".
+inline std::string make_mirror_plane_reason(const SymmetrySpec& symmetry_spec, const char* at_hp_text) {
+    if (symmetry_spec.is_odd_symmetry())
+        return std::string("odd symmetry model") + at_hp_text
+                + ", where the model is zero by construction. Drop the point.";
+    return std::string("even symmetry model") + at_hp_text
+            + ", where the derivatives across the plane are zero by construction. Give the point without derivatives, "
+              "after those that have them (TrainingData::n_train_w_der), or drop it.";
+}
+
+// Rejects a training point on the mirror plane where it may not be there.
 // A point near the plane, or one a kernel zeroes elsewhere, depends on the hyperparameters, so the posterior build
 // refuses it at the fitted ones (find_point_on_mirror_plane), as conditioning does.
 inline void check_training_points_off_mirror_plane(
-        const SymmetrySpec& symmetry_spec, const arma::mat& X_ndim_ntrain_mat, const char* caller) {
-    if (symmetry_spec.is_odd_symmetry()) {
+        const SymmetrySpec& symmetry_spec,
+        const arma::mat& X_ndim_ntrain_mat,
+        const KernMatRowLayout& kern_mat_row_layout,
+        const char* caller) {
+    const int n_point_off_plane = calc_n_point_off_mirror_plane(symmetry_spec, kern_mat_row_layout);
+    if (n_point_off_plane > 0) {
         const arma::uvec idx_flipped_vec = arma::find(symmetry_spec.mirror_sign_vec < 0.0);
         const arma::mat X_flipped_mat = X_ndim_ntrain_mat.rows(idx_flipped_vec);
 
-        for (arma::uword i_train = 0; i_train < X_flipped_mat.n_cols; ++i_train) {
+        for (int i_train = 0; i_train < n_point_off_plane; ++i_train) {
             const bool is_on_mirror_plane = arma::all(X_flipped_mat.col(i_train) == 0.0);
             if (is_on_mirror_plane)
                 throw ErrorInvalidInput(
                         error_prefix(caller, "TrainingData::X_ndim_ntrain_mat") + " has training point "
-                        + std::to_string(i_train)
-                        + " on the mirror plane of an odd symmetry model, where the model is zero by construction. "
-                          "Drop the point.");
+                        + std::to_string(i_train) + " on the mirror plane of an "
+                        + make_mirror_plane_reason(symmetry_spec, ""));
         }
     }
 }
@@ -82,6 +107,7 @@ inline void check_training_points_off_mirror_plane(
 inline void check_symmetry_applies(
         const SymmetrySpec& symmetry_spec,
         const arma::mat& X_ndim_ntrain_mat,
+        const KernMatRowLayout& kern_mat_row_layout,
         const bool is_symmetrizable,
         const char* kernel_name,
         const char* caller) {
@@ -99,7 +125,7 @@ inline void check_symmetry_applies(
                 error_prefix(caller, "ModelOptions::symmetry_spec") + " cannot wrap " + kernel_name
                 + ": a symmetry model needs a stationary base kernel.");
 
-    check_training_points_off_mirror_plane(symmetry_spec, X_ndim_ntrain_mat, caller);
+    check_training_points_off_mirror_plane(symmetry_spec, X_ndim_ntrain_mat, kern_mat_row_layout, caller);
 }
 
 }  // namespace detail

@@ -19,6 +19,7 @@
 #include <random>  // std::mt19937_64
 
 #include "gpflash/core/Errors.hpp"                    // ErrorInvalidInput, the checks
+#include "gpflash/core/Platform.hpp"                  // ScopedThreadLimit
 #include "gpflash/core/RandomDraw.hpp"                // draw_std_normal_val
 #include "gpflash/linear_algebra/BlasLapack.hpp"      // blas::trmm
 #include "gpflash/linear_algebra/Cholesky.hpp"        // factorize_chol_inplace
@@ -48,7 +49,7 @@ inline arma::cube calc_std_normal_cube(
 
 inline JointPosteriorOptions to_joint_post_opts(const PosteriorSampleOptions& post_sample_opts) {
     JointPosteriorOptions joint_post_opts;
-    joint_post_opts.keep_gradient_data = false;  // samples are not differentiated
+    joint_post_opts.keep_grad_data = false;  // samples are not differentiated
     joint_post_opts.add_cov_nugget = post_sample_opts.add_cov_nugget;
     joint_post_opts.include_mean_model_var = post_sample_opts.include_mean_model_var;
     return joint_post_opts;
@@ -63,6 +64,7 @@ inline arma::cube calc_sample_post_cube(
     // The covariance's order is n_joint because sampling has no shared points.
     const arma::uword n_joint = cov_ngrouppoint_ngrouppoint_ngroup_cube.n_rows;
     const arma::uword n_sample = std_normal_njoint_nsample_ngroup_cube.n_cols;
+    const ScopedThreadLimit thread_limit(calc_n_thread_train(static_cast<std::ptrdiff_t>(n_joint)));
 
     // sample_post_cube memory: IN z, OUT m + L z, one slice per group.
     arma::cube sample_post_cube = std_normal_njoint_nsample_ngroup_cube;

@@ -38,10 +38,10 @@ inline void check_eval_variances(const EvalVariances& eval_variances, const char
 }
 
 // Whether the noise covariance V is zero: no noise variance in force on the values or the gradients, and no positive
-// per-point one. Then hp_sig2_k has a closed form unless it is fixed.
+// one per point or per input. Then hp_sig2_k has a closed form unless it is fixed.
 inline bool is_noise_free(const TrainingData& train_data, const EvalVariances& eval_variances) {
     return eval_variances.sig2_f_val == 0.0 && eval_variances.sig2_f_grad == 0.0
-            && !arma::any(train_data.sig2_f_val_vec > 0.0);
+            && !arma::any(train_data.sig2_f_val_vec > 0.0) && !arma::any(train_data.sig2_f_grad_vec > 0.0);
 }
 
 // Whether the evaluation solves hp_sig2_k in closed form rather than reading it: noise-free data, hp_sig2_k not fixed.

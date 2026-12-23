@@ -12,6 +12,7 @@
 #include "gpflash/core/Errors.hpp"                         // the field checks check_cache_info composes
 #include "gpflash/core/Platform.hpp"                       // GPFLASH_HAVE_GMTIME_S
 #include "gpflash/core/StringFormat.hpp"                   // to_formatted_string
+#include "gpflash/inputs/KernMatRowLayout.hpp"             // KernMatRowLayout, make_kern_mat_row_layout
 #include "gpflash/inputs/SymmetrySpec.hpp"                 // SymmetrySpec, which to_symmetry_kind reads
 #include "gpflash/posterior_cache/PosteriorModelInfo.hpp"  // PosteriorModelInfo, its checker and its summary
 
@@ -24,8 +25,8 @@ enum class SymmetryKind { None, Even, Odd, End };
 
 // A reader overwrites every field, so the initializers below show only on a default-constructed instance.
 struct CacheInfo {
-    // Which model produced the file. Its scalars are header slots and sig2_f_val_vec an array of its own, so it is
-    // stored whole rather than copied field by field.
+    // Which model produced the file. Its scalars are header slots and its two noise vectors arrays of their own, so it
+    // is stored whole rather than copied field by field.
     PosteriorModelInfo post_model_info;
 
     // What the file is, and what it can serve. The format version is major.minor (CacheLayout.hpp).
@@ -33,6 +34,8 @@ struct CacheInfo {
     int format_minor_version = 0;
     // Whether the noise variances were given per point, so the file holds post_model_info.sig2_f_val_vec.
     bool has_sig2_f_val_vec = false;
+    // Whether the derivatives' noise was given per input, so the file holds post_model_info.sig2_f_grad_vec.
+    bool has_sig2_f_grad_vec = false;
     // False for a mean-only cache file.
     bool has_variance_data = false;
     // Whether the file holds L_Sigma^-1 Basis, which the mean model variance reads. False for a file without the
@@ -44,9 +47,12 @@ struct CacheInfo {
     int n_train = 0;
     int n_dim = 0;      // a query point's dimension
     int n_feature = 0;  // rows the kernel evaluates on, which a feature map raises above n_dim
-    // Whether the model is gradient-enhanced, so each point owns n_dim + 1 rows of Sigma. A file of a minor version
-    // before 1.2 has no such slot and reads as false.
+    // Whether the model is gradient-enhanced. A file of a minor version before 1.2 has no such slot and reads as false.
     bool has_f_grad = false;
+    // The points and the inputs with derivatives, as counted by KernMatRowLayout: both 0 for a gradient-free model, and
+    // n_train and n_dim from a gradient-enhanced file of format 1.2.
+    int n_train_w_der = 0;
+    int n_dim_w_der = 0;
 
     // The writing GpFlash release, for diagnostics only: never compared on load.
     int version_major = 0;
@@ -67,6 +73,11 @@ struct CacheInfo {
     SymmetryKind symmetry_kind = SymmetryKind::None;  // the mirror itself is stored with the arrays
 
     std::string note;  // whatever the writer passed to save_precompute; empty when none
+
+    // The rows of the saved model's Sigma.
+    KernMatRowLayout kern_mat_row_layout() const {
+        return gpflash::detail::make_kern_mat_row_layout(n_train, n_dim, n_train_w_der, n_dim_w_der);
+    }
 };
 
 inline void check_cache_info(const CacheInfo& cache_info, const char* caller) {
@@ -92,14 +103,45 @@ inline void check_cache_info(const CacheInfo& cache_info, const char* caller) {
                 "PosteriorModelInfo::sig2_f_val_vec",
                 caller);
     gpflash::detail::check_positive_count(cache_info.n_dim, "CacheInfo::n_dim", caller);
-    if (!cache_info.has_f_grad && cache_info.post_model_info.sig2_f_grad != 0.0)
+    if (!cache_info.has_f_grad) {
+        const auto refuse_without_f_grad = [caller](const bool is_set, const char* field_name) {
+            if (is_set)
+                throw ErrorInvalidInput(
+                        gpflash::detail::error_prefix(caller, field_name)
+                        + " is set, but CacheInfo::has_f_grad says the model has no gradient data.");
+        };
+        refuse_without_f_grad(cache_info.post_model_info.sig2_f_grad != 0.0, "PosteriorModelInfo::sig2_f_grad");
+        refuse_without_f_grad(
+                cache_info.post_model_info.is_sig2_f_grad_estimated, "PosteriorModelInfo::is_sig2_f_grad_estimated");
+        refuse_without_f_grad(cache_info.has_sig2_f_grad_vec, "CacheInfo::has_sig2_f_grad_vec");
+        refuse_without_f_grad(cache_info.n_train_w_der != 0, "CacheInfo::n_train_w_der");
+        refuse_without_f_grad(cache_info.n_dim_w_der != 0, "CacheInfo::n_dim_w_der");
+    } else {
+        const auto check_count_w_der = [caller](const int count, const int count_max, const char* field_name) {
+            if (count < 1 || count > count_max)
+                throw ErrorInvalidInput(
+                        gpflash::detail::error_prefix(caller, field_name) + " is " + std::to_string(count)
+                        + "; expected 1 to " + std::to_string(count_max) + ".");
+        };
+        check_count_w_der(cache_info.n_train_w_der, cache_info.n_train, "CacheInfo::n_train_w_der");
+        check_count_w_der(cache_info.n_dim_w_der, cache_info.n_dim, "CacheInfo::n_dim_w_der");
+    }
+    // The derivatives' flag and vector agree too, and the vector has one variance per input with derivatives.
+    if (cache_info.has_sig2_f_grad_vec != !cache_info.post_model_info.sig2_f_grad_vec.is_empty())
         throw ErrorInvalidInput(
-                gpflash::detail::error_prefix(caller, "PosteriorModelInfo::sig2_f_grad")
-                + " is set, but CacheInfo::has_f_grad says the model has no gradient data.");
-    if (!cache_info.has_f_grad && cache_info.post_model_info.is_sig2_f_grad_estimated)
-        throw ErrorInvalidInput(
-                gpflash::detail::error_prefix(caller, "PosteriorModelInfo::is_sig2_f_grad_estimated")
-                + " is set, but CacheInfo::has_f_grad says the model has no gradient data.");
+                gpflash::detail::error_prefix(caller, "CacheInfo::has_sig2_f_grad_vec")
+                + " disagrees with whether PosteriorModelInfo::sig2_f_grad_vec is set.");
+    if (cache_info.has_sig2_f_grad_vec) {
+        gpflash::detail::check_vec_len(
+                cache_info.post_model_info.sig2_f_grad_vec,
+                static_cast<arma::uword>(cache_info.n_dim_w_der),
+                "PosteriorModelInfo::sig2_f_grad_vec",
+                caller);
+        if (cache_info.post_model_info.is_sig2_f_grad_estimated)
+            throw ErrorInvalidInput(
+                    gpflash::detail::error_prefix(caller, "PosteriorModelInfo::is_sig2_f_grad_estimated")
+                    + " is set, but the noise variances were given per input, in sig2_f_grad_vec.");
+    }
     if (cache_info.has_sig2_f_val_vec && cache_info.post_model_info.is_sig2_f_val_estimated)
         throw ErrorInvalidInput(
                 gpflash::detail::error_prefix(caller, "PosteriorModelInfo::is_sig2_f_val_estimated")
@@ -163,16 +205,36 @@ inline const char* to_symmetry_name(const SymmetryKind symmetry_kind) {
     // Only End, or a value cast in from outside the enum, which check_cache_info rejects first.
     throw ErrorInvalidInput("to_symmetry_name: unknown SymmetryKind.");
 }
+
+// The gradient data line of a summary: which derivatives, where some are missing, and their noise. The noise is printed
+// here, beside what says whether it means anything, rather than in PosteriorModelInfo's block, which cannot tell a
+// noise-free gradient-enhanced model from a gradient-free one.
+inline std::string to_f_grad_summary_string(const CacheInfo& cache_info) {
+    using gpflash::detail::to_formatted_string;
+    if (!cache_info.has_f_grad) return "no";
+    const PosteriorModelInfo& post_model_info = cache_info.post_model_info;
+    std::string count_str = "yes";
+    if (!cache_info.kern_mat_row_layout().has_every_der())
+        count_str = to_formatted_string(
+                "%d of %d inputs at %d of %d points",
+                cache_info.n_dim_w_der,
+                cache_info.n_dim,
+                cache_info.n_train_w_der,
+                cache_info.n_train);
+    if (post_model_info.sig2_f_grad_vec.is_empty())
+        return count_str + to_formatted_string(", noise variance %.6g", post_model_info.sig2_f_grad);
+    return count_str
+            + to_formatted_string(
+                    ", noise variance per input, %.6g to %.6g",
+                    post_model_info.sig2_f_grad_vec.min(),
+                    post_model_info.sig2_f_grad_vec.max());
+}
 }  // namespace detail
 
 // A human-readable overview of a cache file's scalars.
 inline std::string to_summary_string(const CacheInfo& cache_info, const std::string& label = "") {
     const std::string utc_time_str = detail::to_utc_time_string(cache_info.saved_unix_time_s);
-    // The gradient noise is printed here, beside the flag that says whether it means anything, rather than in
-    // PosteriorModelInfo's block, which cannot tell a noise-free gradient-enhanced model from a gradient-free one.
-    const std::string f_grad_str = cache_info.has_f_grad
-            ? gpflash::detail::to_formatted_string("yes, noise variance %.6g", cache_info.post_model_info.sig2_f_grad)
-            : "no";
+    const std::string f_grad_str = detail::to_f_grad_summary_string(cache_info);
     const std::string body_str = gpflash::detail::to_formatted_string(
             "  cache format        %d.%d\n"
             "  training points     %d\n"

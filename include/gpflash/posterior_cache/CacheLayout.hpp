@@ -39,7 +39,7 @@ namespace cache {
 // Two things never change: the header_u64 array name and slot 0 holding the major version. They are how a reader of
 // any version recognizes a GpFlash cache and reports a foreign one.
 constexpr int cache_format_version = 1;
-constexpr int cache_format_minor_version = 2;
+constexpr int cache_format_minor_version = 3;
 
 // A "slot" is a scalar's fixed position in a header vector: slot_x indexes the element carrying x. The trailing
 // entry counts the slots, so no length is hand-written. Every value stores as u64 or double whatever its C++
@@ -82,6 +82,9 @@ enum CacheIntegerIndex : arma::uword {
     slot_is_sig2_f_val_estimated,   // 1.2: whether the fit estimated the noise variance on the values
     slot_is_sig2_f_grad_estimated,  // 1.2: and on the gradients
     slot_content_hash,              // 1.2: the hash of the rest of the file, CacheInfo::content_hash
+    slot_n_train_w_der,             // 1.3: the points with derivatives, 0 for all n_train
+    slot_n_dim_w_der,               // 1.3: the inputs with derivatives, 0 for all n_dim
+    slot_has_sig2_f_grad_vec,       // 1.3: whether the derivatives' noise was given per input, as sig2_f_grad_vec
 
     n_cache_integer_slots
 };
@@ -112,7 +115,8 @@ struct CacheHeaderLengths {
 constexpr CacheHeaderLengths cache_header_lengths_by_minor_version[] = {
         {slot_format_minor_version, slot_kmat_eta},   // 1.0: no minor version slot, no nugget slots
         {slot_has_f_grad, slot_sig2_f_grad},          // 1.1: no gradient slots
-        {n_cache_integer_slots, n_cache_real_slots},  // 1.2
+        {slot_n_train_w_der, n_cache_real_slots},     // 1.2: every derivative, with one noise variance
+        {n_cache_integer_slots, n_cache_real_slots},  // 1.3
 };
 static_assert(
         std::extent<decltype(cache_header_lengths_by_minor_version)>::value == cache_format_minor_version + 1
@@ -129,6 +133,7 @@ constexpr const char* header_u64_name = "header_u64";
 constexpr const char* header_real_name = "header_real";
 constexpr const char* note_name = "note";
 constexpr const char* sig2_f_val_vec_name = "sig2_f_val_vec";
+constexpr const char* sig2_f_grad_vec_name = "sig2_f_grad_vec";
 constexpr const char* lin_sol_L_Basis_name = "lin_sol_L_Basis_ntrain_nbasis_mat";
 
 // ── CacheInfo <-> the file ───────────────────────────────────────────────────
@@ -145,10 +150,13 @@ inline CacheInfo make_cache_info(
     cache_info.format_version = cache_format_version;
     cache_info.format_minor_version = cache_format_minor_version;
     cache_info.has_sig2_f_val_vec = !post_model_info.sig2_f_val_vec.is_empty();
+    cache_info.has_sig2_f_grad_vec = !post_model_info.sig2_f_grad_vec.is_empty();
     cache_info.n_dim = post_precompute.n_dim;
     cache_info.n_train = post_precompute.n_train;
     cache_info.n_feature = post_precompute.n_feature;
-    cache_info.has_f_grad = post_precompute.has_f_grad;
+    cache_info.has_f_grad = post_precompute.has_f_grad();
+    cache_info.n_train_w_der = post_precompute.n_train_w_der;
+    cache_info.n_dim_w_der = post_precompute.n_dim_w_der;
     cache_info.version_major = GPFLASH_VERSION_MAJOR;
     cache_info.version_minor = GPFLASH_VERSION_MINOR;
     cache_info.version_patch = GPFLASH_VERSION_PATCH;
@@ -197,6 +205,9 @@ inline void apply_to_header_slots(
     integer_slot_operation(slot_is_sig2_f_val_estimated, cache_info.post_model_info.is_sig2_f_val_estimated);
     integer_slot_operation(slot_is_sig2_f_grad_estimated, cache_info.post_model_info.is_sig2_f_grad_estimated);
     integer_slot_operation(slot_content_hash, cache_info.content_hash);
+    integer_slot_operation(slot_n_train_w_der, cache_info.n_train_w_der);
+    integer_slot_operation(slot_n_dim_w_der, cache_info.n_dim_w_der);
+    integer_slot_operation(slot_has_sig2_f_grad_vec, cache_info.has_sig2_f_grad_vec);
 
     real_slot_operation(slot_hp_sig2_k, cache_info.hp_sig2_k);
     real_slot_operation(slot_mll, cache_info.post_model_info.mll);
@@ -222,7 +233,7 @@ inline void fill_from_integer_slot(const arma::u64 slot_val, EnumT& field_out) {
 inline void fill_from_integer_slot(const arma::u64 slot_val, arma::u64& field_out) { field_out = slot_val; }
 inline void fill_from_integer_slot(const arma::u64 slot_val, bool& field_out) { field_out = slot_val != 0; }
 
-// The two header vectors as the file stores them.
+// The two header vectors as a file of cache_info's minor version stores them.
 inline void fill_header_vecs(
         const CacheInfo& cache_info, arma::u64_vec& integer_header_vec_out, arma::vec& real_header_vec_out) {
     integer_header_vec_out.zeros(n_cache_integer_slots);
@@ -235,6 +246,14 @@ inline void fill_header_vecs(
             [&real_header_vec_out](const CacheRealIndex slot, const double field) {
                 real_header_vec_out(slot) = field;
             });
+    // A count that covers every point or every input is stored as 0, as a file without the slot reads.
+    if (cache_info.n_train_w_der == cache_info.n_train) integer_header_vec_out(slot_n_train_w_der) = 0;
+    if (cache_info.n_dim_w_der == cache_info.n_dim) integer_header_vec_out(slot_n_dim_w_der) = 0;
+
+    // An older file's content hash is over its own, shorter headers.
+    const CacheHeaderLengths& header_lengths = cache_header_lengths_by_minor_version[cache_info.format_minor_version];
+    integer_header_vec_out.resize(header_lengths.n_integer_slots);
+    real_header_vec_out.resize(header_lengths.n_real_slots);
 }
 
 // The inverse of load_cache_info, so the two stay in step. Validating the CacheInfo first is the caller's job.
@@ -248,6 +267,8 @@ inline void save_cache_info(const std::string& path, const CacheInfo& cache_info
     save_string(path, note_name, cache_info.note, caller);
     if (cache_info.has_sig2_f_val_vec)
         save_array(path, sig2_f_val_vec_name, cache_info.post_model_info.sig2_f_val_vec, caller);
+    if (cache_info.has_sig2_f_grad_vec)
+        save_array(path, sig2_f_grad_vec_name, cache_info.post_model_info.sig2_f_grad_vec, caller);
 }
 
 // Every scalar the file carries, read and validated. The only place they are read, so all readers agree.
@@ -303,9 +324,14 @@ inline CacheInfo load_cache_info(const std::string& path, const char* caller) {
                 fill_from_integer_slot(integer_header_vec(slot), field);
             },
             [&real_header_vec](const CacheRealIndex slot, double& field) { field = real_header_vec(slot); });
+    // CacheInfo holds actual counts, so the 0 that fill_header_vecs writes for all is resolved.
+    if (cache_info.has_f_grad && cache_info.n_train_w_der == 0) cache_info.n_train_w_der = cache_info.n_train;
+    if (cache_info.has_f_grad && cache_info.n_dim_w_der == 0) cache_info.n_dim_w_der = cache_info.n_dim;
     cache_info.note = load_string(path, note_name);
     if (cache_info.has_sig2_f_val_vec)
         load_array(path, sig2_f_val_vec_name, cache_info.post_model_info.sig2_f_val_vec, caller);
+    if (cache_info.has_sig2_f_grad_vec)
+        load_array(path, sig2_f_grad_vec_name, cache_info.post_model_info.sig2_f_grad_vec, caller);
 
     // Unwrapped: these came off disk, so this is input validation and must run in release too.
     check_cache_info(cache_info, caller);
@@ -316,7 +342,8 @@ inline CacheInfo load_cache_info(const std::string& path, const char* caller) {
 // The record of which arrays a file holds and what each is called. array_operation(array_name, data_array) is
 // applied to every array, save and load passing their own, so neither can carry a name the other does not, and
 // each stored name sits beside the member it carries. Beside the list rather than in it, each written only where a
-// header flag marks it: L_Sigma, stored packed, lin_sol_L_Basis_ntrain_nbasis_mat and sig2_f_val_vec.
+// header flag marks it: L_Sigma, stored packed, lin_sol_L_Basis_ntrain_nbasis_mat, sig2_f_val_vec and
+// sig2_f_grad_vec.
 template <class PrecomputeT, class ArrayOperation>
 inline void apply_to_named_arrays(PrecomputeT& post_precompute, ArrayOperation&& array_operation) {
     array_operation("x_center_vec", post_precompute.x_center_vec);
@@ -348,6 +375,7 @@ inline bool is_gpflash_cache_file(const std::string& path) {
             header_real_name,
             note_name,
             sig2_f_val_vec_name,
+            sig2_f_grad_vec_name,
             lin_sol_L_Basis_name,
             L_Sigma_packed_name};
     const gpflash::detail::PosteriorPrecompute names_only_precompute;
@@ -420,6 +448,7 @@ inline arma::u64 calc_content_hash(
     hasher.add_word(cache_info.note.size());
     hasher.add_bytes(cache_info.note.data(), cache_info.note.size());
     if (cache_info.has_sig2_f_val_vec) hasher.add_array(cache_info.post_model_info.sig2_f_val_vec);
+    if (cache_info.has_sig2_f_grad_vec) hasher.add_array(cache_info.post_model_info.sig2_f_grad_vec);
     apply_to_named_arrays(
             post_precompute, [&hasher](const char*, const auto& data_array) { hasher.add_array(data_array); });
     // The factor's lower triangle, column by column, as it is packed, from wherever its buffer holds it.

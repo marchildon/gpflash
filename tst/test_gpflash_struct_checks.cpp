@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <limits>
+#include <string>
 
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/assembly/CholTerms.hpp"
@@ -129,8 +130,8 @@ bool test_assembly_postconditions(const char* name) {
     kern_assembly.kmat_eta_terms = valid_eta_terms();
     kern_assembly.Ydot_nfeature_ntrain_mat = arma::ones<arma::mat>(2, 3);
     kern_assembly.ydot_train_sq_norm_vec = arma::ones<arma::vec>(3);
-    kern_assembly.n_train = 3;
-    kern_assembly.n_dim = 2;
+    kern_assembly.kern_mat_row_layout =
+            gpflash::detail::make_kern_mat_row_layout(/*n_train=*/3, /*n_dim=*/2, /*has_f_grad=*/false);
 
     // The lower triangle with the diagonal of the 3 by 3 buffer.
     const arma::uword n_mirror_packed_ref = 6;
@@ -141,8 +142,16 @@ bool test_assembly_postconditions(const char* name) {
         check_eta_terms(valid_eta_terms(), "test");
         check_kernel_assembly(kern_assembly, "test");
         gpflash::detail::KernelAssembly mirrored = kern_assembly;
-        mirrored.kern_common_rdot_mirror_packed_vec = arma::ones<arma::vec>(n_mirror_packed_ref);
+        mirrored.kern_common_mirror_packed_vec = arma::ones<arma::vec>(n_mirror_packed_ref);
         check_kernel_assembly(mirrored, "test");
+        // With the derivative in one input at the first point alone, c^(rdot2) and c^(rdot3) hold only that point's
+        // column of 3 pairs.
+        gpflash::detail::KernelAssembly mirrored_partial = mirrored;
+        mirrored_partial.kern_mat_row_layout = gpflash::detail::make_kern_mat_row_layout(
+                /*n_train=*/3, /*n_dim=*/2, /*n_train_w_der=*/1, /*n_dim_w_der=*/1);
+        mirrored_partial.Buffer_mat = arma::eye<arma::mat>(4, 4);
+        mirrored_partial.kern_common_mirror_packed_vec = arma::ones<arma::vec>(n_mirror_packed_ref + 2 * 3);
+        check_kernel_assembly(mirrored_partial, "test");
     });
 
     const bool scales_case_rejected[] = {
@@ -199,7 +208,8 @@ bool test_assembly_postconditions(const char* name) {
             rejects([&] {
                 // Gradient data would give each point three rows, so a 9 by 9 buffer, not this 3 by 3 one.
                 gpflash::detail::KernelAssembly broken = kern_assembly;
-                broken.has_f_grad = true;
+                broken.kern_mat_row_layout =
+                        gpflash::detail::make_kern_mat_row_layout(/*n_train=*/3, /*n_dim=*/2, /*has_f_grad=*/true);
                 check_kernel_assembly(broken, "test");
             }),
             rejects([&] {
@@ -248,13 +258,13 @@ bool test_assembly_postconditions(const char* name) {
             rejects([&] {
                 // One entry short, which the symmetry gradient would read past.
                 gpflash::detail::KernelAssembly broken = kern_assembly;
-                broken.kern_common_rdot_mirror_packed_vec = arma::ones<arma::vec>(n_mirror_packed_ref - 1);
+                broken.kern_common_mirror_packed_vec = arma::ones<arma::vec>(n_mirror_packed_ref - 1);
                 check_kernel_assembly(broken, "test");
             }),
             rejects([&] {
                 gpflash::detail::KernelAssembly broken = kern_assembly;
-                broken.kern_common_rdot_mirror_packed_vec = arma::ones<arma::vec>(n_mirror_packed_ref);
-                broken.kern_common_rdot_mirror_packed_vec(3) = kNan;
+                broken.kern_common_mirror_packed_vec = arma::ones<arma::vec>(n_mirror_packed_ref);
+                broken.kern_common_mirror_packed_vec(3) = kNan;
                 check_kernel_assembly(broken, "test");
             })};
 
@@ -420,6 +430,8 @@ bool test_gradient_postconditions(const char* name) {
     const arma::mat X_ndim_ntrain_mat = arma::ones<arma::mat>(n_dim, n_train);
     hp_grad_inputs.X_ndim_ntrain_mat_ptr = &X_ndim_ntrain_mat;
     hp_grad_inputs.X_ntrain_ndim_mat = arma::ones<arma::mat>(n_train, n_dim);
+    hp_grad_inputs.kern_mat_row_layout =
+            gpflash::detail::make_kern_mat_row_layout(n_train, n_dim, /*has_f_grad=*/false);
 
     const bool accepted = accepts([&] {
         check_kern_term_hp_grad(kern_term_hp_grad, "test");
@@ -460,8 +472,18 @@ bool test_gradient_postconditions(const char* name) {
                 check_eta_term_hp_grad(broken, "test");
             })};
 
-    // One length scale per column of X, or the MLL gradient loops read past a block.
+    // The layout, X and the length scales agree, or the MLL gradient loops read past a block.
     const bool inputs_case_rejected[] = {
+            rejects([&] {
+                gpflash::kernel::HpGradInputs broken = hp_grad_inputs;
+                broken.kern_mat_row_layout.n_train += 1;  // a point X does not have
+                check_hp_grad_inputs(broken, "test");
+            }),
+            rejects([&] {
+                gpflash::kernel::HpGradInputs broken = hp_grad_inputs;
+                broken.kern_mat_row_layout.n_dim += 1;
+                check_hp_grad_inputs(broken, "test");
+            }),
             rejects([&] {
                 gpflash::kernel::HpGradInputs broken = hp_grad_inputs;
                 broken.hp_gamma_vec = arma::ones<arma::vec>(n_dim + 1);
@@ -656,6 +678,17 @@ bool test_cache_checks(const char* name) {
                         gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::SqExp), broken, "test");
             })};
 
+    // Gradient data on a kernel that cannot fit gradients. The message tells this refusal from the checks after it.
+    bool is_kernel_refused = false;
+    try {
+        gpflash::detail::PosteriorPrecompute broken = valid_precompute(n_dim);
+        broken.n_train_w_der = 2;
+        broken.n_dim_w_der = 1;
+        check_posterior_precompute(gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::Matern32), broken, "test");
+    } catch (const gpflash::ErrorInvalidInput& error) {
+        is_kernel_refused = std::string(error.what()).find("cannot fit the gradients") != std::string::npos;
+    }
+
     const bool cache_case_rejected[] = {
             rejects([&] {
                 gpflash::cache::CacheInfo broken = valid_cache_info();
@@ -782,11 +815,15 @@ bool test_cache_checks(const char* name) {
     std::snprintf(
             detail,
             sizeof(detail),
-            "accepted %d  first unrejected: precompute %d  cache %d",
+            "accepted %d  kernel refused %d  first unrejected: precompute %d  cache %d",
             static_cast<int>(accepted),
+            static_cast<int>(is_kernel_refused),
             idx_precompute_unrejected,
             idx_cache_unrejected);
-    return report(name, accepted && idx_precompute_unrejected == -1 && idx_cache_unrejected == -1, detail);
+    return report(
+            name,
+            accepted && is_kernel_refused && idx_precompute_unrejected == -1 && idx_cache_unrejected == -1,
+            detail);
 }
 
 // ── 6) posterior_eval/ ────────────────────────────────────────────────────────────
@@ -813,16 +850,15 @@ bool test_query_checks(const char* name) {
     gpflash::PosteriorOptions empty_opts;
     empty_opts.return_mean = false;
     empty_opts.return_var = false;
-    empty_opts.return_mean_gradient = false;
-    empty_opts.return_var_gradient = false;
-    gpflash::PosteriorOptions mean_gradient_only_opts = empty_opts;
-    mean_gradient_only_opts.return_mean_gradient = true;
-    gpflash::PosteriorOptions var_gradient_only_opts = empty_opts;
-    var_gradient_only_opts.return_var_gradient = true;
+    empty_opts.return_mean_grad = false;
+    empty_opts.return_var_grad = false;
+    gpflash::PosteriorOptions mean_grad_only_opts = empty_opts;
+    mean_grad_only_opts.return_mean_grad = true;
+    gpflash::PosteriorOptions var_grad_only_opts = empty_opts;
+    var_grad_only_opts.return_var_grad = true;
     const bool is_empty_recognised = is_empty_request(empty_opts);
     const bool is_default_nonempty = !is_empty_request(gpflash::PosteriorOptions{});
-    const bool is_gradient_only_nonempty =
-            !is_empty_request(mean_gradient_only_opts) && !is_empty_request(var_gradient_only_opts);
+    const bool is_grad_only_nonempty = !is_empty_request(mean_grad_only_opts) && !is_empty_request(var_grad_only_opts);
 
     const bool result_case_rejected[] = {
             rejects([&] {
@@ -855,11 +891,11 @@ bool test_query_checks(const char* name) {
             static_cast<int>(accepted),
             static_cast<int>(is_empty_recognised),
             static_cast<int>(is_default_nonempty),
-            static_cast<int>(is_gradient_only_nonempty),
+            static_cast<int>(is_grad_only_nonempty),
             idx_result_unrejected);
     return report(
             name,
-            accepted && is_empty_recognised && is_default_nonempty && is_gradient_only_nonempty
+            accepted && is_empty_recognised && is_default_nonempty && is_grad_only_nonempty
                     && idx_result_unrejected == -1,
             detail);
 }

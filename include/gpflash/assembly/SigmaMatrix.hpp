@@ -20,7 +20,7 @@ namespace detail {
 // The noise on K's diagonal, in K's units: V / hp_sig2_k, or empty where V stays out of K_corr. With one noise variance
 // and a unit diagonal, V is a multiple of I, which only lowers kappa(Sigma_corr), and V = 0 changes nothing. Otherwise
 // V P^-2 would escape the bound on the condition number, so P scales the noise too.
-// On a gradient-enhanced model's gradient rows V P^-2 grows as 1 / gamma^2.
+// On a gradient-enhanced model's derivative rows V P^-2 grows as 1 / gamma^2.
 inline arma::vec calc_kern_diag_noise_vec(
         const arma::vec& noise_var_vec, const double hp_sig2_k, const bool is_kern_diag_unity) {
     const bool is_one_noise_var = noise_var_vec.max() == noise_var_vec.min();

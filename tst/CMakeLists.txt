@@ -44,19 +44,23 @@ set(GPFLASH_TESTS
     test_gpflash_string_format
     test_gpflash_struct_checks
     test_gpflash_symmetry
+    test_gpflash_thread_limit
     test_gpflash_training
     test_gpflash_version
     test_gpflash_x_spread)
 
 # Its own target, below: GPFLASH_HAVE_MPI changes what the headers compile, and it needs a launcher.
 set(GPFLASH_MPI_TEST test_gpflash_optimizer_mpi)
+# Its own target too: it links GpFlash::Prediction.
+set(GPFLASH_PREDICTION_TEST test_gpflash_prediction_target)
 
 # A source not listed would never run.
 file(GLOB GPFLASH_TEST_SOURCES CONFIGURE_DEPENDS
      RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/test_gpflash_*.cpp)
 foreach(_test_source IN LISTS GPFLASH_TEST_SOURCES)
     get_filename_component(_test_name ${_test_source} NAME_WE)
-    if(NOT _test_name IN_LIST GPFLASH_TESTS AND NOT _test_name STREQUAL GPFLASH_MPI_TEST)
+    if(NOT _test_name IN_LIST GPFLASH_TESTS AND NOT _test_name STREQUAL GPFLASH_MPI_TEST
+       AND NOT _test_name STREQUAL GPFLASH_PREDICTION_TEST)
         message(FATAL_ERROR "tst/${_test_source} is not in GPFLASH_TESTS, so it would never run.")
     endif()
 endforeach()
@@ -77,6 +81,14 @@ if(GPFLASH_WARNINGS_AS_ERRORS OR CMAKE_BUILD_TYPE STREQUAL "Coverage")
     list(APPEND GPFLASH_WARNING_FLAGS ${GPFLASH_WARNING_ERROR_FLAG})
 endif()
 
+# AddressSanitizer and UndefinedBehaviorSanitizer: a test stops at the first access out of bounds, use after free, leak
+# or undefined operation. With GCC or clang, not MSVC. One version of each SIMD loop, as the code that picks one runs
+# before the sanitizers are set up.
+option(GPFLASH_SANITIZE "Build the tests with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+if(GPFLASH_SANITIZE)
+    set(GPFLASH_SANITIZE_FLAGS -fsanitize=address,undefined -fno-sanitize-recover=all)
+endif()
+
 # One test executable. GpFlash brings include/, its defines, OpenMP and the libraries; this directory is for
 # GpFlashTestSupport.hpp. GPFLASH_DEBUG_CHECKS compiles in the GPFLASH_CHECK checks on intermediate calculations,
 # so they run on every test run instead of rotting in a separate debug build.
@@ -86,17 +98,32 @@ function(gpflash_add_test_executable name)
     target_compile_definitions(${name} PRIVATE GPFLASH_DEBUG_CHECKS)
     target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(${name} PRIVATE GpFlash)
+    if(GPFLASH_SANITIZE)
+        target_compile_options(${name} PRIVATE ${GPFLASH_SANITIZE_FLAGS} -fno-omit-frame-pointer -g)
+        target_compile_definitions(${name} PRIVATE GPFLASH_NO_SIMD_CLONES)
+        target_link_options(${name} PRIVATE ${GPFLASH_SANITIZE_FLAGS})
+    endif()
 endfunction()
 
 foreach(_test IN LISTS GPFLASH_TESTS)
     gpflash_add_test_executable(${_test})
     add_test(NAME ${_test} COMMAND ${_test})
 endforeach()
+if(GPFLASH_SANITIZE)
+    # It loads files whose sizes no memory holds. The allocation must fail, as without the sanitizer, not end the test.
+    set_tests_properties(test_gpflash_cache PROPERTIES ENVIRONMENT "ASAN_OPTIONS=allocator_may_return_null=1")
+endif()
 # project()'s version, which CMakeLists.txt reads from Version.hpp; the static_assert checks that read.
 target_compile_definitions(test_gpflash_version
                            PRIVATE GPFLASH_CMAKE_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
                                    GPFLASH_CMAKE_VERSION_MINOR=${PROJECT_VERSION_MINOR}
                                    GPFLASH_CMAKE_VERSION_PATCH=${PROJECT_VERSION_PATCH})
+
+# The target without NLopt links a program that evaluates a posterior.
+add_executable(${GPFLASH_PREDICTION_TEST} ${GPFLASH_PREDICTION_TEST}.cpp)
+target_compile_options(${GPFLASH_PREDICTION_TEST} PRIVATE ${GPFLASH_WARNING_FLAGS})
+target_link_libraries(${GPFLASH_PREDICTION_TEST} PRIVATE GpFlash::Prediction)
+add_test(NAME ${GPFLASH_PREDICTION_TEST} COMMAND ${GPFLASH_PREDICTION_TEST})
 
 # A scan of the include graph rather than a compiled test, so it runs as a CMake script.
 add_test(NAME check_prediction_only_includes

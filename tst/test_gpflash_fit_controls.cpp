@@ -243,7 +243,7 @@ bool test_fit_terms_reported(const char* name, const double sig2_f_val) {
                     train_data,
                     mll_optz_result.hp_val_struct,
                     mll_optz_result.model_options,
-                    /*return_mll_gradient=*/false,
+                    /*return_mll_grad=*/false,
                     /*hold_hp_sig2_k=*/mll_optz_result.is_hp_sig2_k_fixed());
             const gpflash::GpPosterior posterior = gpflash::make_posterior_from_fit(train_data, mll_optz_result);
             const gpflash::cache::PosteriorModelInfo& post_model_info = posterior.post_model_info();

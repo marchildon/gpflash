@@ -23,35 +23,145 @@
  *     calc_kern_val_and_common_rdot_inplace    values and c^(rdot), over a run
  *     kernel_name, kernel_id
  *
- * and, where it carries extras, n_hp_kern_extra and add_hp_kern_extra_gradient_contribution with its _mirrored
+ * and, where it carries extras, n_hp_kern_extra and add_hp_kern_extra_grad_contribution with its _mirrored
  * counterpart -- only RatQuad does. The squared-distance machinery is on the KernelStationary base; the MLL gradient
  * and posterior chain rules specific to a radial kernel are here and `final`.
  *
  * A kernel that fits the gradients of the target function also writes is_f_grad_capable, calc_f_grad_diag_scale and
- * calc_kern_val_and_common_rdot_with_f_grad_inplace; the chain rules of K's blocks are on the KernelRadialFGrad base.
+ * calc_kern_val_and_common_rdot_with_f_grad_inplace; the chain rules of K's blocks are on the KernelStationaryFGrad
+ * base, which reads the h terms from RadialHrTerms.
  *
  * This family runs no feature map, so Y is X, n_feature is n_dim, and Ydot is Xdot = hp_gamma .* X. It inherits
  * KernelBase's feature-point defaults, which is why only X appears below.
  */
 #pragma once
 
-#include <algorithm>  // std::min
-#include <armadillo>  // arma::mat, arma::vec, arma::rowvec
-#include <cmath>      // std::sqrt
-#include <cstddef>    // std::ptrdiff_t
-#include <random>     // std::mt19937_64
+#include <algorithm>    // std::min
+#include <armadillo>    // arma::mat, arma::vec
+#include <cmath>        // std::sqrt
+#include <cstddef>      // std::ptrdiff_t
+#include <random>       // std::mt19937_64
+#include <type_traits>  // std::false_type
 
-#include "gpflash/core/Platform.hpp"         // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD, GPFLASH_SIMD_CLONES, PERF_*
-#include "gpflash/core/RandomDraw.hpp"       // draw_gamma_val
-#include "gpflash/kernels/HpGradInputs.hpp"  // HpGradInputs
-#include "gpflash/kernels/radial/KernelRadialFGrad.hpp"  // KernelRadialFGrad
-#include "gpflash/linear_algebra/InnerProducts.hpp"      // fill_mat_transpose_vec_prod
-#include "gpflash/linear_algebra/VectorMath.hpp"         // fill_exp
+#include "gpflash/core/Platform.hpp"                  // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD, GPFLASH_SIMD_CLONES, PERF_*
+#include "gpflash/core/RandomDraw.hpp"                // draw_gamma_val
+#include "gpflash/kernels/HpGradInputs.hpp"           // HpGradInputs
+#include "gpflash/kernels/KernelStationaryFGrad.hpp"  // KernelStationaryFGrad
+#include "gpflash/linear_algebra/VectorMath.hpp"      // fill_exp
 
 namespace gpflash {
 namespace kernel {
 
-class KernelRadial : public KernelRadialFGrad {
+// KernelStationaryFGrad.hpp's terms of a radial kernel: rdot_vec = hp_gamma_vec .* r_vec, so
+//
+//     hr_l = gamma_l^2 r_l = gamma_l rdot_l,   d_hr_d_r_l = gamma_l^2
+//     h^(gamma,l) = gamma_l r_l^2,   d(hr_l)/d(gamma_l) = 2 gamma_l r_l,   d(d_hr_d_r_l)/d(gamma_l) = 2 gamma_l
+struct RadialHrTerms {
+    using HasExtrasInHr = std::false_type;
+
+    // xdot_shared_ptr[i_dim shared_stride] is the coordinate of the point every pair shares, or of its mirror
+    // image where mirror_sign is -1.
+    class InputPairs {
+       public:
+        InputPairs(
+                const arma::mat& Xdot_ntrain_ndim_mat,
+                const double* hp_gamma_ptr,
+                const std::ptrdiff_t /*n_dim*/,
+                const std::ptrdiff_t i_dim,
+                const double* xdot_shared_ptr,
+                const std::ptrdiff_t shared_stride,
+                const double mirror_sign)
+                : xdot_ptr_(Xdot_ntrain_ndim_mat.colptr(static_cast<arma::uword>(i_dim))),
+                  xdot_shared_(mirror_sign * xdot_shared_ptr[i_dim * shared_stride]),
+                  hp_gamma_(hp_gamma_ptr[i_dim]) {}
+
+        double calc_hr(const std::ptrdiff_t i_train) const { return hp_gamma_ * (xdot_ptr_[i_train] - xdot_shared_); }
+        double calc_d_hr_d_r(const std::ptrdiff_t /*i_train*/) const { return hp_gamma_ * hp_gamma_; }
+        double calc_rdot_sq(const std::ptrdiff_t i_train) const {
+            const double rdot = xdot_ptr_[i_train] - xdot_shared_;
+            return rdot * rdot;
+        }
+
+       private:
+        const double* xdot_ptr_;
+        double xdot_shared_;
+        double hp_gamma_;
+    };
+
+    template <bool kHasMirror>
+    class HpPair : public InputDifference<kHasMirror> {
+       public:
+        HpPair(const HpGradInputs& hp_grad_inputs,
+               const int idx_point_i,
+               const int idx_point_j,
+               const double* mirror_sign_ptr)
+                : InputDifference<kHasMirror>(hp_grad_inputs, idx_point_i, idx_point_j, mirror_sign_ptr),
+                  hp_gamma_ptr_(hp_grad_inputs.hp_gamma_vec.memptr()) {}
+
+        double calc_hr(const int i_dim, const double r_dim) const {
+            return hp_gamma_ptr_[i_dim] * hp_gamma_ptr_[i_dim] * r_dim;
+        }
+        double calc_d_hr_d_r(const int i_dim) const { return hp_gamma_ptr_[i_dim] * hp_gamma_ptr_[i_dim]; }
+        double calc_rdot_sq(const int i_dim) const {
+            const double rdot = hp_gamma_ptr_[i_dim] * this->calc_r(i_dim);
+            return rdot * rdot;
+        }
+
+        // The extras of a radial kernel move its factors alone.
+        void add_hp_grad(
+                const int i_dim,
+                const double r_dim,
+                const double A_val,
+                const double A_hr,
+                const double A_d_hr_d_r,
+                double* d_mll_d_hp_gamma_ptr,
+                double* /*d_mll_d_hp_kern_extra_ptr*/) const {
+            d_mll_d_hp_gamma_ptr[i_dim] +=
+                    hp_gamma_ptr_[i_dim] * ((A_val * r_dim) * r_dim + 2.0 * r_dim * A_hr + 2.0 * A_d_hr_d_r);
+        }
+
+       private:
+        const double* hp_gamma_ptr_;
+    };
+
+    static double calc_d_hr_d_r_at_zero(
+            const double hp_gamma, const double* /*hp_kern_extra_ptr*/, const std::ptrdiff_t /*i_dim*/) {
+        return hp_gamma * hp_gamma;
+    }
+    static double calc_d2_hr_d_r_d_hp_gamma_at_zero(
+            const double hp_gamma, const double* /*hp_kern_extra_ptr*/, const std::ptrdiff_t /*i_dim*/) {
+        return 2.0 * hp_gamma;
+    }
+    // Compiled but never called, since HasExtrasInHr is false.
+    static double calc_d2_hr_d_r_d_hp_kern_extra_at_zero(
+            const double /*hp_gamma*/, const double* /*hp_kern_extra_ptr*/, const std::ptrdiff_t /*i_dim*/) {
+        return 0.0;
+    }
+
+    // hr_vec . lin_sol_der = (xdot' - xdot_i) . b_i, with b_i = hp_gamma_vec .* lin_sol_der.
+    static void fill_mean_post_b(
+            const int n_dim,
+            const int n_dim_w_der,
+            const double* /*xdot_train_ptr*/,
+            const double* hp_gamma_ptr,
+            const double* lin_sol_der_ptr,
+            double* b_ptr) {
+        for (int i_dim = 0; i_dim < n_dim; ++i_dim)
+            b_ptr[i_dim] = i_dim < n_dim_w_der ? hp_gamma_ptr[i_dim] * lin_sol_der_ptr[i_dim] : 0.0;
+    }
+    // sum_i q_i gamma_l (xdot'_l - xdot_il).
+    static double calc_q_hr_sum(
+            const double hp_gamma,
+            const double* xdot_post_ptr,
+            const double q_sum,
+            const double* q_xdot_sum_ptr,
+            const int i_dim,
+            const int /*n_dim*/) {
+        return hp_gamma * (xdot_post_ptr[i_dim] * q_sum - q_xdot_sum_ptr[i_dim]);
+    }
+};
+
+class KernelRadial : public KernelStationaryFGrad<RadialHrTerms> {
    public:
     bool is_symmetrizable() const final { return true; }
 
@@ -79,7 +189,7 @@ class KernelRadial : public KernelRadialFGrad {
     //     h^(gamma,l)_ab = gamma_l (x_al - x_bl)^2
     //
     // The eta gradient reuses this with A_ptr built from sign(K_corr) over its active row rather than from Psi.
-    void add_hp_gradient_contribution(
+    void add_hp_grad_contribution(
             const HpGradInputs& hp_grad_inputs,
             const int idx_a,
             const int idx_b_begin,
@@ -87,18 +197,18 @@ class KernelRadial : public KernelRadialFGrad {
             const double* GPFLASH_RESTRICT A_ptr,
             double* GPFLASH_RESTRICT d_mll_d_hp_gamma_ptr,
             double* GPFLASH_RESTRICT d_mll_d_hp_kern_extra_ptr) const final {
-        add_hp_gamma_gradient_contribution</*kHasMirror=*/false>(
+        add_hp_gamma_grad_contribution</*kHasMirror=*/false>(
                 hp_grad_inputs, idx_a, idx_b_begin, idx_b_end, A_ptr, nullptr, d_mll_d_hp_gamma_ptr);
 
         // Reached only by a kernel that has hp_kern_extra, and only when the caller asks for its MLL gradient.
         if (d_mll_d_hp_kern_extra_ptr)
-            add_hp_kern_extra_gradient_contribution(
+            add_hp_kern_extra_grad_contribution(
                     hp_grad_inputs, idx_a, idx_b_begin, idx_b_end, A_ptr, d_mll_d_hp_kern_extra_ptr);
     }
 
     // The mirrored term of a symmetry model, which differs from the sum above only in the sign the second
     // point's coordinate carries.
-    void add_hp_gradient_contribution_mirrored(
+    void add_hp_grad_contribution_mirrored(
             const HpGradInputs& hp_grad_inputs,
             const int idx_a,
             const int idx_b_begin,
@@ -107,70 +217,12 @@ class KernelRadial : public KernelRadialFGrad {
             const arma::vec& mirror_sign_vec,
             double* GPFLASH_RESTRICT d_mll_d_hp_gamma_ptr,
             double* GPFLASH_RESTRICT d_mll_d_hp_kern_extra_ptr) const final {
-        add_hp_gamma_gradient_contribution</*kHasMirror=*/true>(
+        add_hp_gamma_grad_contribution</*kHasMirror=*/true>(
                 hp_grad_inputs, idx_a, idx_b_begin, idx_b_end, A_ptr, mirror_sign_vec.memptr(), d_mll_d_hp_gamma_ptr);
 
         if (d_mll_d_hp_kern_extra_ptr)
-            add_hp_kern_extra_gradient_contribution_mirrored(
+            add_hp_kern_extra_grad_contribution_mirrored(
                     hp_grad_inputs, idx_a, idx_b_begin, idx_b_end, A_ptr, mirror_sign_vec, d_mll_d_hp_kern_extra_ptr);
-    }
-
-    // ── The posterior input-space gradient ────────────────────────────────────
-    // Both methods below compute q^T H^(r), the factor the posterior mean and variance gradients share, and
-    // differ only in how the sum over training points is taken. The paper gives, for radial kernels:
-    //
-    //     d(mean)/d(x')      = sigma_k^2 q_mu^T H^(r)
-    //     d(variance)/d(x')  = -2 sigma_k^4 q_sigma^T H^(r)
-    //     (q^T H^(r))_l      = sum_i q_i h^(r,l)_i
-    //     h^(r,l)_i          = gamma_l^2 (x'_l - x_il)
-    //
-    // The caller passes q_mu or q_sigma, so one method serves both. H^(r) is never formed.
-    //
-    // One query point. The difference is split out of the sum, as in the batch form below, so one product covers every
-    // dimension; the two aggregates it subtracts round to within eps of the larger, so a query far from the training
-    // points' center loses digits in proportion to its distance from it.
-    arma::vec calc_kern_q_Hr_prod_vec(
-            const arma::mat& Xdot_ntrain_ndim_mat,  // so each dimension is unit-stride
-            const arma::vec& xdot_post_vec,
-            const arma::vec& hp_gamma_vec,
-            const arma::vec& q_vec) const final {
-        const int n_dim = static_cast<int>(Xdot_ntrain_ndim_mat.n_cols);
-        const double* GPFLASH_RESTRICT xdot_post_ptr = xdot_post_vec.memptr();
-
-        // sum_i q_i rdot_i = xdot' sum_i q_i - Xdot^T q: one product for all dimensions, as in the batch form below.
-        arma::vec q_Hr_prod_vec(n_dim, arma::fill::none);
-        double* GPFLASH_RESTRICT q_Hr_prod_ptr = q_Hr_prod_vec.memptr();
-        detail::fill_mat_transpose_vec_prod(Xdot_ntrain_ndim_mat, q_vec.memptr(), q_Hr_prod_ptr);
-        const double q_sum = arma::accu(q_vec);
-
-        // The remaining hp_gamma of h^(r,l); the points carry the other one already.
-        const double* GPFLASH_RESTRICT hp_gamma_ptr = hp_gamma_vec.memptr();
-        for (int i_dim = 0; i_dim < n_dim; ++i_dim)
-            q_Hr_prod_ptr[i_dim] = hp_gamma_ptr[i_dim] * (xdot_post_ptr[i_dim] * q_sum - q_Hr_prod_ptr[i_dim]);
-        return q_Hr_prod_vec;
-    }
-
-    // Many query points, returned as (n_dim, n_post). Splitting the difference lets the sum over training points
-    // become one DGEMM, which the caller has already done. For query point p and dimension l:
-    //
-    //     sum_i q_ip (x'_pl - x_il) = x'_pl sum_i q_ip - sum_i q_ip x_il
-    //     returned(l, p)            = gamma_l ( xdot'_pl q_sum_row_p - q_xdot_sum_mat_lp )
-    //
-    // so each entry is a difference of two precomputed aggregates rather than a dot product.
-    arma::mat calc_kern_q_Hr_prod_mat(
-            const arma::mat& Xdot_ndim_npost_mat,
-            const arma::mat& q_xdot_sum_ndim_npost_mat,
-            const arma::rowvec& q_sum_row,
-            const arma::vec& hp_gamma_vec) const final {
-        arma::mat q_Hr_prod_ndim_npost_mat = Xdot_ndim_npost_mat;
-
-        // Each query point times its own q sum, less the training aggregate: sum_i q_i rdot.
-        q_Hr_prod_ndim_npost_mat.each_row() %= q_sum_row;
-        q_Hr_prod_ndim_npost_mat -= q_xdot_sum_ndim_npost_mat;
-
-        // The remaining hp_gamma of h^(r,l).
-        q_Hr_prod_ndim_npost_mat.each_col() %= hp_gamma_vec;
-        return q_Hr_prod_ndim_npost_mat;
     }
 
    protected:
@@ -212,7 +264,7 @@ class KernelRadial : public KernelRadialFGrad {
     // for the mirrored term of a symmetry model. The mirror is a template parameter so the unmirrored
     // path, which every kernel takes, carries none of its arithmetic.
     template <bool kHasMirror>
-    static void add_hp_gamma_gradient_contribution(
+    GPFLASH_SIMD_CLONES static void add_hp_gamma_grad_contribution(
             const HpGradInputs& hp_grad_inputs,
             const int idx_a,
             const int idx_b_begin,

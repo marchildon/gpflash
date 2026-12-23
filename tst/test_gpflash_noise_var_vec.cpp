@@ -247,7 +247,7 @@ bool test_condition_bound() {
                             cond_max,
                             eig_max_ub_method,
                             /*n_post_cond_obs_max=*/0,
-                            /*has_f_grad=*/false,
+                            gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false),
                             /*eval_grad=*/false,
                             kern_diag_noise_vec);
                     gpflash::detail::build_sigma_corr_inplace(

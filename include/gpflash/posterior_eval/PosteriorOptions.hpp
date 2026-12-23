@@ -13,8 +13,8 @@ struct PosteriorOptions {
     bool return_var = true;
 
     // Their derivatives with respect to the query point, off by default. The variance's costs a further solve.
-    bool return_mean_gradient = false;
-    bool return_var_gradient = false;
+    bool return_mean_grad = false;
+    bool return_var_grad = false;
 
     // Add the mean model variance, the uncertainty in the fitted mean model weights, to the variance and its gradient,
     // as universal Kriging does (PosteriorEval.hpp). Off by default, which treats the weights as known. Costs
@@ -33,8 +33,7 @@ namespace detail {
 // Whether no quantity was asked for. Not an error: a query then returns an empty PosteriorResult, which is what every
 // field already means when its flag is clear. Asked after the query points' checks, so a wrong row count still raises.
 inline bool is_empty_request(const PosteriorOptions& post_opts) {
-    return !post_opts.return_mean && !post_opts.return_var && !post_opts.return_mean_gradient
-            && !post_opts.return_var_gradient;
+    return !post_opts.return_mean && !post_opts.return_var && !post_opts.return_mean_grad && !post_opts.return_var_grad;
 }
 
 }  // namespace detail

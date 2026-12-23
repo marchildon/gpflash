@@ -2,7 +2,7 @@
 //
 //   1) precon_scale_grad  calc_eta_precon_scale_grad_vec is zero for a unit-diagonal kernel, nonzero for Quadratic
 //   2) eta_grad_vs_fd     calc_eta_term_hp_grad equals a finite difference of eta
-//   3) extras_on_a_unit_diagonal_are_accepted  a preconditioned unit diagonal with extras is not refused
+//   3) undefined_diag_derivative_in_extras  a varying diagonal whose derivative a kernel does not define is refused
 //
 // Check 2 passes an MLL sensitivity of 1, so the driver's output is the bare derivative of eta. The bound is an
 // arg max over rows, so it also asserts the winning row is unchanged at both perturbed points; a step that
@@ -12,6 +12,7 @@
 // so it is what pins that term on both checks.
 #include <armadillo>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <string>
 #include <utility>
@@ -24,6 +25,7 @@
 #include "gpflash/inputs/SymmetrySpec.hpp"  // SymmetrySpec, the no-symmetry argument
 #include "gpflash/kernels/HpGradInputs.hpp"
 #include "gpflash/kernels/KernelDispatch.hpp"  // kernel_by_id
+#include "gpflash/kernels/inner_product/KernelInnerProduct.hpp"
 #include "gpflash/kernels/radial/KernelRadial.hpp"
 #include "gpflash/preconditioning/ConditionedCholesky.hpp"  // build_eta_terms, fill_eta_bound_data
 
@@ -82,13 +84,13 @@ bool test_eta_grad_vs_fd(const gpflash::kernel::KernelBase& kern_fun, const char
             X_ndim_ntrain_mat,
             hp_gamma_vec,
             hp_kern_extra_vec,
-            /*has_f_grad=*/false);
+            gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false));
     const arma::vec d_eta_d_hp_gamma_vec = gpflash::detail::calc_eta_term_hp_grad(
                                                    kern_fun,
                                                    hp_grad_inputs,
                                                    kmat_eta_terms,
                                                    kern_fun.calc_d_kern_diag_d_hp_gamma_mat(hp_grad_inputs),
-                                                   /*d_kern_diag_d_hp_kern_extra_ntrain_nextra_mat=*/arma::mat{},
+                                                   /*d_kern_diag_d_hp_kern_extra_nrow_nextra_mat=*/arma::mat{},
                                                    active_row_kern_common_rdot_vec,
                                                    /*trace_psi_w=*/1.0,
                                                    gpflash::SymmetrySpec{},
@@ -150,7 +152,7 @@ bool test_precon_scale_grad(
             X_ndim_ntrain_mat,
             hp_gamma_vec,
             hp_kern_extra_vec,
-            /*has_f_grad=*/false);
+            gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false));
 
     const arma::vec precon_scale_grad_vec = gpflash::detail::calc_eta_precon_scale_grad_vec(
             kern_fun.calc_d_kern_diag_d_hp_gamma_mat(hp_grad_inputs), kmat_eta_terms, n_dim);
@@ -171,52 +173,50 @@ bool test_precon_scale_grad(
     return report(name, pass, detail);
 }
 
-}  // namespace
+// A kernel whose diagonal varies and that has an extra, but does not define the diagonal's derivative in it.
+class VaryingDiagWithExtra final : public gpflash::kernel::KernelInnerProduct {
+   public:
+    const char* kernel_name() const override { return "varying_diag_with_extra"; }
+    gpflash::kernel::KernelId kernel_id() const override { return gpflash::kernel::KernelId::Linear; }
+    bool is_kern_diag_unity() const override { return false; }
+    int n_hp_kern_extra(const int /*n_dim_input*/) const override { return 1; }
+    void calc_kern_val_inplace(double*, const std::ptrdiff_t, const double*) const override {}
+    void calc_kern_val_and_common_rdot_inplace(double*, const std::ptrdiff_t, const double*, double*) const override {}
+    double calc_kern_diag_val(const double xdot_sq_norm, const double*) const override { return xdot_sq_norm; }
+    arma::vec calc_kern_diag_val_vec(const arma::vec& xdot_sq_norm_vec, const double*) const override {
+        return xdot_sq_norm_vec;
+    }
+};
 
-// Test 3: per-point noise preconditions a unit-diagonal kernel with extras, whose diagonal no extra moves. RatQuad with
-// preconditioning scales and an empty extras derivative is that case, so it must not be refused.
-bool test_extras_on_a_unit_diagonal_are_accepted(const char* name) {
-    const auto& kern_fun = gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::RatQuad);
-    const int n_dim = 2, n_train = 3;
-    const arma::mat X_ndim_ntrain_mat = gpflash_test::make_points(n_dim, n_train);
-    const arma::vec hp_gamma_vec(n_dim, arma::fill::ones);
-    const arma::vec hp_kern_extra_vec{kRatQuadHpRho};
+// Test 3: an undefined derivative of a varying diagonal is refused rather than read as zero, and one of a constant
+// diagonal is empty.
+bool test_undefined_diag_derivative_in_extras(const char* name) {
+    const arma::mat X_ndim_ntrain_mat = make_points(2, 3);
     const auto hp_grad_inputs = gpflash::kernel::make_hp_grad_inputs(
             X_ndim_ntrain_mat,
             X_ndim_ntrain_mat,
-            hp_gamma_vec,
-            hp_kern_extra_vec,
-            /*has_f_grad=*/false);
+            /*hp_gamma_vec=*/arma::ones<arma::vec>(2),
+            /*hp_kern_extra_vec=*/arma::vec{kRatQuadHpRho},
+            gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false));
 
-    gpflash::detail::EtaTerms kmat_eta_terms;
-    kmat_eta_terms.cond_max = 1.0e4;
-    kmat_eta_terms.precon_scales.M_diag_vec = arma::ones<arma::vec>(n_train);  // non-empty: P is not the identity
-    kmat_eta_terms.precon_scales.precon_scale_vec = arma::ones<arma::vec>(n_train);
-    kmat_eta_terms.precon_scales.inv_precon_scale_vec = arma::ones<arma::vec>(n_train);
-
-    bool accepted = true;
+    bool is_refused = false;
     try {
-        const gpflash::detail::EtaTermHpGrad eta_term_hp_grad = gpflash::detail::calc_eta_term_hp_grad(
-                kern_fun,
-                hp_grad_inputs,
-                kmat_eta_terms,
-                kern_fun.calc_d_kern_diag_d_hp_gamma_mat(hp_grad_inputs),
-                /*d_kern_diag_d_hp_kern_extra_ntrain_nextra_mat=*/arma::mat{},
-                arma::zeros<arma::vec>(n_train),
-                /*trace_psi_w=*/1.0,
-                gpflash::SymmetrySpec{},
-                arma::vec{});
-        accepted = eta_term_hp_grad.d_mll_d_hp_kern_extra_vec.n_elem == 1;
+        VaryingDiagWithExtra().calc_d_kern_diag_d_hp_kern_extra_mat(hp_grad_inputs);
     } catch (const gpflash::ErrorNotImplemented&) {
-        accepted = false;
+        is_refused = true;
     }
-    return report(name, accepted);
+    const bool is_empty_for_constant_diag = gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::RatQuad)
+                                                    .calc_d_kern_diag_d_hp_kern_extra_mat(hp_grad_inputs)
+                                                    .is_empty();
+    return report(name, is_refused && is_empty_for_constant_diag);
 }
+
+}  // namespace
 
 int main() {
     std::printf("== GpFlash kernel matrix nugget gradient ==\n");
     bool ok = true;
-    ok &= test_extras_on_a_unit_diagonal_are_accepted("extras_on_a_unit_diagonal_are_accepted");
+    ok &= test_undefined_diag_derivative_in_extras("undefined_diag_derivative_in_extras");
     ok &= test_precon_scale_grad(
             gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::SqExp),
             "precon_scale_grad/SqExp",

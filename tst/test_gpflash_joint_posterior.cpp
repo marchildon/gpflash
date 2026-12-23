@@ -11,7 +11,7 @@
 //                                  condition number at most cond_max, and the gradient matches central differences
 //   8) odd_mirror_plane            a group on an odd model's mirror plane, where k(x, x) = 0, gets a positive nugget,
 //                                  factors, and its gradient matches central differences
-//   9) refusals                    bad points, a gradient without keep_gradient_data, bad derivative shapes, shared
+//   9) refusals                    bad points, a gradient without keep_grad_data, bad derivative shapes, shared
 //                                  points of the wrong dimension
 //  10) shared_points_match_copies  shared points give the posterior and gradient of their copies in every group, the
 //                                  shared points' summed over the groups; also with no joint points
@@ -147,9 +147,9 @@ gpflash::GpPosterior make_case_posterior(const JointCase& test_case) {
     return gpflash::make_posterior(test_case.train_data, test_case.hp_val_struct, test_case.model_opts);
 }
 
-gpflash::JointPosteriorOptions make_joint_post_opts(const bool keep_gradient_data, const bool add_cov_nugget) {
+gpflash::JointPosteriorOptions make_joint_post_opts(const bool keep_grad_data, const bool add_cov_nugget) {
     gpflash::JointPosteriorOptions joint_post_opts;
-    joint_post_opts.keep_gradient_data = keep_gradient_data;
+    joint_post_opts.keep_grad_data = keep_grad_data;
     joint_post_opts.add_cov_nugget = add_cov_nugget;
     return joint_post_opts;
 }
@@ -161,7 +161,7 @@ double max_abs(const arma::mat& A_mat) { return arma::abs(A_mat).max(); }
 double calc_prior_var_scale(const gpflash::GpPosterior& posterior, const JointCase& test_case) {
     const gpflash::JointPosteriorEval nugget_eval = posterior.eval_joint_post(
             test_case.X_ndim_njoint_ngroup_cube,
-            make_joint_post_opts(/*keep_gradient_data=*/false, /*add_cov_nugget=*/true));
+            make_joint_post_opts(/*keep_grad_data=*/false, /*add_cov_nugget=*/true));
     return nugget_eval.result().cov_eta_vec.max() * (test_case.model_opts.cond_max - 1.0);
 }
 
@@ -199,18 +199,18 @@ double calc_grad_fd_rel_err(const gpflash::GpPosterior& posterior, const arma::c
     const arma::cube d_obj_d_x_post_cube = posterior.eval_joint_post(X_cube)
                                                    .calc_d_obj_d_x_post(d_obj_d_mean_mat, d_obj_d_cov_cube)
                                                    .d_obj_d_x_post_ndim_njoint_ngroup_cube;
-    const gpflash::JointPosteriorOptions no_gradient_opts =
-            make_joint_post_opts(/*keep_gradient_data=*/false, /*add_cov_nugget=*/true);
+    const gpflash::JointPosteriorOptions no_grad_opts =
+            make_joint_post_opts(/*keep_grad_data=*/false, /*add_cov_nugget=*/true);
     const double fd_step = calc_fd_step(posterior.kernel_id());
     arma::cube d_obj_d_x_post_fd_cube(arma::size(d_obj_d_x_post_cube));
     for (arma::uword i_elem = 0; i_elem < X_cube.n_elem; ++i_elem) {
         arma::cube X_step_cube = X_cube;
         X_step_cube(i_elem) += fd_step;
         const double obj_plus_val = calc_obj_val(
-                posterior.eval_joint_post(X_step_cube, no_gradient_opts).result(), d_obj_d_mean_mat, d_obj_d_cov_cube);
+                posterior.eval_joint_post(X_step_cube, no_grad_opts).result(), d_obj_d_mean_mat, d_obj_d_cov_cube);
         X_step_cube(i_elem) -= 2.0 * fd_step;
         const double obj_minus_val = calc_obj_val(
-                posterior.eval_joint_post(X_step_cube, no_gradient_opts).result(), d_obj_d_mean_mat, d_obj_d_cov_cube);
+                posterior.eval_joint_post(X_step_cube, no_grad_opts).result(), d_obj_d_mean_mat, d_obj_d_cov_cube);
         d_obj_d_x_post_fd_cube(i_elem) = (obj_plus_val - obj_minus_val) / (2.0 * fd_step);
     }
     return rel_err(d_obj_d_x_post_cube, d_obj_d_x_post_fd_cube);
@@ -248,7 +248,7 @@ bool test_cov_vs_dense(const char* name, const SymmetryKind symmetry_kind, const
     if (symmetry_kind == SymmetryKind::None) test_case.model_opts.mean_model_degree_vec = {0};
     const gpflash::GpPosterior posterior = make_case_posterior(test_case);
     const gpflash::JointPosteriorEval joint_post_eval = posterior.eval_joint_post(
-            test_case.X_ndim_njoint_ngroup_cube, make_joint_post_opts(/*keep_gradient_data=*/false, add_cov_nugget));
+            test_case.X_ndim_njoint_ngroup_cube, make_joint_post_opts(/*keep_grad_data=*/false, add_cov_nugget));
 
     // The nugget eval_mll reports, and Sigma = hp_sig2_k (K + kmat_eta diag(K)) + V, with (1 + kmat_eta) V for a
     // symmetry model, whose varying diagonal preconditions the noise with K.
@@ -312,7 +312,7 @@ bool test_matches_marginal(const char* name, const ModelCase& model_case) {
     const gpflash::GpPosterior posterior = make_case_posterior(test_case);
     const gpflash::JointPosteriorEval joint_post_eval = posterior.eval_joint_post(
             test_case.X_ndim_njoint_ngroup_cube,
-            make_joint_post_opts(/*keep_gradient_data=*/false, /*add_cov_nugget=*/false));
+            make_joint_post_opts(/*keep_grad_data=*/false, /*add_cov_nugget=*/false));
     const gpflash::PosteriorResult post_result = posterior.eval(to_points_mat(test_case.X_ndim_njoint_ngroup_cube));
 
     arma::vec diag_vec(kNjoint * kNgroup);
@@ -334,10 +334,10 @@ bool test_grad_reduces_to_eval_grads(const char* name, const ModelCase& model_ca
     const gpflash::GpPosterior posterior = make_case_posterior(test_case);
     const gpflash::JointPosteriorEval joint_post_eval = posterior.eval_joint_post(
             test_case.X_ndim_njoint_ngroup_cube,
-            make_joint_post_opts(/*keep_gradient_data=*/true, /*add_cov_nugget=*/false));
+            make_joint_post_opts(/*keep_grad_data=*/true, /*add_cov_nugget=*/false));
     gpflash::PosteriorOptions post_opts;
-    post_opts.return_mean_gradient = true;
-    post_opts.return_var_gradient = true;
+    post_opts.return_mean_grad = true;
+    post_opts.return_var_grad = true;
     const gpflash::PosteriorResult post_result =
             posterior.eval(to_points_mat(test_case.X_ndim_njoint_ngroup_cube), post_opts);
 
@@ -386,10 +386,10 @@ bool test_cov_nugget(const char* name, const ModelCase& model_case) {
     const gpflash::GpPosterior posterior = make_case_posterior(test_case);
     const gpflash::JointPosteriorEval with_eval = posterior.eval_joint_post(
             test_case.X_ndim_njoint_ngroup_cube,
-            make_joint_post_opts(/*keep_gradient_data=*/false, /*add_cov_nugget=*/true));
+            make_joint_post_opts(/*keep_grad_data=*/false, /*add_cov_nugget=*/true));
     const gpflash::JointPosteriorEval without_eval = posterior.eval_joint_post(
             test_case.X_ndim_njoint_ngroup_cube,
-            make_joint_post_opts(/*keep_gradient_data=*/false, /*add_cov_nugget=*/false));
+            make_joint_post_opts(/*keep_grad_data=*/false, /*add_cov_nugget=*/false));
     const gpflash::JointPosteriorResult& with_result = with_eval.result();
     const gpflash::JointPosteriorResult& without_result = without_eval.result();
 
@@ -521,8 +521,8 @@ bool test_refusals(const char* name) {
     const JointCase test_case = make_joint_case({KernelId::SqExp, SymmetryKind::None}, kNgroup, rng);
     const gpflash::GpPosterior posterior = make_case_posterior(test_case);
     const arma::cube& X_cube = test_case.X_ndim_njoint_ngroup_cube;
-    const gpflash::JointPosteriorEval no_gradient_eval = posterior.eval_joint_post(
-            X_cube, make_joint_post_opts(/*keep_gradient_data=*/false, /*add_cov_nugget=*/true));
+    const gpflash::JointPosteriorEval no_grad_eval =
+            posterior.eval_joint_post(X_cube, make_joint_post_opts(/*keep_grad_data=*/false, /*add_cov_nugget=*/true));
     const gpflash::JointPosteriorEval joint_post_eval = posterior.eval_joint_post(X_cube);
     arma::cube X_nan_cube = X_cube;
     X_nan_cube(0, 0, 0) = arma::datum::nan;
@@ -532,7 +532,7 @@ bool test_refusals(const char* name) {
     bool ok = gpflash_test::rejects([&] { posterior.eval_joint_post(arma::cube(kNdim, 0, kNgroup)); });
     ok &= gpflash_test::rejects([&] { posterior.eval_joint_post(arma::cube(X_cube.rows(0, 1))); });
     ok &= gpflash_test::rejects([&] { posterior.eval_joint_post(X_nan_cube); });
-    ok &= gpflash_test::rejects([&] { no_gradient_eval.calc_d_obj_d_x_post(g_mat, G_cube); });
+    ok &= gpflash_test::rejects([&] { no_grad_eval.calc_d_obj_d_x_post(g_mat, G_cube); });
     ok &= gpflash_test::rejects([&] { joint_post_eval.calc_d_obj_d_x_post(g_mat.t(), G_cube); });
     ok &= gpflash_test::rejects(
             [&] { joint_post_eval.calc_d_obj_d_x_post(g_mat, arma::cube(kNjoint, kNjoint, 1, arma::fill::ones)); });
@@ -612,20 +612,20 @@ bool test_shared_points_match_copies(
     const double cancel_ratio = std::max(1.0, prior_var_scale / post_var_vec.min());
 
     // Independently of the copies: central differences, each shared point moved in every group at once.
-    const gpflash::JointPosteriorOptions no_gradient_opts =
-            make_joint_post_opts(/*keep_gradient_data=*/false, /*add_cov_nugget=*/true);
+    const gpflash::JointPosteriorOptions no_grad_opts =
+            make_joint_post_opts(/*keep_grad_data=*/false, /*add_cov_nugget=*/true);
     const double fd_step = calc_fd_step(posterior.kernel_id());
     arma::mat d_obj_d_x_shared_fd_mat(kNdim, n_shared);
     for (arma::uword i_elem = 0; i_elem < X_shared_mat.n_elem; ++i_elem) {
         arma::mat X_step_mat = X_shared_mat;
         X_step_mat(i_elem) += fd_step;
         const double obj_plus_val = calc_obj_val(
-                posterior.eval_joint_post(X_step_mat, X_cube, no_gradient_opts).result(),
+                posterior.eval_joint_post(X_step_mat, X_cube, no_grad_opts).result(),
                 d_obj_d_mean_mat,
                 d_obj_d_cov_cube);
         X_step_mat(i_elem) -= 2.0 * fd_step;
         const double obj_minus_val = calc_obj_val(
-                posterior.eval_joint_post(X_step_mat, X_cube, no_gradient_opts).result(),
+                posterior.eval_joint_post(X_step_mat, X_cube, no_grad_opts).result(),
                 d_obj_d_mean_mat,
                 d_obj_d_cov_cube);
         d_obj_d_x_shared_fd_mat(i_elem) = (obj_plus_val - obj_minus_val) / (2.0 * fd_step);
@@ -667,7 +667,7 @@ bool test_blocks_match_full(
     arma::cube d_obj_d_cov_cube(n_group_point, n_group_point, n_group);
     for (double& g_val : d_obj_d_cov_cube) g_val = draw_normal(rng);
 
-    const gpflash::JointPosteriorOptions full_opts = make_joint_post_opts(/*keep_gradient_data=*/true, add_cov_nugget);
+    const gpflash::JointPosteriorOptions full_opts = make_joint_post_opts(/*keep_grad_data=*/true, add_cov_nugget);
     gpflash::JointPosteriorOptions block_opts = full_opts;
     block_opts.return_cov_blocks = true;
     const gpflash::JointPosteriorEval full_eval = posterior.eval_joint_post(X_shared_mat, X_cube, full_opts);

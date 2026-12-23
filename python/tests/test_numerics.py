@@ -79,7 +79,7 @@ def test_mll_matches_reference(problem, sig2_f_val, rel_tol):
 
 def test_mll_gradient_matches_finite_difference(problem):
     train_data, hp_val_struct, model_opts = problem
-    mll_result = gpflash.eval_mll(train_data, hp_val_struct, model_opts, return_mll_gradient=True)
+    mll_result = gpflash.eval_mll(train_data, hp_val_struct, model_opts, return_mll_grad=True)
     mll_hp_grad_struct = mll_result.mll_hp_grad_struct
     step = 1e-6
     for i_dim in range(N_DIM):
@@ -245,8 +245,8 @@ def test_posterior_gradient_matches_finite_difference(problem):
     train_data, hp_val_struct, model_opts = problem
     posterior = gpflash.make_posterior(train_data, hp_val_struct, model_opts)
     post_opts = gpflash.PosteriorOptions()
-    post_opts.return_mean_gradient = True
-    post_opts.return_var_gradient = True
+    post_opts.return_mean_grad = True
+    post_opts.return_var_grad = True
     x_post_vec = np.array([0.3, 0.8])
     posterior_result = posterior.eval(x_post_vec, post_opts)
     step = 1e-6

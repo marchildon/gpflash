@@ -23,23 +23,29 @@ this file or plain English; do not coin one.
 
 - `f` is the target function, the function a model is fitted to. Write "target function" in full: a bare "target" can
   be a CMake or hardware target.
-- `f_val` is its value (`f_val_train_vec`), `f_grad` its gradient, `n_dim` derivatives (`f_grad_train_ndim_ntrain_mat`),
-  and `f_data` its evaluations, everything observed: the values alone, or the values and gradients together. A name
-  that must hold with or without gradient data says `f_data` (`f_data_train_vec`); one that means the values alone says
-  `f_val`. In prose: the values, gradients and evaluations of the target function, with "gradient data" short for the
-  second.
+- `f_val` is its value (`f_val_train_vec`), `f_grad` its gradient, or the part of it that is given
+  (`f_grad_train_ndimwder_ntrainwder_mat`), and `f_data` its evaluations, everything observed: the values alone, or the
+  values and gradients together. A name that must hold with or without gradient data says `f_data` (`f_data_train_vec`);
+  one that means the values alone says `f_val`. In prose: the values, gradients and evaluations of the target function,
+  with "gradient data" short for the second.
 - A model fitted to the gradients of the target function is gradient-enhanced in prose and `has_f_grad` in code.
   `with_f_grad` marks a function that exists only for such a model, before any trailing `_inplace`, `_vec`, `_mat` or
   `_batch`: `calc_kmat_point_column_with_f_grad_inplace`.
 - The objective is what the optimizer minimizes: the negative MLL, or with priors, the negative of the MLL plus the log
   prior.
+- A gradient is the whole vector, `grad`, and a derivative is one entry of it, `der`: `sig2_f_grad` is the noise on the
+  gradient data, `f_der_row_sum` a sum over rows that hold one derivative each. A name uses these short forms, and prose
+  spells the words out.
+- `w_der` marks the points or inputs that have derivatives, which come first: `n_train_w_der`, `n_dim_w_der`, and
+  `ndimwder` and `ntrainwder` in a shape. A point without them is `val_only`.
 - Name every gradient that is not the target function's: the MLL gradient (with respect to the hyperparameters), the
   posterior gradient (the query points) or the objective's gradient (the optimizer's search variables).
 - `train` marks training points and what is observed there, `post` posterior query points and outputs:
   `X_ndim_ntrain_mat`, `mean_post_vec`.
 - `n_row` counts the rows of `Sigma`, of `f_data_train_vec` and of the mean model basis: `n_train` for a gradient-free
-  model and `n_train (n_dim + 1)` for a gradient-enhanced one, where each point's value row is followed by its gradient
-  rows. A row is a value row or a gradient row in prose, and `f_val_row` or `f_grad_row` in a name: `f_val_row_sum`.
+  model and `n_train + n_train_w_der n_dim_w_der` for a gradient-enhanced one, where each point's value row is followed
+  by its derivative rows, if any. A row is a value row or a derivative row in prose, and `f_val_row` or `f_der_row` in a
+  name: `f_val_row_sum`.
 - `var` is a variance computed from the model or the data: `var_post_vec`, `noise_var_vec`. A sigma squared in the model
   equation is `sig2_` instead (below).
 - Bare `data` is the training data (`train_data`), or what a cache file holds (`has_variance_data`).
@@ -102,18 +108,21 @@ points, `n_group_point` of them, `ngrouppoint`.
 
 In a gradient-enhanced model:
 
-- `blk` is the `(n_dim + 1)` square block of one pair of points: `K_blk`, `adjoint_blk_ptr`. A block's parts are named
-  row kind, then column kind: `adjoint_val_grad_vec` is the value row's gradient columns.
+- `blk` is the `(n_dim_w_der + 1)` square block of one pair of points: `K_blk`, `adjoint_blk_ptr`. A block's parts are
+  named row kind, then column kind: `adjoint_val_grad_vec` is the value row's derivative columns.
 - An adjoint is the matrix contracted with a derivative of `K` or `Sigma`: `Psi`, or the nugget term's sign row. `A` is
   `Psi` with `c^(rdot)` folded in.
-- `gamma_sq_r_vec` is `hp_gamma_vec .* hp_gamma_vec .* r_vec`, for `r_vec` the separation of two points, and
-  `d_kern_d_r_vec` and `d2_kern_d_r_d_r_mat` are the kernel's first and second derivatives in `r_vec`.
+- `r_vec` is the separation of two points, and `d_kern_d_r_vec` and `d2_kern_d_r_d_r_mat` are the kernel's first and
+  second derivatives in it.
+- `hr_vec`, read "h of r", holds the paper's chain-rule factors `h^(r,l)`: `d(k)/d(r_l) = c^(rdot) hr_l`
+  (`KernelBase.hpp`). `d_hr_d_r_vec` is its derivative in `r_vec`. `Hr` is the matrix `H^(r)` with one such row per
+  training point, as in `q_Hr_prod`, `q^T H^(r)`.
 
 ## Index letters in comments
 
 - `i` and `j` index training points, `a` and `b` the points of a kernel's pair sums, `p` query points.
 - `d` indexes a dimension, as a subscript or in a sum: `hp_gamma_d`, `x_id`, `sum_d`. On its own, `d` is the derivative
-  operator: write `hp_gamma_d` or the gradient row of dimension `i_dim`, not "entry d".
+  operator: write `hp_gamma_d` or the derivative row of dimension `i_dim`, not "entry d".
 - A chain rule built on `h^(r,l)` or `h^(gamma,l)` uses `l` and `m`, as the paper does, and `l` also indexes a
   hyperparameter block. `m` is not a count, except in LAPACK's signatures.
 
@@ -131,6 +140,7 @@ A name spells a word out unless it is listed here.
 | `corr` | correlation (the scaled matrix `Sigma_corr`) |
 | `cov` | covariance |
 | `det` | determinant (`ln_det_sigma`) |
+| `der` | derivative |
 | `diag` | diagonal |
 | `diff` | difference |
 | `dim` | dimension |
@@ -170,6 +180,7 @@ A name spells a word out unless it is listed here.
 | `tol` | tolerance |
 | `val` | value |
 | `var` | variance |
+| `w` | with, in `w_der` alone |
 
 ## Symbols from the paper
 

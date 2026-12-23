@@ -15,13 +15,13 @@
 
 #include "gpflash/assembly/KernelMatrix.hpp"                // the fills of K
 #include "gpflash/assembly/SigmaMatrix.hpp"                 // calc_kern_diag_noise_vec
-#include "gpflash/assembly/SymmetryMatrix.hpp"              // fill_symmetry_kmat_lower_tri, calc_packed_lower_n_elem
+#include "gpflash/assembly/SymmetryMatrix.hpp"              // the symmetry fills, calc_mirror_factor_n_elem
 #include "gpflash/core/Errors.hpp"                          // the field checks below compose
 #include "gpflash/core/Platform.hpp"                        // GPFLASH_CHECK
 #include "gpflash/inputs/EigMaxUbMethod.hpp"                // EigMaxUbMethod
 #include "gpflash/inputs/HpVal.hpp"                         // calc_hp_kern_extra_ptr
+#include "gpflash/inputs/KernMatRowLayout.hpp"              // KernMatRowLayout
 #include "gpflash/inputs/SymmetrySpec.hpp"                  // SymmetrySpec
-#include "gpflash/inputs/TrainingData.hpp"                  // calc_n_row
 #include "gpflash/kernels/KernelBase.hpp"                   // the kernel contract
 #include "gpflash/linear_algebra/InnerProducts.hpp"         // fill_inner_prod_self_lower_tri
 #include "gpflash/preconditioning/ConditionedCholesky.hpp"  // build_eta_terms
@@ -32,10 +32,7 @@ namespace detail {
 
 // Everything assembly produces, returned by value rather than through out-params.
 struct KernelAssembly {
-    // The points, and whether the model is gradient-enhanced, which gives each point n_dim + 1 rows of the buffer.
-    int n_train = 0;
-    int n_dim = 0;
-    bool has_f_grad = false;
+    KernMatRowLayout kern_mat_row_layout;  // the rows of the buffer
 
     // The one n_row by n_row buffer: K_corr on return, then overwritten in place by the later stages, which
     // differ by path. No _lower suffix: both triangles are live. Those stages write below the diagonal, while the
@@ -51,26 +48,28 @@ struct KernelAssembly {
     arma::mat Ydot_nfeature_ntrain_mat;
     arma::vec ydot_train_sq_norm_vec;
 
-    // The mirrored term's c^(rdot), packed over the lower triangle with the diagonal, the base term's having
-    // taken the buffer's strict upper. Empty without symmetry, or without an MLL gradient to read it.
-    arma::vec kern_common_rdot_mirror_packed_vec;
+    // The mirrored term's factors, since the base term's fill the buffer's strict upper: c^(rdot), packed over the
+    // lower triangle with the diagonal, then a gradient-enhanced model's c^(rdot2) and c^(rdot3) (SymmetryMatrix.hpp).
+    // Empty without symmetry, or without an MLL gradient to read them.
+    arma::vec kern_common_mirror_packed_vec;
 };
 
 // Postcondition. Buffer_mat's contents are not scanned: without the MLL gradient its strict upper is never written.
 inline void check_kernel_assembly(const KernelAssembly& kern_assembly, const char* caller) {
     check_mat_not_empty(kern_assembly.Buffer_mat, "KernelAssembly::Buffer_mat", caller);
     check_mat_is_square(kern_assembly.Buffer_mat, "KernelAssembly::Buffer_mat", caller);
-    check_positive_count(kern_assembly.n_train, "KernelAssembly::n_train", caller);
-    check_positive_count(kern_assembly.n_dim, "KernelAssembly::n_dim", caller);
+    const KernMatRowLayout& kern_mat_row_layout = kern_assembly.kern_mat_row_layout;
+    check_positive_count(kern_mat_row_layout.n_train, "KernelAssembly::kern_mat_row_layout.n_train", caller);
+    check_positive_count(kern_mat_row_layout.n_dim, "KernelAssembly::kern_mat_row_layout.n_dim", caller);
     check_mat_n_rows(
             kern_assembly.Buffer_mat,
-            static_cast<arma::uword>(calc_n_row(kern_assembly.n_train, kern_assembly.n_dim, kern_assembly.has_f_grad)),
+            static_cast<arma::uword>(kern_mat_row_layout.n_row()),
             "KernelAssembly::Buffer_mat",
             caller,
-            "One row per point, or n_dim + 1 in a gradient-enhanced model.");
+            "One row per point, and one more per derivative in a gradient-enhanced model.");
 
     // The arrays below hold one entry per training point, not per row.
-    const arma::uword n_train = static_cast<arma::uword>(kern_assembly.n_train);
+    const arma::uword n_train = static_cast<arma::uword>(kern_mat_row_layout.n_train);
 
     // One column per training point, or the MLL gradient's map derivative reads past the points it was built from.
     // Y is empty where the kernel runs no map, or where no MLL gradient follows.
@@ -83,23 +82,21 @@ inline void check_kernel_assembly(const KernelAssembly& kern_assembly, const cha
     // One norm per training point.
     check_vec_len(kern_assembly.ydot_train_sq_norm_vec, n_train, "KernelAssembly::ydot_train_sq_norm_vec", caller);
 
-    // Empty without symmetry, or without an MLL gradient to read it; present, it spans the lower triangle exactly.
-    if (!kern_assembly.kern_common_rdot_mirror_packed_vec.is_empty())
+    // Empty without symmetry, or without an MLL gradient to read it; present, it holds what the layout asks for.
+    if (!kern_assembly.kern_common_mirror_packed_vec.is_empty())
         check_vec_len(
-                kern_assembly.kern_common_rdot_mirror_packed_vec,
-                static_cast<arma::uword>(calc_packed_lower_n_elem(static_cast<int>(n_train))),
-                "KernelAssembly::kern_common_rdot_mirror_packed_vec",
+                kern_assembly.kern_common_mirror_packed_vec,
+                static_cast<arma::uword>(calc_mirror_factor_n_elem(kern_mat_row_layout)),
+                "KernelAssembly::kern_common_mirror_packed_vec",
                 caller);
     check_all_finite_vals(
-            kern_assembly.kern_common_rdot_mirror_packed_vec,
-            "KernelAssembly::kern_common_rdot_mirror_packed_vec",
-            caller);
+            kern_assembly.kern_common_mirror_packed_vec, "KernelAssembly::kern_common_mirror_packed_vec", caller);
 
     check_eta_terms(kern_assembly.kmat_eta_terms, caller);
 }
 
 // Whether K has a unit diagonal: a symmetry sum varies it whatever the base kernel's own diagonal is, and so do
-// gradient rows, at f_grad_diag_scale gamma_d^2.
+// derivative rows (KernelBase.hpp).
 inline bool is_model_kern_diag_unity(
         const kernel::KernelBase& kern_fun, const SymmetrySpec& symmetry_spec, const bool has_f_grad) {
     return kern_fun.is_kern_diag_unity() && !symmetry_spec.is_on() && !has_f_grad;
@@ -118,7 +115,7 @@ inline arma::vec calc_model_kern_diag_noise_vec(
 }
 
 // Builds K_corr, K plus any kern_diag_noise_vec on its diagonal and scaled to a unit diagonal where needed, and the
-// nugget's terms on it. has_f_grad adds each point's gradient rows, so K_corr is (n_row, n_row). eval_grad keeps what
+// nugget's terms on it. K_corr is (n_row, n_row), its rows as kern_mat_row_layout gives them. eval_grad keeps what
 // only the MLL gradient reads. n_post_cond_obs_max widens the nugget's bound by that many rows; a fit passes 0.
 // buffer_ptr, if set, holds at least n_row^2 doubles that Buffer_mat uses instead of allocating: a posterior's reserved
 // factor buffer, or the buffer a fit's evaluations share.
@@ -132,16 +129,14 @@ inline KernelAssembly build_kern_assembly(
         const double cond_max,
         const EigMaxUbMethod kmat_eig_max_ub_method,
         const int n_post_cond_obs_max,
-        const bool has_f_grad,
+        const KernMatRowLayout& kern_mat_row_layout,
         const bool eval_grad,
         const arma::vec& kern_diag_noise_vec,
         double* const buffer_ptr = nullptr) {
     KernelAssembly kern_assembly;
-    kern_assembly.n_train = static_cast<int>(X_ndim_ntrain_mat.n_cols);
-    kern_assembly.n_dim = static_cast<int>(X_ndim_ntrain_mat.n_rows);
-    kern_assembly.has_f_grad = has_f_grad;
-    const arma::uword n_row =
-            static_cast<arma::uword>(calc_n_row(kern_assembly.n_train, kern_assembly.n_dim, has_f_grad));
+    kern_assembly.kern_mat_row_layout = kern_mat_row_layout;
+    const bool has_f_grad = kern_mat_row_layout.has_f_grad();
+    const arma::uword n_row = static_cast<arma::uword>(kern_mat_row_layout.n_row());
     // Strict, so no fill below can reallocate it away from the caller's memory. Current Armadillo moves the view
     // itself; an older release may copy it here, so Buffer_mat is then a buffer of its own and a caller relying on the
     // view (build_posterior_precompute) checks for that.
@@ -156,25 +151,53 @@ inline KernelAssembly build_kern_assembly(
             kern_fun.calc_scaled_feature_points_mat(X_ndim_ntrain_mat, x_center_vec, hp_gamma_vec, hp_kern_extra_vec);
 
     const double* hp_kern_extra_ptr = calc_hp_kern_extra_ptr(hp_kern_extra_vec);
-    if (symmetry_spec.is_on()) {
+    // The mirrored term's factors, which only the MLL gradient reads.
+    arma::vec* kern_common_mirror_packed_vec_out = eval_grad ? &kern_assembly.kern_common_mirror_packed_vec : nullptr;
+    if (has_f_grad) {
+        // The fill takes differences and forms no norms, and the assembly's check requires them.
+        kern_assembly.ydot_train_sq_norm_vec = arma::sum(arma::square(kern_assembly.Ydot_nfeature_ntrain_mat), 0).t();
+        kern_assembly.Buffer_mat.set_size(n_row, n_row);
+        fill_kmat_with_f_grad_lower_tri(
+                kern_fun,
+                kern_mat_row_layout,
+                kern_assembly.Ydot_nfeature_ntrain_mat,
+                hp_gamma_vec,
+                hp_kern_extra_ptr,
+                /*store_hp_grad_factors=*/eval_grad,
+                kern_assembly.Buffer_mat);
+        if (symmetry_spec.is_on()) {
+            // A fit can reach a hp_gamma at which a point is this near the plane. The gradient-free fill has its own
+            // check, in calc_gram_preserved_to_kmat_inplace.
+            const arma::sword i_on_plane = find_point_on_mirror_plane(
+                    kern_fun,
+                    kern_assembly.Ydot_nfeature_ntrain_mat,
+                    kern_assembly.ydot_train_sq_norm_vec,
+                    symmetry_spec,
+                    kern_mat_row_layout,
+                    hp_kern_extra_ptr);
+            if (i_on_plane >= 0)
+                throw ErrorNumericalFailure(
+                        "gpflash::detail::build_kern_assembly: training point " + std::to_string(i_on_plane)
+                        + " is within rounding of the mirror plane of a symmetry model at this hp_gamma, so the "
+                          "variance of its value or of a derivative rounds to zero.");
+            add_symmetry_kmat_with_f_grad_lower_tri(
+                    kern_fun,
+                    kern_mat_row_layout,
+                    kern_assembly.Ydot_nfeature_ntrain_mat,
+                    hp_gamma_vec,
+                    symmetry_spec,
+                    hp_kern_extra_ptr,
+                    kern_common_mirror_packed_vec_out,
+                    kern_assembly.Buffer_mat);
+        }
+    } else if (symmetry_spec.is_on()) {
         fill_symmetry_kmat_lower_tri(
                 kern_fun,
                 kern_assembly.Ydot_nfeature_ntrain_mat,
                 symmetry_spec,
                 hp_kern_extra_ptr,
                 kern_assembly.ydot_train_sq_norm_vec,
-                eval_grad ? &kern_assembly.kern_common_rdot_mirror_packed_vec : nullptr,
-                kern_assembly.Buffer_mat);
-    } else if (has_f_grad) {
-        // The fill takes differences and forms no norms, and the assembly's check requires them.
-        kern_assembly.ydot_train_sq_norm_vec = arma::sum(arma::square(kern_assembly.Ydot_nfeature_ntrain_mat), 0).t();
-        kern_assembly.Buffer_mat.set_size(n_row, n_row);
-        fill_kmat_with_f_grad_lower_tri(
-                kern_fun,
-                kern_assembly.Ydot_nfeature_ntrain_mat,
-                hp_gamma_vec,
-                hp_kern_extra_ptr,
-                /*store_hp_grad_factors=*/eval_grad,
+                kern_common_mirror_packed_vec_out,
                 kern_assembly.Buffer_mat);
     } else {
         // The norms are copied off the Gram diagonal before K's own diagonal replaces it, so a later query's k_*

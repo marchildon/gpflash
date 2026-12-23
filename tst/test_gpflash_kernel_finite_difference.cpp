@@ -5,7 +5,7 @@
 //   2) coincident_points                 duplicate points give kern_val = 1 and no NaN, and a negative polarized
 //                                        distance clamps to zero
 //   3) kern_common_rdot_is_derivative    the shared factor is 2 d(kern_val)/d(rdot_sq_norm)
-//   4) hp_gamma_grad_vs_fd               add_hp_gradient_contribution is d(sum k)/d(hp_gamma_l)
+//   4) hp_gamma_grad_vs_fd               add_hp_grad_contribution is d(sum k)/d(hp_gamma_l)
 //   5) rat_quad_shape_grad_vs_fd         the extra-hyperparameter gradient is d(sum k)/d(hp_rho)
 //
 // Each finite-difference regime needs its own step size and tolerance; GpFlashTestSupport.hpp holds those.
@@ -142,7 +142,7 @@ bool test_coincident_points(
 // Asserts kern_common_rdot == 2 d(kern_val)/d(rdot_sq_norm) for a stationary kernel.
 //
 // The 2 is a chain rule the MLL gradient path splits in half. rdot_sq_norm = sum_l (hp_gamma_l r_l)^2, so
-// d(rdot_sq_norm)/d(hp_gamma_l) = 2 hp_gamma_l r_l^2. add_hp_gradient_contribution multiplies by
+// d(rdot_sq_norm)/d(hp_gamma_l) = 2 hp_gamma_l r_l^2. add_hp_grad_contribution multiplies by
 // hp_gamma_l r_l^2 with no 2, which leaves kern_common_rdot to carry it. Lose the 2 and the
 // MLL's hp_gamma gradient comes out halved.
 //
@@ -191,7 +191,7 @@ bool test_kern_common_rdot_is_derivative(
     return report(name, worst < kTolFd, detail);
 }
 
-// Asserts add_hp_gradient_contribution accumulates d(sum_{i>j} kern_ij)/d(hp_gamma_l).
+// Asserts add_hp_grad_contribution accumulates d(sum_{i>j} kern_ij)/d(hp_gamma_l).
 //
 // The weights fed in are kern_common_rdot, exactly as the training pipeline supplies them, so this covers the
 // two halves together: the kernel's derivative factor and the per-dimension term the base class applies to it.
@@ -229,7 +229,7 @@ bool test_hp_gamma_grad_vs_fd(
             X_ndim_ntrain_mat,
             hp_gamma_vec,
             hp_kern_extra_vec,
-            /*has_f_grad=*/false);
+            gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false));
     arma::vec d_sum_d_hp_gamma_vec(n_dim, arma::fill::zeros);
 
     const arma::mat Ydot_nfeature_ntrain_mat = X_ndim_ntrain_mat.each_col() % hp_gamma_vec;
@@ -244,7 +244,7 @@ bool test_hp_gamma_grad_vs_fd(
             kern_fun.calc_kern_val_and_common_rdot_inplace(&kern_val, 1, hp_kern_extra_ptr, &kern_common_rdot);
             A_vec[i_below] = kern_common_rdot;
         }
-        kern_fun.add_hp_gradient_contribution(
+        kern_fun.add_hp_grad_contribution(
                 hp_grad_inputs,
                 i_col,
                 i_col + 1,
@@ -270,7 +270,7 @@ bool test_hp_gamma_grad_vs_fd(
     return report(name, worst < kTolFd, detail);
 }
 
-// Asserts RatQuad::add_hp_kern_extra_gradient_contribution accumulates d(sum_{i>j} kern_ij)/d(hp_rho).
+// Asserts RatQuad::add_hp_kern_extra_grad_contribution accumulates d(sum_{i>j} kern_ij)/d(hp_rho).
 //
 // Run twice from main, once at a normal hp_rho and once near zero. Near zero is the hard case: the kernel's
 // leading coefficient grows without bound, so the finite difference is worst conditioned there.
@@ -287,7 +287,7 @@ bool test_rat_quad_shape_grad_vs_fd(const char* name, const double hp_rho, const
             X_ndim_ntrain_mat,
             hp_gamma_vec,
             hp_kern_extra_vec,
-            /*has_f_grad=*/false);
+            gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false));
 
     const auto kern_sum = [&](const double rho) {
         double total = 0.0;
@@ -313,7 +313,7 @@ bool test_rat_quad_shape_grad_vs_fd(const char* name, const double hp_rho, const
             rat_quad.calc_kern_val_and_common_rdot_inplace(&kern_val, 1, &hp_rho, &kern_common_rdot);
             A_vec[i_below] = kern_common_rdot;  // A_ij with Psi_ij set to 1
         }
-        rat_quad.add_hp_kern_extra_gradient_contribution(
+        rat_quad.add_hp_kern_extra_grad_contribution(
                 hp_grad_inputs, i_col, i_col + 1, i_col + 1 + n_below, A_vec.data(), &grad_analytic);
     }
 

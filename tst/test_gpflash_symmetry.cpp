@@ -708,8 +708,8 @@ bool test_posterior_grad_vs_fd(
     const auto posterior = gpflash::make_posterior(train_data, hp_val_struct, model_opts);
 
     gpflash::PosteriorOptions grad_opts;
-    grad_opts.return_mean_gradient = true;
-    grad_opts.return_var_gradient = true;
+    grad_opts.return_mean_grad = true;
+    grad_opts.return_var_grad = true;
     const auto batch_result = posterior.eval(X_ndim_npost_mat, grad_opts);
 
     gpflash::PosteriorOptions val_opts;
@@ -817,7 +817,12 @@ bool test_rejects_unsupported_base_kernel(const char* name) {
     const auto check_applies = [&](const gpflash::kernel::KernelId kernel_id) {
         const gpflash::kernel::KernelBase& kern_fun = gpflash::kernel::kernel_by_id(kernel_id);
         gpflash::detail::check_symmetry_applies(
-                symmetry_spec, X_ndim_ntrain_mat, kern_fun.is_symmetrizable(), kern_fun.kernel_name(), "test");
+                symmetry_spec,
+                X_ndim_ntrain_mat,
+                gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false),
+                kern_fun.is_symmetrizable(),
+                kern_fun.kernel_name(),
+                "test");
     };
     bool accepts_stationary = true;
     std::string refused_kernel_name = "none";  // the first one refused
@@ -835,7 +840,12 @@ bool test_rejects_unsupported_base_kernel(const char* name) {
     wrong_len_spec.mirror_sign_vec = arma::vec{1.0, -1.0, -1.0};
     const bool rejects_wrong_len = gpflash_test::rejects([&] {
         gpflash::detail::check_symmetry_applies(
-                wrong_len_spec, X_ndim_ntrain_mat, /*is_symmetrizable=*/true, "sq_exp", "test");
+                wrong_len_spec,
+                X_ndim_ntrain_mat,
+                gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false),
+                /*is_symmetrizable=*/true,
+                "sq_exp",
+                "test");
     });
 
     // The fit evaluates its objective unchecked, so it must run the same checks before searching.
@@ -896,7 +906,12 @@ bool test_rejects_training_point_on_mirror_plane(const char* name) {
     const auto check_applies = [](const gpflash::SymmetrySpec& symmetry_spec,
                                   const arma::mat& X_moved_ndim_ntrain_mat) {
         gpflash::detail::check_symmetry_applies(
-                symmetry_spec, X_moved_ndim_ntrain_mat, /*is_symmetrizable=*/true, "sq_exp", "test");
+                symmetry_spec,
+                X_moved_ndim_ntrain_mat,
+                gpflash::detail::make_kern_mat_row_layout(X_moved_ndim_ntrain_mat, /*has_f_grad=*/false),
+                /*is_symmetrizable=*/true,
+                "sq_exp",
+                "test");
     };
 
     // The data screen refuses only a point exactly on the plane, which no hyperparameter moves off it.

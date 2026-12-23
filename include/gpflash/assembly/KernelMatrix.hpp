@@ -84,6 +84,7 @@ inline arma::mat calc_gram_mat_lower(const arma::mat& Ydot_nfeature_ntrain_mat) 
 // K_mat_lower strict upper memory: IN: unread, OUT: the factors where stored, otherwise unwritten
 inline void fill_kmat_with_f_grad_lower_tri(
         const kernel::KernelBase& kern_fun,
+        const KernMatRowLayout& kern_mat_row_layout,
         const arma::mat& Ydot_nfeature_ntrain_mat,
         const arma::vec& hp_gamma_vec,
         const double* hp_kern_extra_ptr,
@@ -91,8 +92,8 @@ inline void fill_kmat_with_f_grad_lower_tri(
         arma::mat& K_mat_lower) {
     const int n_train = static_cast<int>(Ydot_nfeature_ntrain_mat.n_cols);
     const int n_row = static_cast<int>(K_mat_lower.n_rows);
-    const int n_feature = static_cast<int>(Ydot_nfeature_ntrain_mat.n_rows);
-    const std::ptrdiff_t n_scratch = static_cast<std::ptrdiff_t>(n_train) * (n_feature + 3);  // the kernel's contract
+    const std::ptrdiff_t n_scratch =
+            static_cast<std::ptrdiff_t>(n_train) * (kern_mat_row_layout.n_dim_w_der + 3);  // the kernel's contract
     const arma::mat Ydot_ntrain_nfeature_mat = Ydot_nfeature_ntrain_mat.t();
 
     const int n_thread = (n_row >= PERF_OMP_MIN_N_POINT) ? GPFLASH_OMP_MAX_THREADS() : 1;
@@ -104,6 +105,7 @@ inline void fill_kmat_with_f_grad_lower_tri(
         dynamic, gpflash::PERF_OMP_POINT_COL_CHUNK) if (n_row >= gpflash::PERF_OMP_MIN_N_POINT) num_threads(n_thread)
     for (int i_col = 0; i_col < n_train; ++i_col)
         kern_fun.calc_kmat_point_column_with_f_grad_inplace(
+                kern_mat_row_layout,
                 Ydot_ntrain_nfeature_mat,
                 hp_gamma_vec,
                 i_col,

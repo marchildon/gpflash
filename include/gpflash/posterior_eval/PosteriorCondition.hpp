@@ -2,7 +2,7 @@
  * PosteriorCondition.hpp -- condition a posterior on more observations at its hyperparameters by extending its
  * Cholesky factor.
  *
- * For m observations at X_new with values f_new and noise variances v_new, and the posterior's n_row training rows,
+ * For m observations at X_new with values f_new and noise variances v_new, and the posterior's n_row rows,
  *
  *     Sigma_nm = sigma_k^2 K(X_train, X_new)
  *     Sigma_mm = sigma_k^2 K(X_new, X_new) + D,   D_i = eta (sigma_k^2 k(x_i, x_i) + [P] v_i) + v_i
@@ -18,8 +18,11 @@
  *
  * Up to PosteriorBuildOptions::n_post_cond_obs_max observations since the build, the nugget keeps kappa <= cond_max
  * when the noise is preconditioned with K ([P]) or each observation has the training's one noise variance; otherwise,
- * or past that count, the factor is still exact but kappa is not bounded. Gradient-enhanced posteriors and observations
- * with gradients are refused.
+ * or past that count, the factor is still exact but kappa is not bounded.
+ *
+ * An observation is a value alone, also on a gradient-enhanced posterior: its row comes after every row of Sigma, as a
+ * point without derivatives (KernMatRowLayout.hpp), and Sigma_nm covers the derivative rows. Observations with
+ * derivatives, which would have to come before those points, are refused.
  */
 #pragma once
 
@@ -29,13 +32,14 @@
 #include <utility>  // std::move
 
 #include "gpflash/core/Errors.hpp"                          // ErrorInvalidInput, the checks
+#include "gpflash/core/Platform.hpp"                        // ScopedThreadLimit
 #include "gpflash/inputs/HpVal.hpp"                         // calc_hp_kern_extra_ptr
-#include "gpflash/inputs/TrainingData.hpp"                  // TrainingData, check_noise_var_fields, has_f_grad_train
+#include "gpflash/inputs/TrainingData.hpp"                  // TrainingData and its checks, has_f_grad_train
 #include "gpflash/kernels/KernelBase.hpp"                   // kernel::KernelBase
 #include "gpflash/linear_algebra/Cholesky.hpp"              // factorize_chol_inplace, the dense solves on C
 #include "gpflash/linear_algebra/ReservedCholFactor.hpp"    // ReservedCholFactor and its solves
 #include "gpflash/posterior_cache/PosteriorModelInfo.hpp"   // PosteriorModelInfo
-#include "gpflash/posterior_cache/PosteriorPrecompute.hpp"  // PosteriorPrecompute, fill_derived_fields
+#include "gpflash/posterior_cache/PosteriorPrecompute.hpp"  // PosteriorPrecompute, build_mean_post_operands
 #include "gpflash/posterior_eval/PosteriorEval.hpp"         // calc_kern_diag_post_val_vec, calc_scaled_post_points_mat
 #include "gpflash/posterior_eval/PosteriorQuery.hpp"        // check_post_points, the cross-covariances
 
@@ -93,6 +97,7 @@ inline void check_obs_off_mirror_plane(
             Ydot_nfeature_nobs_mat,
             ydot_obs_sq_norm_vec,
             post_precompute.symmetry_spec,
+            make_kern_mat_row_layout(X_ndim_nobs_mat, /*has_f_grad=*/false),
             calc_hp_kern_extra_ptr(post_precompute.hp_kern_extra_vec));
     if (i_obs >= 0)
         throw ErrorInvalidInput(
@@ -101,8 +106,7 @@ inline void check_obs_off_mirror_plane(
                   "observation.");
 }
 
-// D from the observations' points, for a caller that conditions the joint posterior itself. Value rows only, so a
-// gradient-enhanced posterior is refused.
+// D from the observations' points, for a caller that conditions the joint posterior itself.
 inline arma::vec calc_obs_nugget_noise_vec(
         const kernel::KernelBase& kern_fun,
         const PosteriorPrecompute& post_precompute,
@@ -110,11 +114,6 @@ inline arma::vec calc_obs_nugget_noise_vec(
         const arma::mat& X_ndim_nobs_mat,
         const arma::vec& noise_var_vec) {
     const char* caller = "GpPosterior::calc_obs_nugget_noise_vec";
-    if (post_precompute.has_f_grad)
-        throw ErrorInvalidInput(
-                error_prefix(caller, "the posterior")
-                + " is gradient-enhanced, whose observations carry gradient rows this does not cover; conditioning a "
-                  "gradient-enhanced posterior is not supported.");
     check_kmat_eta_recorded(post_precompute, post_model_info, caller);
     check_post_points(X_ndim_nobs_mat, post_precompute, /*check_finite=*/true, "X_ndim_nobs_mat", caller);
     check_vec_len(noise_var_vec, X_ndim_nobs_mat.n_cols, "noise_var_vec", caller);
@@ -138,17 +137,14 @@ inline arma::vec check_conditioning_inputs(
         const cache::PosteriorModelInfo& post_model_info,
         const TrainingData& obs_data,
         const char* caller) {
-    if (post_precompute.has_f_grad)
-        throw ErrorInvalidInput(
-                error_prefix(caller, "the posterior")
-                + " is gradient-enhanced, whose conditioning is not supported yet; build it again from the enlarged "
-                  "data.");
     check_has_variance_data(post_precompute, caller, "Build it again, or load a file saved with its variance data.");
     check_kmat_eta_recorded(post_precompute, post_model_info, caller);
     if (has_f_grad_train(obs_data))
         throw ErrorInvalidInput(
-                error_prefix(caller, "obs_data.f_grad_train_ndim_ntrain_mat")
-                + " is set, but a gradient-free posterior takes no gradient observations.");
+                error_prefix(caller, "obs_data.f_grad_train_ndimwder_ntrainwder_mat")
+                + " is set, but conditioning takes values alone. Leave the gradients out, or build the posterior again "
+                  "from the enlarged data.");
+    check_f_grad_train_fields(obs_data, caller);  // nor what describes gradients: their noise and counts
 
     const arma::uword n_obs = obs_data.X_ndim_ntrain_mat.n_cols;
     check_positive_count(static_cast<int>(n_obs), "obs_data.X_ndim_ntrain_mat's columns", caller);
@@ -175,6 +171,7 @@ inline void condition_precompute_inplace(
     const arma::uword n_obs = X_new_ndim_nobs_mat.n_cols;
 
     const arma::uword n_row = static_cast<arma::uword>(post_precompute.n_row());
+    const ScopedThreadLimit thread_limit(calc_n_thread_post_var(static_cast<std::ptrdiff_t>((n_row + n_obs) * n_obs)));
 
     ReservedCholFactor& L_factor = post_precompute.L_Sigma_factor;  // read until the commit below
     const double hp_sig2_k = post_precompute.hp_sig2_k;
@@ -244,18 +241,29 @@ inline void condition_precompute_inplace(
     arma::mat Ydot_nfeature_ntrain_mat =
             arma::join_horiz(post_precompute.Ydot_nfeature_ntrain_mat, Ydot_nfeature_nobs_mat);
     arma::vec ydot_train_sq_norm_vec = arma::join_cols(post_precompute.ydot_train_sq_norm_vec, ydot_obs_sq_norm_vec);
-    // The one field fill_derived_fields sets for a gradient-free posterior.
+    // The fields fill_derived_fields sets.
     arma::mat Ydot_ntrain_nfeature_mat = Ydot_nfeature_ntrain_mat.t();
+    MeanPostOperands mean_post_operands;
+    if (post_precompute.has_f_grad()) {
+        KernMatRowLayout kern_mat_row_layout = post_precompute.kern_mat_row_layout();
+        kern_mat_row_layout.n_train += static_cast<int>(n_obs);
+        mean_post_operands = build_mean_post_operands(
+                kern_fun,
+                kern_mat_row_layout,
+                Ydot_nfeature_ntrain_mat,
+                post_precompute.hp_gamma_vec,
+                lin_sol_sigma_residual_vec);
+    }
     // The noise record turns per point once an observation's noise differs from the training's single value.
     const bool has_sig2_f_val_vec =
             !post_model_info.sig2_f_val_vec.is_empty() || arma::any(noise_var_vec != post_model_info.sig2_f_val);
     arma::vec sig2_f_val_vec;
-    if (has_sig2_f_val_vec)
-        sig2_f_val_vec = arma::join_cols(
-                post_model_info.sig2_f_val_vec.is_empty()
-                        ? arma::vec(post_model_info.sig2_f_val * arma::ones<arma::vec>(n_row))
-                        : post_model_info.sig2_f_val_vec,
-                noise_var_vec);
+    if (has_sig2_f_val_vec) {
+        arma::vec sig2_f_val_train_vec = post_model_info.sig2_f_val_vec;
+        if (sig2_f_val_train_vec.is_empty())
+            sig2_f_val_train_vec = post_model_info.sig2_f_val * arma::ones<arma::vec>(post_precompute.n_train);
+        sig2_f_val_vec = arma::join_cols(sig2_f_val_train_vec, noise_var_vec);
+    }
 
     // 5. Commit by moves alone, which cannot fail.
     L_factor.n_row = n_row + n_obs;
@@ -264,6 +272,7 @@ inline void condition_precompute_inplace(
     post_precompute.Ydot_nfeature_ntrain_mat = std::move(Ydot_nfeature_ntrain_mat);
     post_precompute.ydot_train_sq_norm_vec = std::move(ydot_train_sq_norm_vec);
     post_precompute.Ydot_ntrain_nfeature_mat = std::move(Ydot_ntrain_nfeature_mat);
+    post_precompute.mean_post_operands = std::move(mean_post_operands);
     post_precompute.n_train += static_cast<int>(n_obs);
     post_precompute.n_cond_obs += static_cast<int>(n_obs);
     if (has_sig2_f_val_vec) post_model_info.sig2_f_val_vec = std::move(sig2_f_val_vec);

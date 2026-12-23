@@ -2,8 +2,14 @@
 #include <cstdio>
 #include <string>
 
-#include "GpFlashTestSupport.hpp"
+// First, and alone: reading the version must not bring in Platform.hpp, whose math declarations change the caller's
+// loops.
 #include "gpflash/Version.hpp"
+#if defined(GPFLASH_RESTRICT)
+#error "Version.hpp includes Platform.hpp"
+#endif
+
+#include "GpFlashTestSupport.hpp"
 
 // The build passes project()'s version, which CMakeLists.txt parses from this header; a parse that went wrong
 // fails here.

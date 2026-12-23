@@ -42,7 +42,7 @@ namespace {
 
 // Every field, so one call yields the values and both gradients.
 const gpflash::PosteriorOptions kOptsAll{
-        /*return_mean=*/true, /*return_var=*/true, /*return_mean_gradient=*/true, /*return_var_gradient=*/true};
+        /*return_mean=*/true, /*return_var=*/true, /*return_mean_grad=*/true, /*return_var_grad=*/true};
 const gpflash::PosteriorOptions kOptsMeanVar{true, true, false, false};
 
 // The inputs shared by the cases below. hp_sig2_k and the noise are non-unit and mutually unequal so a

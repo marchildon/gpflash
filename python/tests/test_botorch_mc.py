@@ -167,6 +167,26 @@ def test_identical_batches_share_every_point(data, exact_model_pair):
     np.testing.assert_allclose(grad_mat.numpy(), 3.0 * X_query_mat.grad.numpy(), rtol=1e-10)
 
 
+def test_batches_starting_at_one_training_point_keep_their_gradients(data, exact_model_pair):
+    # Each batch's rows are variables of their own, though the first ones start equal, at a training point.
+    native, _ = exact_model_pair
+    X_new_tensor = torch.rand(3, 1, N_DIM, generator=torch.Generator().manual_seed(5), dtype=torch.float64)
+    X_batch_tensor = torch.cat([native.X_train_mat[:1].expand(3, -1, -1), X_new_tensor], dim=1)
+
+    def calc_grad(X_tensor):
+        X_leaf_tensor = X_tensor.detach().clone().requires_grad_(True)
+        posterior = native.posterior(X_leaf_tensor)
+        (posterior.mean.sum() + posterior.mvn.covariance_matrix.sum()).backward()
+        return X_leaf_tensor.grad
+
+    grad_tensor = calc_grad(X_batch_tensor)
+    for i_batch in range(3):
+        single_grad_tensor = calc_grad(X_batch_tensor[i_batch : i_batch + 1])[0]
+        np.testing.assert_allclose(
+            grad_tensor[i_batch].numpy(), single_grad_tensor.numpy(), atol=1e-9 * single_grad_tensor.abs().max().item()
+        )
+
+
 def test_optimize_acqf_improves_on_its_start(data, exact_model_pair):
     # An optimization from the best of many points rises from there, and the GPyTorch model agrees at what it finds.
     # Two optimizations would be free to find different local optima.

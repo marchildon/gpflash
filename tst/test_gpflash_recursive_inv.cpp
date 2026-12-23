@@ -4,6 +4,8 @@
 //   2) trtri_vs_dense       recursive_trtri_lower turns L into L^-1
 //   3) lauum_vs_dense       recursive_lauum_lower turns W into the lower triangle of W^T W
 //   4) dpotri_vs_dense      the pair gives Sigma^-1 from L
+//   5) base_case            both forms of the base case, LAPACK's and the loops, invert a diagonal block of a larger
+//                           matrix, and both refuse a zero on the diagonal
 //
 // main runs 2 to 4 at sizes either side of PERF_RECURSIVE_INV_BLOCK_SIZE, so the base case and at least two
 // levels of recursion are each covered; the sizes are chosen so that a split lands on an unaligned remainder.
@@ -15,6 +17,10 @@
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/linear_algebra/RecursiveInv.hpp"
 
+using gpflash::detail::lapack_lauum_lower_block;
+using gpflash::detail::lapack_trtri_lower_block;
+using gpflash::detail::loop_lauum_lower_block;
+using gpflash::detail::loop_trtri_lower_block;
 using gpflash::detail::PERF_RECURSIVE_INV_BLOCK_SIZE;
 using gpflash::detail::recursive_dpotri_lower;
 using gpflash::detail::recursive_lauum_lower;
@@ -130,6 +136,55 @@ bool test_dpotri_vs_dense(const char* name, const int n_train) {
     return report(name, err < kTolAltPath && identity_err < kTolAltPath && upper_ok, detail);
 }
 
+// Asserts a base case turns the n_block block L inside a larger matrix into L^-1, then L^-T L^-1, writes nothing
+// outside the block's lower triangle, and throws on a zero diagonal.
+template <typename TrtriBlock, typename LauumBlock>
+bool test_base_case(const char* name, const int n_block, const TrtriBlock& trtri_block, const LauumBlock& lauum_block) {
+    const int n_pad = 3;
+    const int n_full = n_block + 2 * n_pad;
+    const arma::span block_span(n_pad, n_pad + n_block - 1);
+    const arma::mat L_mat = make_chol_factor(n_block);
+    const arma::mat W_expected_mat = inv_lower_ref(L_mat);
+    const arma::mat product_expected_mat = W_expected_mat.t() * W_expected_mat;
+
+    arma::mat A_mat(n_full, n_full);
+    A_mat.fill(kUpperSentinel);
+    A_mat(block_span, block_span) = L_mat;
+    double* const block_ptr = A_mat.colptr(n_pad) + n_pad;
+    trtri_block(block_ptr, n_full, n_block);
+    const double err_trtri = lower_rel_err(arma::mat(A_mat(block_span, block_span)), W_expected_mat);
+    lauum_block(block_ptr, n_full, n_block);
+    const arma::mat product_mat = A_mat(block_span, block_span);
+    const double err_lauum = lower_rel_err(product_mat, product_expected_mat);
+    const bool upper_ok = is_strict_upper_intact(product_mat);
+    A_mat(block_span, block_span).fill(kUpperSentinel);
+    const bool outside_ok = arma::all(arma::vectorise(A_mat) == kUpperSentinel);
+
+    arma::mat L_singular_mat = L_mat;
+    L_singular_mat(n_block / 2, n_block / 2) = 0.0;
+    bool is_refused = false;
+    try {
+        trtri_block(L_singular_mat.memptr(), n_block, n_block);
+    } catch (const std::exception&) {
+        is_refused = true;
+    }
+
+    char detail[kDetailLen];
+    std::snprintf(
+            detail,
+            sizeof(detail),
+            "n_block=%d trtri=%.1e lauum=%.1e upper_intact=%d outside_intact=%d singular_refused=%d",
+            n_block,
+            err_trtri,
+            err_lauum,
+            static_cast<int>(upper_ok),
+            static_cast<int>(outside_ok),
+            static_cast<int>(is_refused));
+
+    return report(
+            name, err_trtri < kTolAltPath && err_lauum < kTolAltPath && upper_ok && outside_ok && is_refused, detail);
+}
+
 // Asserts recursive_split never returns an empty sub-block, and aligns to nb once n is large enough for that.
 bool test_split_point(const char* name) {
     const int nb = PERF_RECURSIVE_INV_BLOCK_SIZE;
@@ -162,7 +217,11 @@ int main() {
     std::printf("== GpFlash recursive inverse ==\n");
     bool ok = true;
     ok &= test_split_point("split_point");
-    // 7 and 128 stay in the dtrtri/dlauum base case; 129 and 333 recurse, 333 with an unaligned remainder.
+    for (const int n_block : {1, 2, 7, 32, 33, 128}) {
+        ok &= test_base_case("base_case_lapack", n_block, lapack_trtri_lower_block, lapack_lauum_lower_block);
+        ok &= test_base_case("base_case_loop", n_block, loop_trtri_lower_block, loop_lauum_lower_block);
+    }
+    // 7 and the block size stay in the base case; the others recurse, 333 with an unaligned remainder.
     for (const int n_train : {7, PERF_RECURSIVE_INV_BLOCK_SIZE, PERF_RECURSIVE_INV_BLOCK_SIZE + 1, 333}) {
         ok &= test_trtri_vs_dense("trtri_vs_dense", n_train);
         ok &= test_lauum_vs_dense("lauum_vs_dense", n_train);

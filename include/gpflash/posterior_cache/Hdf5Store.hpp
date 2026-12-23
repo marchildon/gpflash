@@ -27,7 +27,7 @@
 
 #include <sys/stat.h>  // has_file
 
-#include "gpflash/core/Errors.hpp"    // ErrorInvalidInput, which cache_error returns
+#include "gpflash/core/Errors.hpp"    // ErrorInvalidInput, ErrorFileAccess
 #include "gpflash/core/Platform.hpp"  // GPFLASH_HAVE_POSTERIOR_CACHE, GPFLASH_RENAME_REPLACES_EXISTING
 
 #if !GPFLASH_HAVE_POSTERIOR_CACHE
@@ -70,17 +70,25 @@ inline std::mutex& cache_mutex() {
     return mutex;
 }
 
-// Every failure in the cache, named for the function that raised it. One type for all of them, so a caller can
-// tell a rejected file from an unrelated exception such as a failed allocation.
+inline std::string make_cache_error_message(const char* caller, const std::string& what_failed) {
+    return "gpflash::cache::" + std::string(caller) + ": " + what_failed;
+}
+
+// Every failure in the cache, named for the function that raised it: cache_error where the contents or the request are
+// refused, file_access_error where the file could not be opened, written or replaced. Catching ErrorInvalidInput takes
+// both.
 inline ErrorInvalidInput cache_error(const char* caller, const std::string& what_failed) {
-    return ErrorInvalidInput("gpflash::cache::" + std::string(caller) + ": " + what_failed);
+    return ErrorInvalidInput(make_cache_error_message(caller, what_failed));
+}
+inline ErrorFileAccess file_access_error(const char* caller, const std::string& what_failed) {
+    return ErrorFileAccess(make_cache_error_message(caller, what_failed));
 }
 
 inline bool is_file_readable(const std::string& path) { return std::ifstream(path.c_str(), std::ios::binary).good(); }
 
 // A missing or unreadable file, reported as that rather than as a failed read of whichever array came first.
 inline void check_file_readable(const std::string& path, const char* caller) {
-    if (!is_file_readable(path)) throw cache_error(caller, "cannot open " + path);
+    if (!is_file_readable(path)) throw file_access_error(caller, "cannot open " + path);
 }
 
 // A sibling of path that nothing is at, for a scratch file: a random suffix, so the save never removes or appends to a
@@ -99,14 +107,15 @@ inline std::string make_scratch_path(const std::string& path) {
 
 // Replace dest_path with src_path; false on failure, which leaves dest_path as it was. Atomic on POSIX, so a reader
 // never sees a partial file. Where rename cannot replace, the destination is first moved aside, and back if the rename
-// fails; a reader may then briefly find no file.
-inline bool replace_file(const std::string& src_path, const std::string& dest_path) {
+// fails; a reader may then briefly find no file. If it cannot be moved back either, stranded_path_out is where it is.
+inline bool replace_file(const std::string& src_path, const std::string& dest_path, std::string& stranded_path_out) {
+    stranded_path_out.clear();
 #if !GPFLASH_RENAME_REPLACES_EXISTING
     if (has_file(dest_path)) {
         const std::string aside_path = make_scratch_path(dest_path);
         if (std::rename(dest_path.c_str(), aside_path.c_str()) != 0) return false;
         if (std::rename(src_path.c_str(), dest_path.c_str()) != 0) {
-            std::rename(aside_path.c_str(), dest_path.c_str());
+            if (std::rename(aside_path.c_str(), dest_path.c_str()) != 0) stranded_path_out = aside_path;
             return false;
         }
         std::remove(aside_path.c_str());
@@ -122,7 +131,7 @@ inline bool replace_file(const std::string& src_path, const std::string& dest_pa
 template <class ArrayT>
 inline void save_array(const std::string& path, const char* array_name, const ArrayT& array, const char* caller) {
     if (!array.save(arma::hdf5_name(path, array_name, arma::hdf5_opts::append), arma::hdf5_binary))
-        throw cache_error(caller, std::string("cannot write ") + array_name + " to " + path);
+        throw file_access_error(caller, std::string("cannot write ") + array_name + " to " + path);
 }
 
 template <class ArrayT>
@@ -174,7 +183,7 @@ inline void save_lower_packed_from(
     if (file_space_id >= 0) H5Sclose(file_space_id);
     if (file_id >= 0) H5Fclose(file_id);
 
-    if (!is_written) throw cache_error(caller, std::string("cannot write ") + array_name + " to " + path);
+    if (!is_written) throw file_access_error(caller, std::string("cannot write ") + array_name + " to " + path);
 }
 
 // Armadillo offers no existence query, so this asks HDF5 directly: one file open whatever the array's size,
