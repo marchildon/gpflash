@@ -6,8 +6,6 @@
  * triangle. The parity selects which function the model carries: even about the mirror plane, or odd. The mean
  * model basis must have the same parity. The constant is even, so an odd model needs
  * ModelOptions::has_mean_model_constant = false; check_mean_model_fits_symmetry enforces both.
- *
- * The paper writes parity_sign as lambda.
  */
 #pragma once
 
@@ -62,9 +60,10 @@ inline int calc_n_point_off_mirror_plane(
         const SymmetrySpec& symmetry_spec, const KernMatRowLayout& kern_mat_row_layout) {
     if (!symmetry_spec.is_on()) return 0;
     if (symmetry_spec.is_odd_symmetry()) return kern_mat_row_layout.n_train;
-    const bool has_der_across_plane =
-            arma::any(symmetry_spec.mirror_sign_vec.head(kern_mat_row_layout.n_dim_w_der) < 0.0);
-    return has_der_across_plane ? kern_mat_row_layout.n_train_w_der : 0;
+    for (int i_der = 0; i_der < kern_mat_row_layout.n_der; ++i_der)
+        if (symmetry_spec.mirror_sign_vec(kern_mat_row_layout.idx_dim_of_der(i_der)) < 0.0)
+            return kern_mat_row_layout.n_train_w_der;
+    return 0;
 }
 
 // The end of the message that refuses such a point, after "on the mirror plane of an ".
@@ -73,8 +72,8 @@ inline std::string make_mirror_plane_reason(const SymmetrySpec& symmetry_spec, c
         return std::string("odd symmetry model") + at_hp_text
                 + ", where the model is zero by construction. Drop the point.";
     return std::string("even symmetry model") + at_hp_text
-            + ", where the derivatives across the plane are zero by construction. Give the point without derivatives, "
-              "after those that have them (TrainingData::n_train_w_der), or drop it.";
+            + ", where the derivatives across the plane are zero by construction. Give the point without derivatives "
+              "(TrainingData::idx_train_w_der_vec), or drop it.";
 }
 
 // Rejects a training point on the mirror plane where it may not be there.
@@ -90,7 +89,8 @@ inline void check_training_points_off_mirror_plane(
         const arma::uvec idx_flipped_vec = arma::find(symmetry_spec.mirror_sign_vec < 0.0);
         const arma::mat X_flipped_mat = X_ndim_ntrain_mat.rows(idx_flipped_vec);
 
-        for (int i_train = 0; i_train < n_point_off_plane; ++i_train) {
+        for (arma::uword i_point = 0; i_point < static_cast<arma::uword>(n_point_off_plane); ++i_point) {
+            const arma::uword i_train = kern_mat_row_layout.idx_point_given(i_point);
             const bool is_on_mirror_plane = arma::all(X_flipped_mat.col(i_train) == 0.0);
             if (is_on_mirror_plane)
                 throw ErrorInvalidInput(

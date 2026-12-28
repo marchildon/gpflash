@@ -22,7 +22,8 @@
  *       + sigma_k^2 sum_c 2 Gs_ca d(k(x_c, x_a))/d(x_a)    over the group's points c, a included
  *       + tr(G) sigma_k^2 / (cond_max - 1) d(b(x_a))/d(x_a)
  *
- * with u_a = g_a v_res - 2 sigma_k^2 (Sigma^-1 K_* Gs)_a. Both sums are q^T H^(r) products (PosteriorGrad.hpp).
+ * with u_a = g_a v_res - 2 sigma_k^2 (Sigma^-1 K_* Gs)_a. For a single kernel, both sums are q^T H^(r) products
+ * (PosteriorGrad.hpp).
  *
  * In a gradient-enhanced model k_a has its n_row rows, so the sum over the training points is the kernel's
  * (d(k_a)/d(x_a))^T u_a, as in PosteriorGrad.hpp. The query points carry no derivative rows, so k(x_c, x_a) and the sum
@@ -47,11 +48,10 @@
 #include "gpflash/assembly/SymmetryMatrix.hpp"              // the mirrored points and diagonal
 #include "gpflash/core/Errors.hpp"                          // ErrorInvalidInput, the checks
 #include "gpflash/core/Platform.hpp"                        // ScopedThreadLimit
-#include "gpflash/inputs/HpVal.hpp"                         // calc_hp_kern_extra_ptr
 #include "gpflash/kernels/KernelBase.hpp"                   // kernel::KernelBase
 #include "gpflash/linear_algebra/Cholesky.hpp"              // the solve_chol_* triangular solves
 #include "gpflash/posterior_cache/PosteriorPrecompute.hpp"  // PosteriorPrecompute
-#include "gpflash/posterior_eval/PosteriorEval.hpp"         // calc_mean_post_val_vec, calc_kern_diag_post_val_vec
+#include "gpflash/posterior_eval/PosteriorEval.hpp"         // calc_mean_post_val_vec, the diagonals k(x, x)
 #include "gpflash/posterior_eval/PosteriorGrad.hpp"         // the q^T H^(r) products and the kernel's
 #include "gpflash/posterior_eval/PosteriorQuery.hpp"        // the query checks, the cross-covariances
 
@@ -66,6 +66,9 @@ struct JointPosteriorOptions {
     // Add the mean model variance, the uncertainty in the mean model weights (file header, and
     // PosteriorOptions::include_mean_model_var, which it matches). Off by default.
     bool include_mean_model_var = false;
+    // Adds the noise variance to each covariance's diagonal, as PosteriorOptions::include_noise. The noise is
+    // independent between points, also between two rows at the same point.
+    bool include_noise = false;
 };
 
 // A group's n_group_point = n_shared + n_joint points are the shared points, which lead every group, then its joint
@@ -94,14 +97,14 @@ struct JointPosteriorGrad {
 // points.
 class JointPosteriorEval {
    public:
-    // GpPosterior::eval_joint_post builds this, with the cond_max the posterior was fitted with. The shared sets'
+    // GpPosterior::eval_joint_post builds this, with the posterior's own model info. The shared sets'
     // cube may have no columns; n_set must divide n_group.
     JointPosteriorEval(
             const kernel::KernelBase& kern_fun,
             const detail::PosteriorPrecompute& post_precompute,
             const arma::cube& X_shared_ndim_nshared_nset_cube,
             const arma::cube& X_ndim_njoint_ngroup_cube,
-            double cond_max,
+            const cache::PosteriorModelInfo& post_model_info,
             const JointPosteriorOptions& joint_post_opts);
 
     // One set of shared points, which every group reads, viewed as a one-set cube without a copy.
@@ -111,7 +114,7 @@ class JointPosteriorEval {
             const detail::PosteriorPrecompute& post_precompute,
             const arma::mat& X_shared_ndim_nshared_mat,
             const arma::cube& X_ndim_njoint_ngroup_cube,
-            const double cond_max,
+            const cache::PosteriorModelInfo& post_model_info,
             const JointPosteriorOptions& joint_post_opts)
             : JointPosteriorEval(
                     kern_fun,
@@ -124,7 +127,7 @@ class JointPosteriorEval {
                             /*copy_aux_mem=*/false,
                             /*strict=*/true),
                     X_ndim_njoint_ngroup_cube,
-                    cond_max,
+                    post_model_info,
                     joint_post_opts) {}
 
     // Without shared points.
@@ -132,14 +135,14 @@ class JointPosteriorEval {
             const kernel::KernelBase& kern_fun,
             const detail::PosteriorPrecompute& post_precompute,
             const arma::cube& X_ndim_njoint_ngroup_cube,
-            const double cond_max,
+            const cache::PosteriorModelInfo& post_model_info,
             const JointPosteriorOptions& joint_post_opts)
             : JointPosteriorEval(
                     kern_fun,
                     post_precompute,
                     arma::cube(X_ndim_njoint_ngroup_cube.n_rows, 0, 1),
                     X_ndim_njoint_ngroup_cube,
-                    cond_max,
+                    post_model_info,
                     joint_post_opts) {}
 
     const JointPosteriorResult& result() const { return joint_post_result_; }
@@ -263,12 +266,9 @@ class JointPosteriorEval {
     arma::mat lin_sol_sigma_K_nrow_nunique_mat_;  // Sigma^-1 K_*
     // With the mean model variance: v (file header) per unique point. Empty without it.
     arma::mat lin_sol_L_mean_model_gram_basis_residual_nbasis_nunique_mat_;
-    arma::mat kern_common_rdot_ntrain_nunique_mat_;
-    arma::mat kern_common_rdot_mirror_ntrain_nunique_mat_;
-    // Empty for a gradient-free model.
-    arma::mat kern_common_rdot2_ntrain_nunique_mat_;
-    arma::mat kern_common_rdot2_mirror_ntrain_nunique_mat_;
-    // Among the query points: each set's shared block, each group's shared-by-joint block and each group's joint block.
+    detail::PostCrossFactors post_cross_factors_;
+    // Among the query points, empty for a sum of products of kernels: each set's shared block, each group's
+    // shared-by-joint block and each group's joint block.
     arma::cube kern_common_rdot_nshared_nshared_nset_cube_;
     arma::cube kern_common_rdot_mirror_nshared_nshared_nset_cube_;
     arma::cube kern_common_rdot_nshared_njoint_ngroup_cube_;
@@ -282,7 +282,7 @@ inline JointPosteriorEval::JointPosteriorEval(
         const detail::PosteriorPrecompute& post_precompute,
         const arma::cube& X_shared_ndim_nshared_nset_cube,
         const arma::cube& X_ndim_njoint_ngroup_cube,
-        const double cond_max,
+        const cache::PosteriorModelInfo& post_model_info,
         const JointPosteriorOptions& joint_post_opts)
         : kern_fun_ptr_(&kern_fun),
           post_precompute_ptr_(&post_precompute),
@@ -290,7 +290,7 @@ inline JointPosteriorEval::JointPosteriorEval(
           n_set_(X_shared_ndim_nshared_nset_cube.n_cols > 0 ? X_shared_ndim_nshared_nset_cube.n_slices : 1),
           n_joint_(X_ndim_njoint_ngroup_cube.n_cols),
           n_group_(static_cast<int>(X_ndim_njoint_ngroup_cube.n_slices)),
-          cond_max_(cond_max),
+          cond_max_(post_model_info.cond_max),
           joint_post_opts_(joint_post_opts) {
     const char* caller = "GpPosterior::eval_joint_post";
     if (n_group_ == 0 || n_shared_ + n_joint_ == 0)
@@ -320,8 +320,8 @@ inline JointPosteriorEval::JointPosteriorEval(
                 arma::join_horiz(cube_as_mat(X_shared_ndim_nshared_nset_cube), X_joint_ndim_nalljoint_mat);
     const arma::mat& X_ndim_nunique_mat = n_shared_ > 0 ? X_shared_joint_ndim_nunique_mat : X_joint_ndim_nalljoint_mat;
     // As in eval's batch query, so the two round alike.
-    const ScopedThreadLimit thread_limit(
-            calc_n_thread_post_var(static_cast<std::ptrdiff_t>(post_precompute.n_row() * X_ndim_nunique_mat.n_cols)));
+    const ScopedThreadLimit thread_limit(calc_n_thread_post_var(
+            static_cast<std::ptrdiff_t>(post_precompute.kern_mat_row_layout.n_row() * X_ndim_nunique_mat.n_cols)));
     // Each input under its own name, so a bad point is reported where the caller passed it.
     if (n_shared_ > 0)
         detail::check_post_points(
@@ -336,12 +336,17 @@ inline JointPosteriorEval::JointPosteriorEval(
             post_precompute, caller, "Save the file again with save_precompute's include_variance_data set.");
     if (joint_post_opts.include_mean_model_var)
         detail::check_has_mean_model_var_data(post_precompute, "JointPosteriorOptions::include_mean_model_var", caller);
-    if (joint_post_opts.add_cov_nugget) detail::check_finite_above_val(cond_max, 1.0, "cond_max", caller);
+    if (joint_post_opts.add_cov_nugget) detail::check_finite_above_val(cond_max_, 1.0, "cond_max", caller);
+    double noise_var = 0.0;
+    if (joint_post_opts.include_noise)
+        noise_var =
+                detail::calc_new_measurement_noise_var(post_model_info, "JointPosteriorOptions::include_noise", caller);
     const bool has_mean_model_var_term =
-            joint_post_opts.include_mean_model_var && post_precompute.mean_model.n_basis() > 0;
+            joint_post_opts.include_mean_model_var && post_precompute.mean_model.n_weight_solved() > 0;
 
     const bool keep_grad_data = joint_post_opts.keep_grad_data;
-    const bool keep_kern_common_rdot_mirror = keep_grad_data && post_precompute.symmetry_spec.is_on();
+    const bool keep_kern_common_rdot = keep_grad_data && !post_precompute.bound_sum_ptr;
+    const bool keep_kern_common_rdot_mirror = keep_kern_common_rdot && post_precompute.symmetry_spec.is_on();
     const double hp_sig2_k = post_precompute.hp_sig2_k;
     const arma::uword n_group_point = n_shared_ + n_joint_;
 
@@ -377,13 +382,13 @@ inline JointPosteriorEval::JointPosteriorEval(
 
     // k(x, x), and b(x), the nugget's bound on it. Under a symmetry model they are k_base(x, x) plus the mirrored
     // diagonal k_base(S x, x), signed by the parity for k and in absolute value for b.
-    const double* hp_kern_extra_ptr = detail::calc_hp_kern_extra_ptr(post_precompute.hp_kern_extra_vec);
-    arma::vec kern_diag_unique_vec = kern_fun.calc_kern_diag_val_vec(ydot_unique_sq_norm_vec_, hp_kern_extra_ptr);
+    arma::vec kern_diag_unique_vec = detail::calc_kern_base_diag_post_val_vec(
+            kern_fun, post_precompute, Ydot_nfeature_nunique_mat_, ydot_unique_sq_norm_vec_);
     arma::vec cov_eta_bound_unique_vec;
     if (joint_post_opts.add_cov_nugget) cov_eta_bound_unique_vec = kern_diag_unique_vec;
     if (post_precompute.symmetry_spec.is_on()) {
-        const arma::vec kern_mirror_diag_unique_vec = detail::calc_symmetry_kern_mirror_diag_val_vec(
-                kern_fun, Ydot_nfeature_nunique_mat_, post_precompute.symmetry_spec, hp_kern_extra_ptr);
+        const arma::vec kern_mirror_diag_unique_vec =
+                detail::calc_kern_mirror_diag_post_val_vec(kern_fun, post_precompute, Ydot_nfeature_nunique_mat_);
         kern_diag_unique_vec += post_precompute.symmetry_spec.parity_sign() * kern_mirror_diag_unique_vec;
         if (joint_post_opts.add_cov_nugget) cov_eta_bound_unique_vec += arma::abs(kern_mirror_diag_unique_vec);
     }
@@ -407,14 +412,15 @@ inline JointPosteriorEval::JointPosteriorEval(
     // Each set's shared block, once. Made exactly symmetric, for a caller's Cholesky.
     std::vector<arma::mat> cov_nshared_nshared_set_mat_vec(n_set_);
     arma::vec cov_eta_bound_shared_sum_vec(n_set_, arma::fill::zeros);
-    if (keep_grad_data) kern_common_rdot_nshared_nshared_nset_cube_.set_size(n_shared_, n_shared_, n_set_);
+    if (keep_kern_common_rdot) kern_common_rdot_nshared_nshared_nset_cube_.set_size(n_shared_, n_shared_, n_set_);
     if (keep_kern_common_rdot_mirror)
         kern_common_rdot_mirror_nshared_nshared_nset_cube_.set_size(n_shared_, n_shared_, n_set_);
     for (arma::uword i_set = 0; n_shared_ > 0 && i_set < n_set_; ++i_set) {
         const arma::span shared_cols = shared_span(i_set);
         double* kern_common_rdot_ptr = nullptr;
         double* kern_common_rdot_mirror_ptr = nullptr;
-        if (keep_grad_data) kern_common_rdot_ptr = kern_common_rdot_nshared_nshared_nset_cube_.slice_memptr(i_set);
+        if (keep_kern_common_rdot)
+            kern_common_rdot_ptr = kern_common_rdot_nshared_nshared_nset_cube_.slice_memptr(i_set);
         if (keep_kern_common_rdot_mirror)
             kern_common_rdot_mirror_ptr = kern_common_rdot_mirror_nshared_nshared_nset_cube_.slice_memptr(i_set);
         arma::mat K_nshared_nshared_mat =
@@ -430,13 +436,14 @@ inline JointPosteriorEval::JointPosteriorEval(
     const bool is_blocks = joint_post_opts.return_cov_blocks;
     if (is_blocks) {
         joint_post_result_.cov_shared_nshared_nshared_mat = std::move(cov_nshared_nshared_set_mat_vec[0]);
+        joint_post_result_.cov_shared_nshared_nshared_mat.diag() += noise_var;
         joint_post_result_.cov_shared_joint_nshared_njoint_ngroup_cube.set_size(n_shared_, n_joint_, n_group);
         joint_post_result_.cov_joint_njoint_njoint_ngroup_cube.set_size(n_joint_, n_joint_, n_group);
     } else {
         joint_post_result_.cov_ngrouppoint_ngrouppoint_ngroup_cube.set_size(n_group_point, n_group_point, n_group);
     }
     joint_post_result_.cov_eta_vec.zeros(n_group);
-    if (keep_grad_data) {
+    if (keep_kern_common_rdot) {
         kern_common_rdot_nshared_njoint_ngroup_cube_.set_size(n_shared_, n_joint_, n_group);
         kern_common_rdot_njoint_njoint_ngroup_cube_.set_size(n_joint_, n_joint_, n_group);
     }
@@ -455,7 +462,7 @@ inline JointPosteriorEval::JointPosteriorEval(
         const arma::uword first_slice = i_set * n_group_per_set_;
         double* kern_common_rdot_ptr = nullptr;
         double* kern_common_rdot_mirror_ptr = nullptr;
-        if (keep_grad_data)
+        if (keep_kern_common_rdot)
             kern_common_rdot_ptr = kern_common_rdot_nshared_njoint_ngroup_cube_.slice_memptr(first_slice);
         if (keep_kern_common_rdot_mirror)
             kern_common_rdot_mirror_ptr = kern_common_rdot_mirror_nshared_njoint_ngroup_cube_.slice_memptr(first_slice);
@@ -488,7 +495,7 @@ inline JointPosteriorEval::JointPosteriorEval(
             // Its c^(rdot) is written straight into the kept cubes.
             double* kern_common_rdot_ptr = nullptr;
             double* kern_common_rdot_mirror_ptr = nullptr;
-            if (keep_grad_data)
+            if (keep_kern_common_rdot)
                 kern_common_rdot_ptr = kern_common_rdot_njoint_njoint_ngroup_cube_.slice_memptr(i_group);
             if (keep_kern_common_rdot_mirror)
                 kern_common_rdot_mirror_ptr = kern_common_rdot_mirror_njoint_njoint_ngroup_cube_.slice_memptr(i_group);
@@ -513,8 +520,13 @@ inline JointPosteriorEval::JointPosteriorEval(
             }
         }
 
+        // The noise, which does not depend on the points, so no gradient reads it.
+        if (is_blocks)
+            joint_post_result_.cov_joint_njoint_njoint_ngroup_cube.slice(i_group).diag() += noise_var;
+        else
+            cov_mat.diag() += noise_var;
         if (joint_post_opts.add_cov_nugget) {
-            const double cov_eta = hp_sig2_k * cov_eta_bound_sum / (cond_max - 1.0);
+            const double cov_eta = hp_sig2_k * cov_eta_bound_sum / (cond_max_ - 1.0);
             if (!is_blocks) cov_mat.diag() += cov_eta;
             joint_post_result_.cov_eta_vec(i_group) = cov_eta;
         }
@@ -529,12 +541,7 @@ inline JointPosteriorEval::JointPosteriorEval(
             X_ndim_nunique_mat_ = std::move(X_shared_joint_ndim_nunique_mat);
         else
             X_ndim_nunique_mat_ = X_joint_ndim_nalljoint_mat;
-        kern_common_rdot_ntrain_nunique_mat_ = std::move(post_cross_cov.kern_common_rdot_ntrain_npost_mat);
-        kern_common_rdot_mirror_ntrain_nunique_mat_ =
-                std::move(post_cross_cov.kern_common_rdot_mirror_ntrain_npost_mat);
-        kern_common_rdot2_ntrain_nunique_mat_ = std::move(post_cross_cov.kern_common_rdot2_ntrain_npost_mat);
-        kern_common_rdot2_mirror_ntrain_nunique_mat_ =
-                std::move(post_cross_cov.kern_common_rdot2_mirror_ntrain_npost_mat);
+        post_cross_factors_ = std::move(post_cross_cov.post_cross_factors);
         // The mean model variance's v.
         if (has_mean_model_var_term)
             lin_sol_L_mean_model_gram_basis_residual_nbasis_nunique_mat_ =
@@ -596,7 +603,8 @@ inline void JointPosteriorEval::check_grad_call(const char* caller, const bool i
                 detail::error_prefix(caller, "this evaluation")
                 + " returned its covariances in full; use calc_d_obj_d_x_post.");
     // Conditioning in place adds rows to the posterior this evaluation reads, and its kept data is of the old size.
-    if (static_cast<arma::uword>(post_precompute_ptr_->n_row()) != lin_sol_sigma_K_nrow_nunique_mat_.n_rows)
+    if (static_cast<arma::uword>(post_precompute_ptr_->kern_mat_row_layout.n_row())
+        != lin_sol_sigma_K_nrow_nunique_mat_.n_rows)
         throw ErrorInvalidInput(
                 detail::error_prefix(caller, "this evaluation")
                 + "'s posterior was conditioned on more observations since; evaluate the joint posterior again.");
@@ -787,13 +795,22 @@ inline JointPosteriorGrad JointPosteriorEval::calc_d_obj_d_x_post_from_sym_block
     arma::rowvec d_obj_d_cov_eta_unique_row(n_unique, arma::fill::zeros);
 
     // Adds sum_a 2 Gs_ac d(k(x_a, x_c))/d(x_c), with its mirrored term, to the c points' derivative: q = 2 Gs (.)
-    // c^(rdot) of one block.
+    // c^(rdot) of one block. A sum of products of kernels reads neither c^(rdot).
     const auto add_block_term = [&](const arma::span& a_span,
                                     const arma::span& c_span,
                                     const arma::mat& d_obj_d_cov_sym_na_nc_mat,
                                     const arma::mat& kern_common_rdot_na_nc_mat,
                                     const arma::mat& kern_common_rdot_mirror_na_nc_mat) {
         const arma::mat Ydot_nfeature_nc_mat = cols_view(Ydot_nfeature_nunique_mat_, c_span);
+        if (const kernel::KernelSumOfProducts* kern_sum = kern_fun.sum_of_products()) {
+            d_obj_d_x_ndim_nunique_mat.cols(c_span) += detail::calc_d_sum_prior_block_d_x_post_mat(
+                    *kern_sum,
+                    post_precompute,
+                    cols_view(Ydot_nfeature_nunique_mat_, a_span),
+                    Ydot_nfeature_nc_mat,
+                    2.0 * d_obj_d_cov_sym_na_nc_mat);
+            return;
+        }
         d_obj_d_x_ndim_nunique_mat.cols(c_span) += detail::calc_q_Hr_prod_batch_mat(
                 kern_fun,
                 cols_view(Ydot_nfeature_nunique_mat_, a_span),
@@ -821,13 +838,16 @@ inline JointPosteriorGrad JointPosteriorEval::calc_d_obj_d_x_post_from_sym_block
     for (arma::uword i_set = 0; n_shared_ > 0 && n_joint_ > 0 && i_set < n_set_; ++i_set) {
         const arma::span set_joint_cols = set_joint_span(i_set);
         const arma::span set_cube_cols(set_joint_cols.a - n_shared_unique, set_joint_cols.b - n_shared_unique);
-        const auto set_cols_view = [&](const arma::cube& cube) { return cols_view(cube_as_mat(cube), set_cube_cols); };
+        const auto set_cols_view = [&](const arma::cube& cube) {
+            if (cube.is_empty()) return arma::mat();
+            return cols_view(cube_as_mat(cube), set_cube_cols);
+        };
         const arma::mat d_obj_d_cov_sym_nshared_nsetjoint_mat =
                 set_cols_view(d_obj_d_cov_sym_nshared_njoint_ngroup_cube);
         const arma::mat kern_common_rdot_nshared_nsetjoint_mat =
                 set_cols_view(kern_common_rdot_nshared_njoint_ngroup_cube_);
         const arma::mat kern_common_rdot_mirror_nshared_nsetjoint_mat =
-                is_symmetry_on ? set_cols_view(kern_common_rdot_mirror_nshared_njoint_ngroup_cube_) : arma::mat();
+                set_cols_view(kern_common_rdot_mirror_nshared_njoint_ngroup_cube_);
         arma::mat shared_joint_view_mat =
                 cols_view(lin_sol_sigma_K_shared_d_obj_d_cov_nrow_nalljoint_mat, set_cube_cols);
         shared_joint_view_mat = cols_view(lin_sol_sigma_K_nrow_nunique_mat_, shared_span(i_set))
@@ -851,7 +871,12 @@ inline JointPosteriorGrad JointPosteriorEval::calc_d_obj_d_x_post_from_sym_block
 
     // 2. The joint blocks, group by group. The shared points' share is summed over each set's groups and applied once,
     // after.
-    const arma::mat no_mirror_mat;  // what the mirrored c^(rdot) stands in for without a symmetry model
+    // A slice of a kept c^(rdot), or an empty matrix where the model keeps none.
+    const arma::mat not_kept_mat;
+    const auto slice_if_kept = [&](const arma::cube& cube, const arma::uword i_slice) -> const arma::mat& {
+        if (cube.is_empty()) return not_kept_mat;
+        return cube.slice(i_slice);
+    };
     for (int i_group = 0; i_group < n_group_; ++i_group) {
         const double d_obj_d_cov_eta = d_obj_d_cov_eta_vec(static_cast<arma::uword>(i_group));
         if (n_shared_ > 0) {
@@ -878,15 +903,12 @@ inline JointPosteriorGrad JointPosteriorEval::calc_d_obj_d_x_post_from_sym_block
                 - (2.0 * hp_sig2_k) * lin_sol_sigma_K_d_obj_d_cov_nrow_njoint_mat;
 
         // The joint block.
-        const arma::mat* kern_common_rdot_mirror_mat_ptr = &no_mirror_mat;
-        if (is_symmetry_on)
-            kern_common_rdot_mirror_mat_ptr = &kern_common_rdot_mirror_njoint_njoint_ngroup_cube_.slice(i_group);
         add_block_term(
                 joint_cols,
                 joint_cols,
                 d_obj_d_cov_sym_njoint_njoint_mat,
-                kern_common_rdot_njoint_njoint_ngroup_cube_.slice(i_group),
-                *kern_common_rdot_mirror_mat_ptr);
+                slice_if_kept(kern_common_rdot_njoint_njoint_ngroup_cube_, i_group),
+                slice_if_kept(kern_common_rdot_mirror_njoint_njoint_ngroup_cube_, i_group));
     }
 
     // Each set's shared points' u and block, from the sums over its groups.
@@ -899,15 +921,12 @@ inline JointPosteriorGrad JointPosteriorEval::calc_d_obj_d_x_post_from_sym_block
                         * (cols_view(lin_sol_sigma_K_nrow_nunique_mat_, shared_cols)
                                    * d_obj_d_cov_sym_nshared_nshared_sum_mat
                            + cols_view(lin_sol_sigma_K_d_obj_d_cov_nrow_nshared_sum_mat, shared_cols));
-        const arma::mat* kern_common_rdot_mirror_mat_ptr = &no_mirror_mat;
-        if (is_symmetry_on)
-            kern_common_rdot_mirror_mat_ptr = &kern_common_rdot_mirror_nshared_nshared_nset_cube_.slice(i_set);
         add_block_term(
                 shared_cols,
                 shared_cols,
                 d_obj_d_cov_sym_nshared_nshared_sum_mat,
-                kern_common_rdot_nshared_nshared_nset_cube_.slice(i_set),
-                *kern_common_rdot_mirror_mat_ptr);
+                slice_if_kept(kern_common_rdot_nshared_nshared_nset_cube_, i_set),
+                slice_if_kept(kern_common_rdot_mirror_nshared_nshared_nset_cube_, i_set));
     }
 
     // The mean model variance's terms (file header): w, then s = L_Zt^-T w, whose Sigma^-1 Basis s joins u here and
@@ -926,30 +945,9 @@ inline JointPosteriorGrad JointPosteriorEval::calc_d_obj_d_x_post_from_sym_block
                 2.0 * (post_precompute.lin_sol_sigma_Basis_nrow_nbasis_mat * mean_model_var_coef_nbasis_nunique_mat);
     }
 
-    // 3. The training-point term, one contraction over every unique point. A gradient-enhanced model takes the
-    // kernel's (d(k_a)/d(x_a))^T u_a, which includes the mirrored term. Otherwise q = u (.) c^(rdot); u is dead after,
-    // so the mirrored q comes off it first and the base q is formed in place on it.
-    if (post_precompute.has_f_grad()) {
-        d_obj_d_x_ndim_nunique_mat += detail::calc_d_kern_sum_with_f_grad_batch_mat(
-                kern_fun,
-                post_precompute,
-                Ydot_nfeature_nunique_mat_,
-                kern_common_rdot_ntrain_nunique_mat_,
-                kern_common_rdot_mirror_ntrain_nunique_mat_,
-                kern_common_rdot2_ntrain_nunique_mat_,
-                kern_common_rdot2_mirror_ntrain_nunique_mat_,
-                u_nrow_nunique_mat);
-    } else {
-        arma::mat q_mirror_ntrain_nunique_mat;
-        if (is_symmetry_on)
-            q_mirror_ntrain_nunique_mat = u_nrow_nunique_mat % kern_common_rdot_mirror_ntrain_nunique_mat_;
-        u_nrow_nunique_mat %= kern_common_rdot_ntrain_nunique_mat_;  // now q
-        d_obj_d_x_ndim_nunique_mat += detail::calc_q_Hr_prod_batch_mat(
-                kern_fun, post_precompute, Ydot_nfeature_nunique_mat_, u_nrow_nunique_mat);
-        if (is_symmetry_on)
-            d_obj_d_x_ndim_nunique_mat += detail::calc_q_Hr_prod_mirror_batch_mat(
-                    kern_fun, post_precompute, Ydot_nfeature_nunique_mat_, q_mirror_ntrain_nunique_mat);
-    }
+    // 3. The training-point term, one contraction over every unique point. u is dead after.
+    d_obj_d_x_ndim_nunique_mat += detail::calc_d_cross_kern_sum_d_x_post_mat(
+            kern_fun, post_precompute, Ydot_nfeature_nunique_mat_, post_cross_factors_, std::move(u_nrow_nunique_mat));
 
     d_obj_d_x_ndim_nunique_mat *= hp_sig2_k;
 
@@ -960,11 +958,8 @@ inline JointPosteriorGrad JointPosteriorEval::calc_d_obj_d_x_post_from_sym_block
         arma::mat d_kern_diag_val_ndim_nunique_mat =
                 detail::calc_d_kern_diag_post_val_d_x_post_mat(kern_fun, post_precompute, Ydot_nfeature_nunique_mat_);
         if (is_symmetry_on && !d_kern_diag_val_ndim_nunique_mat.is_empty()) {
-            const arma::vec kern_mirror_diag_vec = detail::calc_symmetry_kern_mirror_diag_val_vec(
-                    kern_fun,
-                    Ydot_nfeature_nunique_mat_,
-                    post_precompute.symmetry_spec,
-                    detail::calc_hp_kern_extra_ptr(post_precompute.hp_kern_extra_vec));
+            const arma::vec kern_mirror_diag_vec =
+                    detail::calc_kern_mirror_diag_post_val_vec(kern_fun, post_precompute, Ydot_nfeature_nunique_mat_);
             arma::rowvec bound_sign_row(n_unique);
             for (arma::uword i_unique = 0; i_unique < n_unique; ++i_unique)
                 bound_sign_row(i_unique) = parity_sign * (kern_mirror_diag_vec(i_unique) >= 0.0 ? 1.0 : -1.0);
@@ -977,7 +972,7 @@ inline JointPosteriorGrad JointPosteriorEval::calc_d_obj_d_x_post_from_sym_block
     }
 
     // 5. The prior mean's term, g_a d(basis(x_a)^T hp_beta_vec)/d(x_a). A constant mean has none.
-    if (arma::any(post_precompute.mean_model.degree_vec > 0)) {
+    if (post_precompute.mean_model.has_x_dependence()) {
         arma::mat d_prior_mean_d_x_ndim_nunique_mat(n_dim, n_unique, arma::fill::zeros);
         post_precompute.mean_model.add_d_prior_mean_d_x_post_inplace(
                 X_ndim_nunique_mat_, post_precompute.hp_beta_vec, d_prior_mean_d_x_ndim_nunique_mat);

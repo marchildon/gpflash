@@ -19,7 +19,7 @@ namespace detail {
 //                    closed-form hp_sig2_k that reads their norm.
 //   sigma_inv_s      the back solve and recursive_dpotri_lower that turn the factor into Sigma^-1, then the
 //                    gradient inputs and tr(Psi). Gradient only.
-//   grad_s           the rest of calc_mll_hp_grad: the variance and kernel derivatives. Gradient only.
+//   grad_s           the rest of add_mll_hp_grad_inplace: the variance and kernel derivatives. Gradient only.
 //
 // Seconds, this package's default time unit. A consumer that wants another unit converts on its way out.
 //

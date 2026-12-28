@@ -103,10 +103,10 @@ class GpFlashConditionedModel(GpFlashModelMixin, Model, FantasizeMixin):
             self._state.sig2_f_val.to(X_cond_tensor).expand(n_obs) if noise is None else noise.squeeze(-1).detach()
         )
         batch_shape = torch.broadcast_shapes(X_cond_tensor.shape[:-2], noise_tensor.shape[:-1])
-        # One call over every batch's observations, since D is per point; GpFlash takes (n_dim, n_obs).
+        # One call over every batch's observations, since D is per point.
         X_obs_array = X_cond_tensor.detach().expand(*batch_shape, n_obs, n_dim).reshape(-1, n_dim).cpu().numpy()
         noise_array = noise_tensor.expand(*batch_shape, n_obs).reshape(-1).cpu().numpy()
-        obs_nugget_noise_array = self._state.gp_posterior.calc_obs_nugget_noise_vec(X_obs_array.T, noise_array)
+        obs_nugget_noise_array = self._state.gp_posterior.calc_obs_nugget_noise_vec(X_obs_array, noise_array)
         return torch.as_tensor(obs_nugget_noise_array, dtype=X_cond_tensor.dtype, device=X_cond_tensor.device).reshape(
             *batch_shape, n_obs
         )

@@ -51,7 +51,7 @@ class GpFlashSamplePath(SamplePath):
             # all paths together, rather than once per path.
             X_shared_mat = x.detach().cpu().contiguous().reshape(-1, n_dim)
             path_val_mat = torch.as_tensor(
-                self._sample_paths.eval(X_shared_mat.numpy().T), dtype=torch.float64, device=x.device
+                self._sample_paths.eval(X_shared_mat.numpy()), dtype=torch.float64, device=x.device
             )  # (n_lead * n_point, n_path)
             lead_shape = x_batch_shape[:n_lead_dim]
             path_val_tensor = path_val_mat.reshape(*lead_shape, n_point, *self.sample_shape)

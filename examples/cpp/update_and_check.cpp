@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstdio>
 
-#include "gpflash/optimization/HpOptimizer.hpp"
+#include "gpflash/GpFlash.hpp"
 
 namespace {
 

@@ -31,8 +31,8 @@ inline arma::vec calc_psi_diag_vec(const arma::vec& lin_sol_sigma_residual_vec, 
     return 0.5 * (arma::square(lin_sol_sigma_residual_vec) - Sigma_inv_mat_lower.diag());
 }
 
-// tr(Psi) in O(n_row), reading only Sigma^-1's diagonal. calc_mll_hp_grad sums calc_psi_diag_vec instead, and for a
-// gradient-enhanced model calc_psi_diag_row_sums; the tests use this.
+// tr(Psi) in O(n_row), reading only Sigma^-1's diagonal. add_mll_hp_grad_inplace sums calc_psi_diag_vec instead, and
+// for a gradient-enhanced model calc_psi_diag_row_sums; the tests use this.
 inline double calc_trace_psi(const arma::vec& lin_sol_sigma_residual_vec, const arma::mat& Sigma_inv_mat_lower) {
     const int n_row = static_cast<int>(Sigma_inv_mat_lower.n_rows);
     double trace_sigma_inv = 0.0;
@@ -43,7 +43,7 @@ inline double calc_trace_psi(const arma::vec& lin_sol_sigma_residual_vec, const 
 
 // d(MLL)/d(sigma_f^2) = <Psi, d(Sigma)/d(sigma_f^2)> for a gradient-free model. That derivative is the identity, so
 // the contraction is tr(Psi) unchanged. Named rather than assigned at the call site, so the equality is stated where it
-// holds. Where K_corr holds the noise, calc_mll_hp_grad scales it by (1 + eta) and adds the eta term.
+// holds. Where K_corr holds the noise, fill_mll_variance_grad scales it by (1 + eta) and adds the eta term.
 inline double calc_d_mll_d_hp_sig2_f_val(const double trace_psi) { return trace_psi; }
 
 // <Psi, Sigma> = (r^T Sigma^-1 r - n_row) / 2, from <v_res v_res^T, Sigma> = r^T Sigma^-1 r and

@@ -9,9 +9,9 @@
  * Periodic); it is not changed into a density of the searched logarithm, so it has no Jacobian term.
  *
  * Four kinds, GPyTorch's LogNormalPrior, GammaPrior, HalfCauchyPrior and NormalPrior on the same quantity. A new one
- * adds an enumerator, its parameters to HpPrior, and a case to check_hp_prior, calc_ln_prior_const, calc_ln_prior_val,
- * calc_d_ln_prior_d_ln_quantity and calc_hp_prior_hash in HpOptimizer.hpp; nothing else in the C++ library dispatches
- * on the kind.
+ * adds an enumerator, its parameters and factory to HpPrior, and a case to check_hp_prior, calc_ln_prior_const,
+ * calc_ln_prior_val, calc_d_ln_prior_d_ln_quantity and calc_hp_prior_hash in HpOptimizer.hpp; nothing else in the C++
+ * library dispatches on the kind.
  */
 #pragma once
 
@@ -35,8 +35,8 @@ enum class HpPriorKind {
     End,         // one past the last, so the range check needs no per-value maintenance
 };
 
-// A prior on every component of one hyperparameter block. Each kind reads its own parameters, and the others are
-// unread.
+// A prior on every component of one hyperparameter block, such as HpPrior::log_normal(0.0, 1.0). Each kind reads its
+// own parameters, which its factory below takes, and the others are unread.
 struct HpPrior {
     HpPriorKind kind = HpPriorKind::None;
     double ln_mean = 0.0;        // LogNormal: mean of the logarithm of the quantity
@@ -46,6 +46,37 @@ struct HpPrior {
     double scale = 1.0;          // HalfCauchy: scale
     double mean = 0.0;           // Normal: mean of the quantity
     double stddev = 1.0;         // Normal: standard deviation of the quantity
+
+    static HpPrior log_normal(const double ln_mean, const double ln_stddev) {
+        HpPrior hp_prior;
+        hp_prior.kind = HpPriorKind::LogNormal;
+        hp_prior.ln_mean = ln_mean;
+        hp_prior.ln_stddev = ln_stddev;
+        return hp_prior;
+    }
+
+    static HpPrior gamma(const double concentration, const double rate) {
+        HpPrior hp_prior;
+        hp_prior.kind = HpPriorKind::Gamma;
+        hp_prior.concentration = concentration;
+        hp_prior.rate = rate;
+        return hp_prior;
+    }
+
+    static HpPrior half_cauchy(const double scale) {
+        HpPrior hp_prior;
+        hp_prior.kind = HpPriorKind::HalfCauchy;
+        hp_prior.scale = scale;
+        return hp_prior;
+    }
+
+    static HpPrior normal(const double mean, const double stddev) {
+        HpPrior hp_prior;
+        hp_prior.kind = HpPriorKind::Normal;
+        hp_prior.mean = mean;
+        hp_prior.stddev = stddev;
+        return hp_prior;
+    }
 };
 
 // One prior per HpBlock, indexed by the block. A block without one holds HpPriorKind::None.
@@ -179,8 +210,8 @@ inline bool is_hp_prior_read(
 
 // Whether the fit reads any prior: without one, it maximizes the MLL alone.
 inline bool has_read_hp_prior(const HpOptzLayout& hp_optz_layout, const HpPriorByBlock& hp_prior_by_block) {
-    for (int i_block = 0; i_block < N_HP_BLOCK; ++i_block)
-        if (is_hp_prior_read(hp_optz_layout, hp_prior_by_block, static_cast<HpBlock>(i_block))) return true;
+    for (const HpBlock hp_block : all_hp_blocks())
+        if (is_hp_prior_read(hp_optz_layout, hp_prior_by_block, hp_block)) return true;
 
     return false;
 }
@@ -195,11 +226,10 @@ inline double calc_ln_prior_sum(
     if (d_ln_prior_d_ln_hp_vec_out) d_ln_prior_d_ln_hp_vec_out->zeros(ln_hp_optz_vec.n_elem);
 
     double ln_prior_sum = 0.0;
-    for (int i_block = 0; i_block < N_HP_BLOCK; ++i_block) {
-        const HpBlock hp_block = static_cast<HpBlock>(i_block);
+    for (const HpBlock hp_block : all_hp_blocks()) {
         if (!is_hp_prior_read(hp_optz_layout, hp_prior_by_block, hp_block)) continue;
 
-        const HpPrior& hp_prior = hp_prior_by_block[i_block];
+        const HpPrior& hp_prior = hp_prior_by_block[static_cast<int>(hp_block)];
         const double ln_prior_const = calc_ln_prior_const(hp_prior);
         const double d_ln_quantity_d_ln_hp = calc_d_ln_quantity_d_ln_hp(hp_block);
         const int i_hp_optz_first = hp_optz_layout.offset(hp_block);

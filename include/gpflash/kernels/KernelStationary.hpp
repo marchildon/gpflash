@@ -4,15 +4,14 @@
  *
  * This base owns the path from points to the kernel's input scalar and back:
  *
- *     the scaled squared distance as the input, over a matrix, a run, and a K column
+ *     the scaled squared distance as the input, over a run of pairs
  *     the unit diagonal every such kernel has, k(x, x) = 1
  *
  * A derived kernel still writes the value loops that turn that distance into k and c^(rdot):
  *
  *     calc_kern_val_inplace, calc_kern_val_and_common_rdot_inplace
  *
- * so K assembly makes a fixed number of virtual calls per column, with the per-element math inlined inside the
- * kernel.
+ * so K assembly makes two virtual calls per column, with the per-element math inlined inside the kernel.
  */
 #pragma once
 
@@ -42,23 +41,6 @@ class KernelStationary : public KernelBase {
         calc_sq_dist_run_inplace(kern_input_ptr, n_elem, sq_norm_ptr, sq_norm_shared);
     }
 
-    // One column of K: the scaled distances, then this kernel's value loop, written once here for every kernel on
-    // this base.
-    void calc_kmat_column_inplace(
-            double* GPFLASH_RESTRICT ydot_inner_prod_col_ptr,
-            const int n_below,
-            const double sq_norm_col,
-            const double* GPFLASH_RESTRICT sq_norm_below_ptr,
-            const double* hp_kern_extra_ptr,
-            double* GPFLASH_RESTRICT kern_common_rdot_col_ptr_out) const final {
-        calc_sq_dist_run_inplace(ydot_inner_prod_col_ptr, n_below, sq_norm_below_ptr, sq_norm_col);
-        if (kern_common_rdot_col_ptr_out)
-            calc_kern_val_and_common_rdot_inplace(
-                    ydot_inner_prod_col_ptr, n_below, hp_kern_extra_ptr, kern_common_rdot_col_ptr_out);
-        else
-            calc_kern_val_inplace(ydot_inner_prod_col_ptr, n_below, hp_kern_extra_ptr);
-    }
-
     // ── The diagonal ──────────────────────────────────────────────────────────
     double calc_kern_diag_val(const double /*ydot_sq_norm*/, const double* /*hp_kern_extra_ptr*/) const final {
         return 1.0;
@@ -72,8 +54,9 @@ class KernelStationary : public KernelBase {
    protected:
     KernelStationary() = default;
 
+   private:
     // The scaled squared distance, by the polarization identity, over a run of pairs sharing one point, clamped by
-    // detail::clamp_sq_dist. Non-virtual, so a kernel's column inlines it.
+    // detail::clamp_sq_dist.
     //
     // kern_input_ptr memory: IN: ydot_inner_prod, OUT: the scaled squared distance
     GPFLASH_SIMD_CLONES static void calc_sq_dist_run_inplace(

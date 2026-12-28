@@ -2,7 +2,8 @@
 // the method: the dense block written out entry by entry, or central differences of the kernel value itself. Each
 // behavior in its own function:
 //
-//    1) shape_factors            the three factors against their unfactored forms and differences of k, and the guard
+//    1) shape_factors            k against its closed form, each factor against differences of the one before it,
+//                                and their limits at rdot_norm = 0
 //    2) block_differences        the dense block used below, against mixed differences of k
 //    3) point_column_fill        K's lower triangle against the dense block, with every derivative and with some, and
 //                                no entry of the upper one written
@@ -20,10 +21,10 @@
 //   11) query_on_training_point  a query at a training point
 //   12) near_duplicate_pair      a pair just apart, which stays finite and accurate
 //   13) wide_gamma_range         inverse length scales orders of magnitude apart
-//   14) far_pair                 a pair so far apart that every factor is zero, while a square formed too early
-//   overflows 15) unsupported_kernels      every other kernel says so, and its methods refuse 16) threaded_batch a
-//   batch large enough to run its queries on threads, each query against its own
-//                                serial evaluation
+//   14) far_pair                 a pair so far apart that every factor is zero, where a square formed early overflows
+//   15) unsupported_kernels      every other kernel says so, and its methods refuse
+//   16) threaded_batch           a batch large enough to run its queries on threads, each query against its own serial
+//                                evaluation
 //   17) partial_post             k_* and its contraction with partial gradients, against the full model's kept rows
 //
 // Every case is a few points in at most three dimensions, and threaded_batch alone issues a thousand queries, so the
@@ -50,8 +51,8 @@ using gpflash_test::calc_max_err;
 using gpflash_test::calc_rdot_sq_norm;
 using gpflash_test::calc_rel_diff;
 using gpflash_test::DerCase;
-using gpflash_test::FactorFun;
 using gpflash_test::KernelCase;
+using gpflash_test::KernFactors;
 using gpflash_test::kTolExact;
 using gpflash_test::kTolFd;
 using gpflash_test::kTolReferenceImpl;
@@ -168,45 +169,33 @@ bool test_shape_factors(const KernelCase& kernel_case) {
             && arma::approx_equal(kern_common_rdot_without_vec, kern_common_rdot_vec, "absdiff", kTolExact)
             && arma::approx_equal(kern_common_rdot2_without_vec, kern_common_rdot2_vec, "absdiff", kTolExact);
 
-    double unfactored_err = 0.0;
+    double val_err = 0.0;
     double diff_err = 0.0;
     for (arma::uword i_elem = 0; i_elem < n_elem; ++i_elem) {
         const double rdot_norm = rdot_norm_vec(i_elem);
-        const double rdot_sq_norm = rdot_norm * rdot_norm;
-        unfactored_err = calc_max_err(
-                unfactored_err,
-                calc_rel_diff(
-                        kern_common_rdot_vec(i_elem),
-                        kernel_case.calc_kern_common_rdot(rdot_sq_norm, kernel_case.hp_kern_extra_ptr())));
-        unfactored_err = calc_max_err(
-                unfactored_err,
+        const double rdot_norm_plus = rdot_norm + kDiffStep;
+        const double rdot_norm_minus = rdot_norm - kDiffStep;
+        val_err = calc_max_err(
+                val_err, calc_rel_diff(kern_val_vec(i_elem), kernel_case.calc_kern_val(rdot_norm * rdot_norm)));
+
+        // Each factor is the derivative in rdot_norm of the one before it, over rdot_norm. The first is differenced
+        // from the closed form, and each of the others from a factor already checked.
+        const KernFactors factors_plus = kernel_case.calc_kern_factors(rdot_norm_plus * rdot_norm_plus);
+        const KernFactors factors_minus = kernel_case.calc_kern_factors(rdot_norm_minus * rdot_norm_minus);
+        const double kern_val_diff = kernel_case.calc_kern_val(rdot_norm_plus * rdot_norm_plus)
+                - kernel_case.calc_kern_val(rdot_norm_minus * rdot_norm_minus);
+        const double diff_scale = 1.0 / (2.0 * kDiffStep * rdot_norm);
+        diff_err = calc_max_err(diff_err, calc_rel_diff(kern_common_rdot_vec(i_elem), diff_scale * kern_val_diff));
+        diff_err = calc_max_err(
+                diff_err,
                 calc_rel_diff(
                         kern_common_rdot2_vec(i_elem),
-                        kernel_case.calc_kern_common_rdot2(rdot_sq_norm, kernel_case.hp_kern_extra_ptr())));
-        unfactored_err = calc_max_err(
-                unfactored_err,
+                        diff_scale * (factors_plus.kern_common_rdot - factors_minus.kern_common_rdot)));
+        diff_err = calc_max_err(
+                diff_err,
                 calc_rel_diff(
                         kern_common_rdot3_vec(i_elem),
-                        kernel_case.calc_kern_common_rdot3(rdot_sq_norm, kernel_case.hp_kern_extra_ptr())));
-
-        // Each factor is the derivative in rdot_norm of the one before it, over rdot_norm.
-        const auto calc_diff_over_rdot_norm = [&](const FactorFun factor_fun) {
-            const double rdot_norm_plus = rdot_norm + kDiffStep;
-            const double rdot_norm_minus = rdot_norm - kDiffStep;
-            const double diff = factor_fun(rdot_norm_plus * rdot_norm_plus, kernel_case.hp_kern_extra_ptr())
-                    - factor_fun(rdot_norm_minus * rdot_norm_minus, kernel_case.hp_kern_extra_ptr());
-            return diff / (2.0 * kDiffStep) / rdot_norm;
-        };
-        diff_err = calc_max_err(
-                diff_err,
-                std::fabs(calc_diff_over_rdot_norm(kernel_case.calc_kern_val) - kern_common_rdot_vec(i_elem)));
-        diff_err = calc_max_err(
-                diff_err,
-                std::fabs(calc_diff_over_rdot_norm(kernel_case.calc_kern_common_rdot) - kern_common_rdot2_vec(i_elem)));
-        diff_err = calc_max_err(
-                diff_err,
-                std::fabs(calc_diff_over_rdot_norm(kernel_case.calc_kern_common_rdot2) - kern_common_rdot3_vec(i_elem))
-                        / std::max(1.0, std::fabs(kern_common_rdot3_vec(i_elem))));
+                        diff_scale * (factors_plus.kern_common_rdot2 - factors_minus.kern_common_rdot2)));
     }
 
     // At rdot_norm = 0 the factors are pinned: Matern 5/2's c^(rdot3) is 0 by its guard, not its singular limit.
@@ -239,10 +228,10 @@ bool test_shape_factors(const KernelCase& kernel_case) {
             && std::isfinite(tiny_kern_common_rdot2) && std::isfinite(tiny_kern_common_rdot3);
 
     char detail[gpflash_test::kDetailLen];
-    std::snprintf(detail, sizeof(detail), "unfactored %.1e  differences %.1e", unfactored_err, diff_err);
+    std::snprintf(detail, sizeof(detail), "value %.1e  differences %.1e", val_err, diff_err);
     return report(
             name.c_str(),
-            is_loop_consistent && is_zero_right && is_tiny_finite && unfactored_err <= kTolExact && diff_err <= kTolFd,
+            is_loop_consistent && is_zero_right && is_tiny_finite && val_err <= kTolExact && diff_err <= kTolFd,
             detail);
 }
 
@@ -330,12 +319,8 @@ bool test_point_column_fill(const KernelCase& kernel_case) {
     return report(name.c_str(), pass, detail);
 }
 
-// The factors of the pair (i_train, j_train), by their definitions.
-struct PairFactors {
-    double kern_common_rdot, kern_common_rdot2, kern_common_rdot3;
-};
-
-PairFactors calc_pair_factors(
+// The factors of the pair (i_train, j_train).
+KernFactors calc_pair_factors(
         const KernelCase& kernel_case,
         const arma::mat& X_ndim_ntrain_mat,
         const arma::vec& hp_gamma_vec,
@@ -343,10 +328,7 @@ PairFactors calc_pair_factors(
         const int j_train) {
     const double rdot_sq_norm = calc_rdot_sq_norm(
             kernel_case, X_ndim_ntrain_mat.col(i_train) - X_ndim_ntrain_mat.col(j_train), hp_gamma_vec);
-    return PairFactors{
-            kernel_case.calc_kern_common_rdot(rdot_sq_norm, kernel_case.hp_kern_extra_ptr()),
-            kernel_case.calc_kern_common_rdot2(rdot_sq_norm, kernel_case.hp_kern_extra_ptr()),
-            kernel_case.calc_kern_common_rdot3(rdot_sq_norm, kernel_case.hp_kern_extra_ptr())};
+    return kernel_case.calc_kern_factors(rdot_sq_norm);
 }
 
 // Consumes the entry it checks, so what is left of the upper triangle must be unwritten.
@@ -363,9 +345,9 @@ bool test_factor_placement(const KernelCase& kernel_case) {
     // Two worked examples, literally. Every point has its derivative, so 0, 1, 2 own rows {0, 1}, {2, 3}, {4, 5}.
     const arma::mat X_worked_ndim_ntrain_mat = {{0.0, 0.3, 1.0}};
     const arma::vec hp_gamma_worked_vec = {1.2};
-    const PairFactors pair_10 = calc_pair_factors(kernel_case, X_worked_ndim_ntrain_mat, hp_gamma_worked_vec, 1, 0);
-    const PairFactors pair_20 = calc_pair_factors(kernel_case, X_worked_ndim_ntrain_mat, hp_gamma_worked_vec, 2, 0);
-    const PairFactors pair_21 = calc_pair_factors(kernel_case, X_worked_ndim_ntrain_mat, hp_gamma_worked_vec, 2, 1);
+    const KernFactors pair_10 = calc_pair_factors(kernel_case, X_worked_ndim_ntrain_mat, hp_gamma_worked_vec, 1, 0);
+    const KernFactors pair_20 = calc_pair_factors(kernel_case, X_worked_ndim_ntrain_mat, hp_gamma_worked_vec, 2, 0);
+    const KernFactors pair_21 = calc_pair_factors(kernel_case, X_worked_ndim_ntrain_mat, hp_gamma_worked_vec, 2, 1);
     arma::mat worked_mat = build_buffer_mat(
             kernel_case, X_worked_ndim_ntrain_mat, hp_gamma_worked_vec, /*store_hp_grad_factors=*/true);
     bool is_worked_right = take_entry(worked_mat, 0, 2, pair_21.kern_common_rdot);
@@ -405,13 +387,13 @@ bool test_factor_placement(const KernelCase& kernel_case) {
         arma::mat buffer_mat = build_buffer_mat(
                 kernel_case, X_ndim_ntrain_mat, hp_gamma_vec, /*store_hp_grad_factors=*/true, der_case);
         const int n_train_w_der = der_case.n_train_w_der > 0 ? der_case.n_train_w_der : n_train;
-        const int n_dim_w_der = der_case.n_dim_w_der > 0 ? der_case.n_dim_w_der : n_dim;
+        const int n_der = der_case.n_der > 0 ? der_case.n_der : n_dim;
         for (int j_train = 0; j_train < n_train; ++j_train) {
             const int n_below = n_train - 1 - j_train;
             const int n_below_w_der = std::max(n_train_w_der - 1 - j_train, 0);
-            const int idx_col_factor = n_below + n_below_w_der * n_dim_w_der;
+            const int idx_col_factor = n_below + n_below_w_der * n_der;
             for (int i_below = 0; i_below < n_below; ++i_below) {
-                const PairFactors pair =
+                const KernFactors pair =
                         calc_pair_factors(kernel_case, X_ndim_ntrain_mat, hp_gamma_vec, j_train + 1 + i_below, j_train);
                 is_rule_right = take_entry(buffer_mat, i_below, idx_col_factor, pair.kern_common_rdot) && is_rule_right;
                 if (j_train < n_train_w_der)
@@ -444,16 +426,16 @@ double calc_contraction_err(
     const arma::vec x_j_vec = hp_grad_inputs.X_ndim_ntrain_mat_ptr->col(idx_point_j);
     const arma::vec mirror_sign_vec = kernel_case.make_symmetry_spec(n_dim).mirror_sign_vec;
     const bool has_mirror = !mirror_sign_vec.is_empty();
+    const double* mirror_sign_ptr = nullptr;
+    if (has_mirror) mirror_sign_ptr = mirror_sign_vec.memptr();
 
     const arma::vec r_vec = has_mirror ? arma::vec(x_i_vec - mirror_sign_vec % x_j_vec) : arma::vec(x_i_vec - x_j_vec);
     const double rdot_sq_norm = calc_rdot_sq_norm(kernel_case, r_vec, hp_gamma_vec);
-    const double kern_common_rdot = kernel_case.calc_kern_common_rdot(rdot_sq_norm, kernel_case.hp_kern_extra_ptr());
-    double kern_common_rdot2 = kernel_case.calc_kern_common_rdot2(rdot_sq_norm, kernel_case.hp_kern_extra_ptr());
-    double kern_common_rdot3 = kernel_case.calc_kern_common_rdot3(rdot_sq_norm, kernel_case.hp_kern_extra_ptr());
+    KernFactors kern_factors = kernel_case.calc_kern_factors(rdot_sq_norm);
     const int n_train_w_der = hp_grad_inputs.kern_mat_row_layout.n_train_w_der;
     const bool is_i_w_der = idx_point_i < n_train_w_der, is_j_w_der = idx_point_j < n_train_w_der;
-    if (!is_i_w_der && !is_j_w_der) kern_common_rdot2 = arma::datum::nan;
-    if (!is_i_w_der || !is_j_w_der) kern_common_rdot3 = arma::datum::nan;
+    if (!is_i_w_der && !is_j_w_der) kern_factors.kern_common_rdot2 = arma::datum::nan;
+    if (!is_i_w_der || !is_j_w_der) kern_factors.kern_common_rdot3 = arma::datum::nan;
     const arma::uword n_blk_row = is_i_w_der ? adjoint_blk_mat.n_rows : 1;
     const arma::uword n_blk_col = is_j_w_der ? adjoint_blk_mat.n_cols : 1;
     const arma::mat adjoint_read_mat = adjoint_blk_mat.submat(0, 0, arma::size(n_blk_row, n_blk_col));
@@ -463,31 +445,18 @@ double calc_contraction_err(
     arma::vec contraction_vec(n_dim, arma::fill::zeros);
     arma::vec extra_contraction_vec(kernel_case.hp_kern_extra_vec.n_elem, arma::fill::zeros);
     double* extra_contraction_ptr = extra_contraction_vec.is_empty() ? nullptr : extra_contraction_vec.memptr();
-    if (has_mirror)
-        kernel_case.kern_fun.add_hp_grad_contribution_mirrored_with_f_grad(
-                hp_grad_inputs,
-                idx_point_i,
-                idx_point_j,
-                adjoint_blk_mat.memptr(),
-                kern_common_rdot,
-                kern_common_rdot2,
-                kern_common_rdot3,
-                mirror_sign_vec,
-                scratch_vec.memptr(),
-                contraction_vec.memptr(),
-                extra_contraction_ptr);
-    else
-        kernel_case.kern_fun.add_hp_grad_contribution_with_f_grad(
-                hp_grad_inputs,
-                idx_point_i,
-                idx_point_j,
-                adjoint_blk_mat.memptr(),
-                kern_common_rdot,
-                kern_common_rdot2,
-                kern_common_rdot3,
-                scratch_vec.memptr(),
-                contraction_vec.memptr(),
-                extra_contraction_ptr);
+    kernel_case.kern_fun.add_hp_grad_contribution_with_f_grad(
+            hp_grad_inputs,
+            idx_point_i,
+            idx_point_j,
+            adjoint_blk_mat.memptr(),
+            kern_factors.kern_common_rdot,
+            kern_factors.kern_common_rdot2,
+            kern_factors.kern_common_rdot3,
+            mirror_sign_ptr,
+            scratch_vec.memptr(),
+            contraction_vec.memptr(),
+            extra_contraction_ptr);
 
     const auto calc_blk_sum = [&](const KernelCase& at_case, const arma::vec& hp_gamma_at_vec) {
         arma::mat K_blk_mat;
@@ -614,6 +583,7 @@ bool test_duplicate_points(const KernelCase& kernel_case) {
             kern_common_rdot,
             kern_common_rdot2,
             kern_common_rdot3,
+            /*mirror_sign_ptr=*/nullptr,
             scratch_vec.memptr(),
             contraction_vec.memptr(),
             /*d_mll_d_hp_kern_extra_ptr=*/nullptr);
@@ -672,9 +642,7 @@ bool test_post_cross_covariance(const KernelCase& kernel_case) {
         for (int i_train = 0; i_train < n_train; ++i_train) {
             const arma::vec x_train_vec = X_ndim_ntrain_mat.col(i_train);
             const auto calc_kern = [&](const arma::vec& x_vec) {
-                return kernel_case.calc_kern_val(
-                        calc_rdot_sq_norm(kernel_case, x_post_vec - x_vec, hp_gamma_vec),
-                        kernel_case.hp_kern_extra_ptr());
+                return kernel_case.calc_kern_val(calc_rdot_sq_norm(kernel_case, x_post_vec - x_vec, hp_gamma_vec));
             };
             diff_err = calc_max_err(
                     diff_err, std::fabs(kern_post_vec(i_train * n_row_per_point) - calc_kern(x_train_vec)));
@@ -1217,6 +1185,7 @@ bool test_far_pair(const KernelCase& kernel_case, const double hp_gamma, const d
             /*kern_common_rdot=*/0.0,
             /*kern_common_rdot2=*/0.0,
             /*kern_common_rdot3=*/0.0,
+            /*mirror_sign_ptr=*/nullptr,
             scratch_vec.memptr(),
             contraction_vec.memptr(),
             extra_contraction_ptr);
@@ -1334,6 +1303,7 @@ bool test_unsupported_kernels() {
                            1.0,
                            1.0,
                            1.0,
+                           /*mirror_sign_ptr=*/nullptr,
                            scratch_vec.memptr(),
                            &kern_common_rdot,
                            nullptr);

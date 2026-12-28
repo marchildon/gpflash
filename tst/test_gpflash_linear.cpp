@@ -17,7 +17,7 @@
 #include "gpflash/kernels/KernelDispatch.hpp"
 #include "gpflash/posterior_build/PosteriorBuild.hpp"
 #include "gpflash/posterior_eval/GpPosterior.hpp"
-#include "gpflash/training/EvalMllDispatch.hpp"  // eval_mll
+#include "gpflash/training/EvalMll.hpp"  // eval_mll
 
 using gpflash_test::draw_uniform_vec;
 using gpflash_test::kCondBoundSlack;
@@ -177,7 +177,7 @@ bool test_posterior_vs_dense_reference(const char* name, const double sig2_f_val
     hp_val_struct.hp_gamma_vec = hp_gamma_vec;
     hp_val_struct.hp_sig2_k = 1.7;
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = gpflash::kernel::KernelId::Linear;
+    model_opts.kernel_spec = gpflash::kernel::KernelId::Linear;
     model_opts.cond_max = 1.0e6;
 
     const auto posterior = gpflash::make_posterior(train_data, hp_val_struct, model_opts);
@@ -290,7 +290,7 @@ bool test_posterior_grad_vs_fd(const char* name) {
     hp_val_struct.hp_gamma_vec = make_hp_gamma_vec(n_dim);
     hp_val_struct.hp_sig2_k = 1.7;
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = gpflash::kernel::KernelId::Linear;
+    model_opts.kernel_spec = gpflash::kernel::KernelId::Linear;
     model_opts.cond_max = 1.0e6;
     const auto posterior = gpflash::make_posterior(train_data, hp_val_struct, model_opts);
 
@@ -365,7 +365,7 @@ bool test_recovers_linear_function(const char* name) {
     hp_val_struct.hp_gamma_vec = arma::vec(n_dim, arma::fill::ones);
     hp_val_struct.hp_sig2_k = 1.0;  // the posterior always needs it supplied, noise or not
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = gpflash::kernel::KernelId::Linear;
+    model_opts.kernel_spec = gpflash::kernel::KernelId::Linear;
     model_opts.cond_max = 1.0e12;  // a light nugget: the recovery is exact only as eta goes to zero
     const auto posterior = gpflash::make_posterior(train_data, hp_val_struct, model_opts);
 
@@ -397,7 +397,7 @@ bool test_origin_training_point_accepted(const char* name) {
     hp_val_struct.hp_gamma_vec = make_hp_gamma_vec(n_dim);
     hp_val_struct.hp_sig2_k = 1.7;
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = gpflash::kernel::KernelId::Linear;
+    model_opts.kernel_spec = gpflash::kernel::KernelId::Linear;
 
     bool raised = false;
     double mll = arma::datum::nan, mean_post = arma::datum::nan, var_post = arma::datum::nan;

@@ -26,14 +26,16 @@ def eval_post(
     include_mean_model_var: bool = False,
     *,
     return_var: bool = True,
+    include_noise: bool = False,
 ) -> tuple[Tensor, Tensor | None]:
     """The posterior mean and variance at (n_post, n_dim) points, each (n_post), differentiable in the points.
-    include_mean_model_var adds the uncertainty in the mean model weights to the variance (PosteriorOptions).
+    include_mean_model_var adds the uncertainty in the mean model weights to the variance, and include_noise the
+    noise variance, for new measurements rather than the target function (PosteriorOptions).
     return_var=False returns None for the variance and skips its O(n_train^2) solve per point, which is also what a
     posterior loaded from a mean-only cache file can serve."""
     _check_query_tensor(X_post_mat, 2, "X_post_mat", "(n_post, n_dim)")
     mean_vec, var_vec = _MarginalPosterior.apply(
-        X_post_mat, gp_posterior, include_mean_model_var, return_var, _needs_grad(X_post_mat)
+        X_post_mat, gp_posterior, include_mean_model_var, include_noise, return_var, _needs_grad(X_post_mat)
     )
     return mean_vec, var_vec if return_var else None
 
@@ -45,13 +47,15 @@ def eval_joint_post(
     *,
     add_cov_nugget: bool = True,
     include_mean_model_var: bool = False,
+    include_noise: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """The joint posterior of each group of (n_group, n_joint, n_dim) points, led by any (n_shared, n_dim) shared
     points X_shared_mat: the means, (n_group, n_shared + n_joint), and the covariances, (n_group, n_shared + n_joint,
     n_shared + n_joint), differentiable in the points. The shared points are evaluated once rather than per group, and
     their gradient sums over the groups. X_shared_mat may instead be (n_set, n_shared, n_dim) sets, group g led by set
     g // (n_group // n_set), with n_set dividing n_group. add_cov_nugget adds the nugget that bounds each covariance's
-    condition number, and include_mean_model_var the uncertainty in the mean model weights (JointPosteriorOptions)."""
+    condition number, include_mean_model_var the uncertainty in the mean model weights, and include_noise the noise of
+    new measurements (JointPosteriorOptions)."""
     _check_query_tensor(X_post_tensor, 3, "X_post_tensor", "(n_group, n_joint, n_dim)")
     if X_shared_mat is None:
         X_shared_mat = X_post_tensor.new_zeros((0, X_post_tensor.shape[-1]))
@@ -61,7 +65,7 @@ def eval_joint_post(
         _check_query_tensor(X_shared_mat, 2, "X_shared_mat", "(n_shared, n_dim) or (n_set, n_shared, n_dim)")
     needs_grad = _needs_grad(X_post_tensor) or _needs_grad(X_shared_mat)
     return _JointPosterior.apply(
-        X_post_tensor, X_shared_mat, gp_posterior, add_cov_nugget, include_mean_model_var, needs_grad
+        X_post_tensor, X_shared_mat, gp_posterior, add_cov_nugget, include_mean_model_var, include_noise, needs_grad
     )
 
 
@@ -72,6 +76,7 @@ def eval_joint_post_blocks(
     *,
     add_cov_nugget: bool = True,
     include_mean_model_var: bool = False,
+    include_noise: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """eval_joint_post with the covariances in blocks, the shared block held once (return_cov_blocks): the means,
     (n_group, n_shared + n_joint); the shared block S, (n_shared, n_shared); each group's joint-by-shared block B_g,
@@ -82,7 +87,7 @@ def eval_joint_post_blocks(
     _check_query_tensor(X_shared_mat, 2, "X_shared_mat", "(n_shared, n_dim)")
     needs_grad = _needs_grad(X_post_tensor) or _needs_grad(X_shared_mat)
     return _JointPosteriorBlocks.apply(
-        X_post_tensor, X_shared_mat, gp_posterior, add_cov_nugget, include_mean_model_var, needs_grad
+        X_post_tensor, X_shared_mat, gp_posterior, add_cov_nugget, include_mean_model_var, include_noise, needs_grad
     )
 
 
@@ -106,22 +111,21 @@ def eval_mll(
     hp_sig2_f_val: Tensor | None = None,
     hp_kern_extra_vec: Tensor | None = None,
     hp_sig2_f_grad: Tensor | None = None,
+    hp_kern_weight_vec: Tensor | None = None,
 ) -> Tensor:
     """The marginal log likelihood of train_data at these hyperparameters, a 0-dim tensor differentiable in each, for
     a fit or a sampler in torch such as NUTS. The priors are the caller's to add.
 
-    hp_gamma_vec is (n_dim), and hp_kern_extra_vec (n_hp_kern_extra) for a kernel with extras. A noise variance is
-    required where train_data asks it estimated (sig2_f_val < 0 with no sig2_f_val_vec; sig2_f_grad < 0 with gradient
-    data), and must be None otherwise. On noise-free data hp_sig2_k takes its closed form: the tensor's value is not
-    read and its gradient is 0, so the MLL is flat in it. gpflash.eval_mll(...).hp_sig2_k is that closed form, the
-    value make_posterior needs."""
+    hp_gamma_vec is (n_dim), and hp_kern_extra_vec (n_hp_kern_extra) for a kernel with extras. A sum of products of
+    kernels has hp_gamma_vec as HpVal's, and hp_kern_weight_vec, (n_term - 1). A noise variance is required where
+    train_data asks it estimated (sig2_f_val or sig2_f_grad "estimate"), and must be None otherwise. On
+    noise-free data hp_sig2_k takes its closed form: the tensor's value is not read and its gradient is 0, so the MLL is
+    flat in it. gpflash.eval_mll(...).hp_sig2_k is that closed form, the value make_posterior needs."""
     _check_hp_tensor(hp_gamma_vec, 1, "hp_gamma_vec")
     _check_hp_tensor(hp_sig2_k, 0, "hp_sig2_k")
-    is_sig2_f_val_estimated = train_data.sig2_f_val < 0.0 and len(train_data.sig2_f_val_vec) == 0
-    is_sig2_f_grad_estimated = train_data.sig2_f_grad < 0.0 and train_data.f_grad_train_ndimwder_ntrainwder_mat.size > 0
     for hp_tensor, is_estimated, name in (
-        (hp_sig2_f_val, is_sig2_f_val_estimated, "hp_sig2_f_val"),
-        (hp_sig2_f_grad, is_sig2_f_grad_estimated, "hp_sig2_f_grad"),
+        (hp_sig2_f_val, isinstance(train_data.sig2_f_val, str), "hp_sig2_f_val"),
+        (hp_sig2_f_grad, isinstance(train_data.sig2_f_grad, str), "hp_sig2_f_grad"),
     ):
         if is_estimated and hp_tensor is None:
             raise ValueError(f"train_data asks its noise variance estimated, so {name} is a hyperparameter: pass it.")
@@ -133,7 +137,11 @@ def eval_mll(
         hp_kern_extra_vec = hp_gamma_vec.new_zeros(0)
     else:
         _check_hp_tensor(hp_kern_extra_vec, 1, "hp_kern_extra_vec")
-    hp_tensor_tuple = (hp_gamma_vec, hp_kern_extra_vec, hp_sig2_k, hp_sig2_f_val, hp_sig2_f_grad)
+    if hp_kern_weight_vec is None:
+        hp_kern_weight_vec = hp_gamma_vec.new_zeros(0)
+    else:
+        _check_hp_tensor(hp_kern_weight_vec, 1, "hp_kern_weight_vec")
+    hp_tensor_tuple = (hp_gamma_vec, hp_kern_extra_vec, hp_kern_weight_vec, hp_sig2_k, hp_sig2_f_val, hp_sig2_f_grad)
     needs_grad = any(hp_tensor is not None and _needs_grad(hp_tensor) for hp_tensor in hp_tensor_tuple)
     return _MarginalLogLikelihood.apply(*hp_tensor_tuple, train_data, model_opts, needs_grad)
 
@@ -193,24 +201,26 @@ class _MarginalPosterior(torch.autograd.Function):
         X_post_mat: Tensor,
         gp_posterior: _core.GpPosterior,
         include_mean_model_var: bool,
+        include_noise: bool,
         return_var: bool,
         needs_grad: bool,
     ) -> tuple[Tensor, Tensor]:
         post_opts = _core.PosteriorOptions()
         post_opts.return_var = return_var
         post_opts.include_mean_model_var = include_mean_model_var
+        post_opts.include_noise = include_noise
         post_opts.return_mean_grad = needs_grad
         post_opts.return_var_grad = needs_grad and return_var
-        # The transpose of a C-ordered array is column-major, so the points reach GpFlash without a copy.
+        # GpFlash reads a C-ordered array in place.
         X_post_points_mat = X_post_mat.detach().cpu().contiguous().numpy()
-        posterior_result = gp_posterior.eval(X_post_points_mat.T, post_opts)
+        posterior_result = gp_posterior.eval(X_post_points_mat, post_opts)
         device = X_post_mat.device
         if needs_grad:
             # The variance's gradient only where the variance was asked for.
-            d_post_d_x_post_array_list = [posterior_result.d_mean_post_d_x_post_ndim_npost_mat]
+            d_post_d_x_post_array_list = [posterior_result.d_mean_post_d_x_post_npost_ndim_mat]
             if return_var:
-                d_post_d_x_post_array_list.append(posterior_result.d_var_post_d_x_post_ndim_npost_mat)
-            ctx.save_for_backward(*(_as_tensor(array.T, device) for array in d_post_d_x_post_array_list))
+                d_post_d_x_post_array_list.append(posterior_result.d_var_post_d_x_post_npost_ndim_mat)
+            ctx.save_for_backward(*(_as_tensor(array, device) for array in d_post_d_x_post_array_list))
         # Without the variance, an empty tensor that eval_post drops.
         var_vec = _as_tensor(posterior_result.var_post_vec, device)
         if not return_var:
@@ -221,7 +231,7 @@ class _MarginalPosterior(torch.autograd.Function):
     @_first_derivative_only
     def backward(
         ctx: Any, g_mean_vec: Tensor | None, g_var_vec: Tensor | None
-    ) -> tuple[Tensor, None, None, None, None]:
+    ) -> tuple[Tensor, None, None, None, None, None]:
         # Each point's mean and variance depend on that point alone, so the gradient is a weighted sum per row.
         d_mean_post_d_x_post_mat = ctx.saved_tensors[0]
         g_X_post_mat = torch.zeros_like(d_mean_post_d_x_post_mat)
@@ -229,7 +239,7 @@ class _MarginalPosterior(torch.autograd.Function):
             g_X_post_mat = g_X_post_mat + g_mean_vec.unsqueeze(-1) * d_mean_post_d_x_post_mat
         if g_var_vec is not None and len(ctx.saved_tensors) == 2:
             g_X_post_mat = g_X_post_mat + g_var_vec.unsqueeze(-1) * ctx.saved_tensors[1]
-        return g_X_post_mat, None, None, None, None
+        return g_X_post_mat, None, None, None, None, None
 
 
 class _SamplePathsPaired(torch.autograd.Function):
@@ -241,12 +251,12 @@ class _SamplePathsPaired(torch.autograd.Function):
         idx_path_vec: np.ndarray,
         needs_grad: bool,
     ) -> Tensor:
-        # The transpose of a C-ordered array is column-major, so the points reach GpFlash without a copy.
+        # GpFlash reads a C-ordered array in place.
         X_post_points_mat = X_post_mat.detach().cpu().contiguous().numpy()
-        sample_path_result = sample_paths.eval_paired(X_post_points_mat.T, idx_path_vec, needs_grad)
+        sample_path_result = sample_paths.eval_paired(X_post_points_mat, idx_path_vec, needs_grad)
         device = X_post_mat.device
         if needs_grad:
-            ctx.save_for_backward(_as_tensor(sample_path_result.d_path_val_d_x_post_ndim_npost_mat.T, device))
+            ctx.save_for_backward(_as_tensor(sample_path_result.d_path_val_d_x_post_npost_ndim_mat, device))
         return _as_tensor(sample_path_result.path_val_vec, device)
 
     @staticmethod
@@ -266,19 +276,20 @@ class _JointPosterior(torch.autograd.Function):
         gp_posterior: _core.GpPosterior,
         add_cov_nugget: bool,
         include_mean_model_var: bool,
+        include_noise: bool,
         needs_grad: bool,
     ) -> tuple[Tensor, Tensor]:
         joint_post_opts = _core.JointPosteriorOptions()
         joint_post_opts.keep_grad_data = needs_grad
         joint_post_opts.add_cov_nugget = add_cov_nugget
         joint_post_opts.include_mean_model_var = include_mean_model_var
-        # A C-ordered (n_group, n_joint, n_dim) array's transpose is the (n_dim, n_joint, n_group) column-major cube
-        # GpFlash takes, so the points reach it without a copy, as do the shared points, (n_shared, n_dim), or sets,
-        # (n_set, n_shared, n_dim). Each result is copied once by the binding, and its transpose is a view.
+        joint_post_opts.include_noise = include_noise
+        # GpFlash reads C-ordered arrays in place: the points, (n_group, n_joint, n_dim), and the shared points,
+        # (n_shared, n_dim), or sets of them, (n_set, n_shared, n_dim).
         X_post_points_cube = X_post_tensor.detach().cpu().contiguous().numpy()
         X_shared_points_array = X_shared_mat.detach().cpu().contiguous().numpy()
         joint_post_eval = gp_posterior.eval_joint_post(
-            X_post_points_cube.T, joint_post_opts, X_shared_points_array.T if X_shared_points_array.size else None
+            X_post_points_cube, joint_post_opts, X_shared_points_array if X_shared_points_array.size else None
         )
         joint_post_result = joint_post_eval.result()
         if needs_grad:
@@ -287,18 +298,17 @@ class _JointPosterior(torch.autograd.Function):
             ctx.n_group_point = X_shared_mat.shape[-2] + X_post_tensor.shape[1]
             ctx.n_group, ctx.device = X_post_tensor.shape[0], X_post_tensor.device
 
-        # Each covariance is exactly symmetric, so the transpose of the cube is each group's covariance.
         device = X_post_tensor.device
         return (
-            _as_tensor(joint_post_result.mean_ngrouppoint_ngroup_mat.T, device),
-            _as_tensor(joint_post_result.cov_ngrouppoint_ngrouppoint_ngroup_cube.T, device),
+            _as_tensor(joint_post_result.mean_ngroup_ngrouppoint_mat, device),
+            _as_tensor(joint_post_result.cov_ngroup_ngrouppoint_ngrouppoint_cube, device),
         )
 
     @staticmethod
     @_first_derivative_only
     def backward(
         ctx: Any, g_mean_mat: Tensor | None, g_cov_tensor: Tensor | None
-    ) -> tuple[Tensor, Tensor, None, None, None, None]:
+    ) -> tuple[Tensor, Tensor, None, None, None, None, None]:
         n_group, n_group_point = ctx.n_group, ctx.n_group_point
         g_mean_array = np.zeros((n_group, n_group_point)) if g_mean_mat is None else g_mean_mat.detach().cpu().numpy()
         g_cov_array = (
@@ -306,16 +316,13 @@ class _JointPosterior(torch.autograd.Function):
             if g_cov_tensor is None
             else g_cov_tensor.detach().cpu().numpy()
         )
-        # Transposed to GpFlash's layout, as in forward. Each slice arrives as G^T, which gives the same gradient as G:
-        # only G's symmetric part and trace enter it.
-        joint_post_grad = ctx.joint_post_eval.calc_d_obj_d_x_post(
-            np.ascontiguousarray(g_mean_array).T, np.ascontiguousarray(g_cov_array).T
-        )
+        joint_post_grad = ctx.joint_post_eval.calc_d_obj_d_x_post(g_mean_array, g_cov_array)
 
-        # The shared gradient's (n_dim, n_shared n_set) columns, set after set, transposed are the sets' rows.
+        # The shared gradient has the sets' rows one set after the other.
         return (
-            _as_tensor(joint_post_grad.d_obj_d_x_post_ndim_njoint_ngroup_cube.T, ctx.device),
-            _as_tensor(joint_post_grad.d_obj_d_x_shared_ndim_nshared_mat.T.reshape(ctx.X_shared_shape), ctx.device),
+            _as_tensor(joint_post_grad.d_obj_d_x_post_ngroup_njoint_ndim_cube, ctx.device),
+            _as_tensor(joint_post_grad.d_obj_d_x_shared_nshared_ndim_mat.reshape(ctx.X_shared_shape), ctx.device),
+            None,
             None,
             None,
             None,
@@ -332,17 +339,19 @@ class _JointPosteriorBlocks(torch.autograd.Function):
         gp_posterior: _core.GpPosterior,
         add_cov_nugget: bool,
         include_mean_model_var: bool,
+        include_noise: bool,
         needs_grad: bool,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         joint_post_opts = _core.JointPosteriorOptions()
         joint_post_opts.keep_grad_data = needs_grad
         joint_post_opts.add_cov_nugget = add_cov_nugget
         joint_post_opts.include_mean_model_var = include_mean_model_var
+        joint_post_opts.include_noise = include_noise
         joint_post_opts.return_cov_blocks = True
         X_post_points_cube = X_post_tensor.detach().cpu().contiguous().numpy()
         X_shared_points_mat = X_shared_mat.detach().cpu().contiguous().numpy()
         joint_post_eval = gp_posterior.eval_joint_post(
-            X_post_points_cube.T, joint_post_opts, X_shared_points_mat.T if len(X_shared_points_mat) else None
+            X_post_points_cube, joint_post_opts, X_shared_points_mat if len(X_shared_points_mat) else None
         )
         joint_post_result = joint_post_eval.result()
         n_group, n_joint, n_shared = X_post_tensor.shape[0], X_post_tensor.shape[1], X_shared_mat.shape[0]
@@ -351,14 +360,13 @@ class _JointPosteriorBlocks(torch.autograd.Function):
             ctx.shape_tuple = (n_group, n_joint, n_shared)
             ctx.device = X_post_tensor.device
 
-        # GpFlash's column-major (a, b, n_group) cube, transposed, is (n_group, b, a): the joint-by-shared blocks, and
-        # the joint blocks, which are symmetric. The shapes hold with no shared or no joint points too.
+        # The shapes hold with no shared or no joint points too.
         device = X_post_tensor.device
         return (
-            _as_tensor(joint_post_result.mean_ngrouppoint_ngroup_mat.T, device),
+            _as_tensor(joint_post_result.mean_ngroup_ngrouppoint_mat, device),
             _as_tensor(joint_post_result.cov_shared_nshared_nshared_mat, device),
-            _as_tensor(joint_post_result.cov_shared_joint_nshared_njoint_ngroup_cube.T, device),
-            _as_tensor(joint_post_result.cov_joint_njoint_njoint_ngroup_cube.T, device),
+            _as_tensor(joint_post_result.cov_joint_shared_ngroup_njoint_nshared_cube, device),
+            _as_tensor(joint_post_result.cov_joint_ngroup_njoint_njoint_cube, device),
             _as_tensor(joint_post_result.cov_eta_vec, device),
         )
 
@@ -371,26 +379,24 @@ class _JointPosteriorBlocks(torch.autograd.Function):
         g_cov_joint_shared_tensor: Tensor | None,
         g_cov_joint_tensor: Tensor | None,
         g_cov_eta_vec: Tensor | None,
-    ) -> tuple[Tensor, Tensor, None, None, None, None]:
+    ) -> tuple[Tensor, Tensor, None, None, None, None, None]:
         n_group, n_joint, n_shared = ctx.shape_tuple
 
         def as_array(g_tensor: Tensor | None, shape: tuple[int, ...]) -> np.ndarray:
-            return np.zeros(shape) if g_tensor is None else np.ascontiguousarray(g_tensor.detach().cpu().numpy())
+            return np.zeros(shape) if g_tensor is None else g_tensor.detach().cpu().numpy()
 
-        # Transposed to GpFlash's layout, as in forward: (n_group, n_joint, n_shared) is its (n_shared, n_joint,
-        # n_group) shared-by-joint derivative. Each joint block's arrives as its transpose, which gives the same
-        # gradient.
         joint_post_grad = ctx.joint_post_eval.calc_d_obj_d_x_post_blocks(
-            as_array(g_mean_mat, (n_group, n_shared + n_joint)).T,
+            as_array(g_mean_mat, (n_group, n_shared + n_joint)),
             as_array(g_cov_shared_mat, (n_shared, n_shared)),
-            as_array(g_cov_joint_shared_tensor, (n_group, n_joint, n_shared)).T,
-            as_array(g_cov_joint_tensor, (n_group, n_joint, n_joint)).T,
+            as_array(g_cov_joint_shared_tensor, (n_group, n_joint, n_shared)),
+            as_array(g_cov_joint_tensor, (n_group, n_joint, n_joint)),
             as_array(g_cov_eta_vec, (n_group,)),
         )
 
         return (
-            _as_tensor(joint_post_grad.d_obj_d_x_post_ndim_njoint_ngroup_cube.T, ctx.device),
-            _as_tensor(joint_post_grad.d_obj_d_x_shared_ndim_nshared_mat.T, ctx.device),
+            _as_tensor(joint_post_grad.d_obj_d_x_post_ngroup_njoint_ndim_cube, ctx.device),
+            _as_tensor(joint_post_grad.d_obj_d_x_shared_nshared_ndim_mat, ctx.device),
+            None,
             None,
             None,
             None,
@@ -404,6 +410,7 @@ class _MarginalLogLikelihood(torch.autograd.Function):
         ctx: Any,
         hp_gamma_vec: Tensor,
         hp_kern_extra_vec: Tensor,
+        hp_kern_weight_vec: Tensor,
         hp_sig2_k: Tensor,
         hp_sig2_f_val: Tensor | None,
         hp_sig2_f_grad: Tensor | None,
@@ -414,6 +421,7 @@ class _MarginalLogLikelihood(torch.autograd.Function):
         hp_val_struct = _core.HpVal()
         hp_val_struct.hp_gamma_vec = hp_gamma_vec.detach().cpu().numpy()
         hp_val_struct.hp_kern_extra_vec = hp_kern_extra_vec.detach().cpu().numpy()
+        hp_val_struct.hp_kern_weight_vec = hp_kern_weight_vec.detach().cpu().numpy()
         hp_val_struct.hp_sig2_k = hp_sig2_k.item()
         if hp_sig2_f_val is not None:
             hp_val_struct.hp_sig2_f_val = hp_sig2_f_val.item()
@@ -423,7 +431,14 @@ class _MarginalLogLikelihood(torch.autograd.Function):
         if needs_grad:
             ctx.mll_hp_grad_struct = mll_result.mll_hp_grad_struct
             # Each gradient goes to its own input's dtype and device.
-            hp_tensor_tuple = (hp_gamma_vec, hp_kern_extra_vec, hp_sig2_k, hp_sig2_f_val, hp_sig2_f_grad)
+            hp_tensor_tuple = (
+                hp_gamma_vec,
+                hp_kern_extra_vec,
+                hp_kern_weight_vec,
+                hp_sig2_k,
+                hp_sig2_f_val,
+                hp_sig2_f_grad,
+            )
             ctx.like_list = [None if hp_tensor is None else hp_tensor.new_empty(0) for hp_tensor in hp_tensor_tuple]
         return torch.tensor(mll_result.mll, dtype=hp_gamma_vec.dtype, device=hp_gamma_vec.device)
 
@@ -441,9 +456,10 @@ class _MarginalLogLikelihood(torch.autograd.Function):
         return (
             scaled(mll_hp_grad_struct.d_mll_d_hp_gamma_vec, 0),
             scaled(mll_hp_grad_struct.d_mll_d_hp_kern_extra_vec, 1),
-            scaled(mll_hp_grad_struct.d_mll_d_hp_sig2_k, 2),
-            scaled(mll_hp_grad_struct.d_mll_d_hp_sig2_f_val, 3),
-            scaled(mll_hp_grad_struct.d_mll_d_hp_sig2_f_grad, 4),
+            scaled(mll_hp_grad_struct.d_mll_d_hp_kern_weight_vec, 2),
+            scaled(mll_hp_grad_struct.d_mll_d_hp_sig2_k, 3),
+            scaled(mll_hp_grad_struct.d_mll_d_hp_sig2_f_val, 4),
+            scaled(mll_hp_grad_struct.d_mll_d_hp_sig2_f_grad, 5),
             None,
             None,
             None,

@@ -17,7 +17,7 @@
 #include <cmath>      // std::floor
 
 #include "gpflash/core/Errors.hpp"                             // is_finite_val
-#include "gpflash/optimization/search_space/HpOptzLayout.hpp"  // HpOptzLayout, to_hp_optz_vec_from_blocks
+#include "gpflash/optimization/search_space/HpOptzLayout.hpp"  // HpOptzLayout, fill_hp_block_inplace
 #include "gpflash/optimization/search_space/OptzOptions.hpp"   // OptzOptions, XSpreadMethod, check_x_spread_options
 
 namespace gpflash {
@@ -91,15 +91,12 @@ inline arma::vec calc_x_spread_vec(
 
 // The unit of each entry of the optimizer's vector, as its logarithm: ln(s_d) for a searched hp_gamma component, 0
 // for every other entry. Empty where x_spread_vec is: every entry in its natural units.
+// x_spread_vec has the spread of each hp_gamma entry's input, (n_hp_gamma).
 inline arma::vec calc_ln_hp_unit_vec(const HpOptzLayout& hp_optz_layout, const arma::vec& x_spread_vec) {
     if (x_spread_vec.is_empty()) return arma::vec();
-    return to_hp_optz_vec_from_blocks(
-            hp_optz_layout,
-            arma::log(x_spread_vec),
-            arma::vec(static_cast<arma::uword>(hp_optz_layout.n_hp_kern_extra), arma::fill::zeros),
-            0.0,
-            0.0,
-            0.0);
+    arma::vec ln_hp_unit_vec(hp_optz_layout.n_hp_optz(), arma::fill::zeros);
+    fill_hp_block_inplace(hp_optz_layout, HpBlock::Gamma, arma::log(x_spread_vec), ln_hp_unit_vec);
+    return ln_hp_unit_vec;
 }
 
 }  // namespace detail

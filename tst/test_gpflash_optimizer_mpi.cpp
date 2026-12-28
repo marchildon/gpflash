@@ -50,8 +50,7 @@ gpflash::TrainingData build_train_data() {
 
 gpflash::OptzOptions build_optz_options() {
     gpflash::OptzOptions optz_opts;
-    optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::SqExp;
-    optz_opts.use_multistart = true;
+    optz_opts.model_options.kernel_spec = gpflash::kernel::KernelId::SqExp;
     optz_opts.n_ind_optz = kNIndOptz;
     return optz_opts;
 }
@@ -119,7 +118,7 @@ bool test_distributed_matches_serial(const char* name, const int n_rank, const b
     const gpflash::detail::MllOptzObjective optz_objective(train_data, optz_opts, "test");
     const gpflash::HpOptzLayout& hp_optz_layout = optz_objective.hp_optz_layout();
     const arma::vec x_center_vec = arma::zeros<arma::vec>(train_data.X_ndim_ntrain_mat.n_rows);
-    const gpflash::OptzRegion optz_region = gpflash::detail::build_optz_region(
+    const gpflash::OptzRegion optz_region = gpflash_test::build_optz_region(
             train_data,
             x_center_vec,
             arma::var(train_data.f_val_train_vec),
@@ -136,11 +135,11 @@ bool test_distributed_matches_serial(const char* name, const int n_rank, const b
         return arma::dot(curvature_vec, arma::square(offset_vec));
     };
     const gpflash::MultistartResult distributed_multistart = gpflash::detail::run_multistart(
-            optz_region, hp_optz_layout, quadratic_objective, optz_opts, gpflash::ParallelContext(), "test");
+            optz_region, hp_optz_layout, {quadratic_objective}, optz_opts, gpflash::ParallelContext(), "test");
     const gpflash::MultistartResult serial_multistart = gpflash::detail::run_multistart(
             optz_region,
             hp_optz_layout,
-            quadratic_objective,
+            {quadratic_objective},
             optz_opts,
             gpflash::ParallelContext(MPI_COMM_SELF),
             "test");
@@ -155,7 +154,10 @@ bool test_distributed_matches_serial(const char* name, const int n_rank, const b
                  arma::abs(distributed_multistart.start_field_mat - serial_multistart.start_field_mat).max()});
 
     // A real fit, which is what a caller reads.
-    const gpflash::MllOptzResult distributed_result = gpflash::select_hp_with_max_mll(train_data, optz_opts);
+    // Two optimizations at once on every process that has as many.
+    gpflash::OptzOptions at_once_opts = optz_opts;
+    at_once_opts.n_ind_optz_at_once = 2;
+    const gpflash::MllOptzResult distributed_result = gpflash::select_hp_with_max_mll(train_data, at_once_opts);
     const gpflash::MllOptzResult serial_result =
             gpflash::select_hp_with_max_mll(train_data, optz_opts, gpflash::ParallelContext(MPI_COMM_SELF));
     const double fit_mll_diff = std::fabs(distributed_result.mll() - serial_result.mll());
@@ -196,9 +198,12 @@ bool test_input_disagreement_reaches_all_process(const char* name, const int n_r
         Symmetry,
         MeanModelConstant,
         MeanModelDegree,
+        MeanModelPower,
+        HpBetaFixed,
         MeanModelEigMaxUbMethod,
         HpSig2KFixed,
         HpGammaFixed,
+        HpGammaIdxFixed,
         HpKernExtraFixed,
         HpPrior
     };
@@ -211,16 +216,19 @@ bool test_input_disagreement_reaches_all_process(const char* name, const int n_r
     const DissentCase dissent_case_list[] = {
             {DissentOn::CollectiveCount, "the number of independent optimizations"},
             {DissentOn::TrainingValue, "the training data"},
-            {DissentOn::Kernel, "the kernel id"},
+            {DissentOn::Kernel, "ModelOptions::kernel_spec"},
             {DissentOn::CondMax, "ModelOptions::cond_max"},
             {DissentOn::EigMaxUbMethod, "ModelOptions::kmat_eig_max_ub_method"},
             {DissentOn::Symmetry, "ModelOptions::symmetry_spec"},
             {DissentOn::MeanModelConstant, "ModelOptions::has_mean_model_constant"},
             {DissentOn::MeanModelDegree, "ModelOptions::mean_model_degree_vec"},
+            {DissentOn::MeanModelPower, "ModelOptions::mean_model_power_ndim_nterm_mat or hp_beta_fixed_vec"},
+            {DissentOn::HpBetaFixed, "ModelOptions::mean_model_power_ndim_nterm_mat or hp_beta_fixed_vec"},
             {DissentOn::MeanModelEigMaxUbMethod, "ModelOptions::mean_model_eig_max_ub_method"},
-            {DissentOn::HpSig2KFixed, "OptzOptions::hp_sig2_k_fixed"},
-            {DissentOn::HpGammaFixed, "OptzOptions::hp_gamma_fixed_vec"},
-            {DissentOn::HpKernExtraFixed, "OptzOptions::hp_kern_extra_fixed_vec"},
+            {DissentOn::HpSig2KFixed, "OptzOptions::hp_sig2_k.fixed_val_vec"},
+            {DissentOn::HpGammaFixed, "OptzOptions::hp_gamma.fixed_val_vec"},
+            {DissentOn::HpGammaIdxFixed, "OptzOptions::hp_gamma.idx_fixed_vec"},
+            {DissentOn::HpKernExtraFixed, "OptzOptions::hp_kern_extra.fixed_val_vec"},
             {DissentOn::HpPrior, "the priors"}};
 
     bool pass = true;
@@ -230,11 +238,14 @@ bool test_input_disagreement_reaches_all_process(const char* name, const int n_r
         gpflash::OptzOptions optz_opts = build_optz_options();
         gpflash::TrainingData train_data = build_train_data();
         // Every process fixes hp_sig2_k, so the search vectors keep one length and only the value can differ.
-        if (dissent_on == DissentOn::HpSig2KFixed) optz_opts.hp_sig2_k_fixed = 1.0;
+        if (dissent_on == DissentOn::HpSig2KFixed) optz_opts.hp_sig2_k.fixed_val_vec = 1.0;
         // Likewise one hp_gamma component. The kernel has no extras, so its fixed-value vector is not read, but every
         // process must still be given the same one.
-        if (dissent_on == DissentOn::HpGammaFixed) optz_opts.hp_gamma_fixed_vec = {1.0, -1.0};
-        if (dissent_on == DissentOn::HpKernExtraFixed) optz_opts.hp_kern_extra_fixed_vec = {1.0};
+        if (dissent_on == DissentOn::HpGammaFixed || dissent_on == DissentOn::HpGammaIdxFixed) {
+            optz_opts.hp_gamma.fixed_val_vec = {1.0};
+            optz_opts.hp_gamma.idx_fixed_vec = {0};
+        }
+        if (dissent_on == DissentOn::HpKernExtraFixed) optz_opts.hp_kern_extra.fixed_val_vec = {1.0};
         if (is_dissenting_process) {
             switch (dissent_on) {
                 case DissentOn::CollectiveCount:
@@ -246,7 +257,7 @@ bool test_input_disagreement_reaches_all_process(const char* name, const int n_r
                 // Matern52 declares as many hyperparameters as the SqExp the other processes hold, so every
                 // count the search compares still agrees and only the model comparison can catch this.
                 case DissentOn::Kernel:
-                    optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::Matern52;
+                    optz_opts.model_options.kernel_spec = gpflash::kernel::KernelId::Matern52;
                     break;
                 // Inside the accepted range, so the field checks pass on every process and leave the
                 // disagreement itself as the only thing to catch.
@@ -268,21 +279,31 @@ bool test_input_disagreement_reaches_all_process(const char* name, const int n_r
                 case DissentOn::MeanModelDegree:
                     optz_opts.model_options.mean_model_degree_vec = {1};
                     break;
+                case DissentOn::MeanModelPower:
+                    optz_opts.model_options.mean_model_power_ndim_nterm_mat =
+                            arma::ones<arma::umat>(train_data.X_ndim_ntrain_mat.n_rows, 1);
+                    break;
+                case DissentOn::HpBetaFixed:
+                    optz_opts.model_options.hp_beta_fixed_vec = {0.5};
+                    break;
                 case DissentOn::MeanModelEigMaxUbMethod:
                     optz_opts.model_options.mean_model_eig_max_ub_method = gpflash::EigMaxUbMethod::Gershgorin;
                     break;
                 case DissentOn::HpSig2KFixed:
-                    optz_opts.hp_sig2_k_fixed = 2.0;
+                    optz_opts.hp_sig2_k.fixed_val_vec = 2.0;
                     break;
                 case DissentOn::HpGammaFixed:
-                    optz_opts.hp_gamma_fixed_vec = {2.0, -1.0};
+                    optz_opts.hp_gamma.fixed_val_vec = {2.0};
+                    break;
+                case DissentOn::HpGammaIdxFixed:
+                    optz_opts.hp_gamma.idx_fixed_vec = {1};
                     break;
                 case DissentOn::HpKernExtraFixed:
-                    optz_opts.hp_kern_extra_fixed_vec = {2.0};
+                    optz_opts.hp_kern_extra.fixed_val_vec = {2.0};
                     break;
                 // A valid prior, which changes the objective but not the search vector's length.
                 case DissentOn::HpPrior:
-                    optz_opts.hp_gamma_prior.kind = gpflash::HpPriorKind::LogNormal;
+                    optz_opts.length_scale_prior.kind = gpflash::HpPriorKind::LogNormal;
                     break;
             }
         }
@@ -371,7 +392,7 @@ bool test_local_rejection_reaches_all_process(const char* name, const int n_rank
             "process " + std::to_string(n_rank - 1) + " of " + std::to_string(n_rank);
 
     gpflash::OptzOptions optz_opts = build_optz_options();
-    if (is_rejecting_process) optz_opts.rel_obj_tol = -1.0;
+    if (is_rejecting_process) optz_opts.local_optz.rel_obj_tol = -1.0;
 
     bool raised_expected_type = false;
     try {
@@ -414,7 +435,7 @@ bool test_start_failure_paths(const char* name, const int n_rank, const bool is_
     const gpflash::HpOptzLayout& hp_optz_layout = optz_objective.hp_optz_layout();
     const double f_val_train_residual_var = arma::var(train_data.f_val_train_vec);  // the constant mean model's
     const arma::vec x_center_vec = arma::zeros<arma::vec>(train_data.X_ndim_ntrain_mat.n_rows);
-    const gpflash::OptzRegion optz_region = gpflash::detail::build_optz_region(
+    const gpflash::OptzRegion optz_region = gpflash_test::build_optz_region(
             train_data,
             x_center_vec,
             f_val_train_residual_var,
@@ -438,7 +459,7 @@ bool test_start_failure_paths(const char* name, const int n_rank, const bool is_
     bool survived = true;
     try {
         multistart_result = gpflash::detail::run_multistart(
-                optz_region, hp_optz_layout, one_failing_objective, optz_opts, parallel_context, "test");
+                optz_region, hp_optz_layout, {one_failing_objective}, optz_opts, parallel_context, "test");
     } catch (...) {
         survived = false;
     }
@@ -473,7 +494,7 @@ bool test_start_failure_paths(const char* name, const int n_rank, const bool is_
     bool all_failed_raised = false;
     try {
         gpflash::detail::run_multistart(
-                optz_region, hp_optz_layout, always_failing_objective, optz_opts, parallel_context, "test");
+                optz_region, hp_optz_layout, {always_failing_objective}, optz_opts, parallel_context, "test");
     } catch (const gpflash::ErrorNumericalFailure&) {
         all_failed_raised = true;
     } catch (...) {
@@ -499,7 +520,7 @@ bool test_start_failure_paths(const char* name, const int n_rank, const bool is_
     bool defect_as_expected = false;
     try {
         gpflash::detail::run_multistart(
-                optz_region, hp_optz_layout, one_defective_objective, optz_opts, parallel_context, "test");
+                optz_region, hp_optz_layout, {one_defective_objective}, optz_opts, parallel_context, "test");
     } catch (const gpflash::ErrorNotImplemented&) {
         defect_as_expected = is_defective_process;
     } catch (const gpflash::ErrorPeerFailure& caught) {

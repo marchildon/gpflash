@@ -72,15 +72,12 @@ def gpflash_posterior(model, X_post_mat, sig2_f_val):
     """GpFlash's posterior at the fitted hyperparameters, in the model's original output units."""
     train_data = gpflash.TrainingData()
     X_train_mat = model.train_inputs[0]  # transformed, since the fit left the model in eval mode
-    train_data.X_ndim_ntrain_mat = X_train_mat.numpy().T
+    train_data.X_ntrain_ndim_mat = X_train_mat.numpy()
     train_data.f_val_train_vec = model.train_targets.numpy()
-    if np.ndim(sig2_f_val) == 0:
-        train_data.sig2_f_val = sig2_f_val
-    else:
-        train_data.sig2_f_val_vec = sig2_f_val
+    train_data.sig2_f_val = sig2_f_val
     posterior = gpflash.make_posterior_from_fit(train_data, model.mll_optz_result())
     X_post_transformed_mat = model.transform_inputs(X_post_mat) if hasattr(model, "input_transform") else X_post_mat
-    result = posterior.eval(X_post_transformed_mat.numpy().T)
+    result = posterior.eval(X_post_transformed_mat.numpy())
     Y_mean_val, Y_std_val = model.outcome_transform.means.item(), model.outcome_transform.stdvs.item()
     return result.mean_post_vec * Y_std_val + Y_mean_val, result.var_post_vec * Y_std_val**2
 
@@ -119,7 +116,7 @@ def test_fantasize(data):
 def test_inferred_noise_matches_gpflash(data, kernel_name):
     X_train_mat, Y_train_mat, X_post_mat = data
     model = fit(GpFlashFittedSingleTaskGP(X_train_mat, Y_train_mat, covar_module=KERNELS[kernel_name]()))
-    assert_matches_gpflash(model, X_post_mat, sig2_f_val=-1.0)
+    assert_matches_gpflash(model, X_post_mat, sig2_f_val="estimate")
 
 
 @pytest.mark.parametrize("kernel_name", list(KERNELS))
@@ -157,12 +154,12 @@ def test_input_transform_is_applied_before_the_fit(data):
         input_transform=Normalize(d=N_DIM, bounds=torch.tensor([[lb] * N_DIM, [ub] * N_DIM], dtype=torch.float64)),
     )
     fit(model)
-    assert_matches_gpflash(model, lb + (ub - lb) * X_post_mat, sig2_f_val=-1.0)
+    assert_matches_gpflash(model, lb + (ub - lb) * X_post_mat, sig2_f_val="estimate")
     # Fitted on the unit cube: the same model without the transform, held at this fit's hyperparameters, scores the
     # same objective, to the rounding of the transform.
     optz_opts = gpflash.OptzOptions()
     optz_opts.hp_val_init_struct = model.mll_optz_result().hp_val_struct
-    optz_opts.max_evals = 1  # a fit stopped after one evaluation stays at its start
+    optz_opts.local_optz.max_evals = 1  # a fit stopped after one evaluation stays at its start
     reference = fit(GpFlashFittedSingleTaskGP(X_train_mat, Y_train_mat, optz_opts=optz_opts))
     assert model.mll_optz_result().mll_plus_ln_prior() == pytest.approx(
         reference.mll_optz_result().mll_plus_ln_prior(), rel=1e-10
@@ -193,7 +190,7 @@ def test_constraints_bound_the_fit(data):
     assert hp_sig2_f_val == pytest.approx(noise_lb_val, rel=1e-6)
     noise_ref_val = hp_sig2_f_val + model.covar_module.outputscale.item() * mll_optz_result.kmat_eta
     assert model.likelihood.noise.item() == pytest.approx(noise_ref_val, rel=1e-12)
-    assert_matches_gpflash(model, X_post_mat, sig2_f_val=-1.0)
+    assert_matches_gpflash(model, X_post_mat, sig2_f_val="estimate")
 
 
 def test_noise_upper_bound_reached_loads(data):
@@ -226,7 +223,7 @@ def test_gpytorch_default_noise_floor_is_kept(data):
     Y_noise_free_mat = torch.sin(3.0 * X_train_mat).sum(dim=-1, keepdim=True)
     model = fit(GpFlashFittedSingleTaskGP(X_train_mat, Y_noise_free_mat, likelihood=GaussianLikelihood()))
     assert model.likelihood.noise.item() >= float(model.likelihood.noise_covar.raw_noise_constraint.lower_bound)
-    assert_matches_gpflash(model, X_post_mat, sig2_f_val=-1.0)
+    assert_matches_gpflash(model, X_post_mat, sig2_f_val="estimate")
 
 
 def test_constraint_outside_gpflash_bounds_is_refused(data):
@@ -242,14 +239,14 @@ def test_fixed_sig2_k_is_checked_against_the_outputscale_constraint(data):
     # outputscale, and one outside is refused before the fit rather than by GPyTorch when it is assigned.
     X_train_mat, Y_train_mat, X_post_mat = data
     optz_opts = gpflash.OptzOptions()
-    optz_opts.hp_sig2_k_fixed = 0.3
+    optz_opts.hp_sig2_k.fixed_val_vec = 0.3
     covar_module = ScaleKernel(RBFKernel(ard_num_dims=N_DIM), outputscale_constraint=Interval(0.1, 0.5))
     model = fit(GpFlashFittedSingleTaskGP(X_train_mat, Y_train_mat, covar_module=covar_module, optz_opts=optz_opts))
     assert model.covar_module.outputscale.item() == pytest.approx(0.3)
-    assert_matches_gpflash(model, X_post_mat, sig2_f_val=-1.0)
-    optz_opts.hp_sig2_k_fixed = 2.0
+    assert_matches_gpflash(model, X_post_mat, sig2_f_val="estimate")
+    optz_opts.hp_sig2_k.fixed_val_vec = 2.0
     covar_module = ScaleKernel(RBFKernel(ard_num_dims=N_DIM), outputscale_constraint=Interval(0.1, 0.5))
-    with pytest.raises(ValueError, match="hp_sig2_k_fixed"):
+    with pytest.raises(ValueError, match=r"hp_sig2_k\.fixed_val_vec"):
         fit(GpFlashFittedSingleTaskGP(X_train_mat, Y_train_mat, covar_module=covar_module, optz_opts=optz_opts))
 
 
@@ -284,10 +281,10 @@ def test_fit_result_needs_a_fit(data):
 
 def test_complex_noise_variance_is_refused():
     # Its imaginary part would be dropped by the conversion to GpFlash's noise variances.
-    from gpflash.botorch._tensors import to_sig2_f_val_request
+    from gpflash.botorch._tensors import to_noise_var_request
 
     with pytest.raises(TypeError, match="train_Yvar must be real"):
-        to_sig2_f_val_request(torch.full((N_TRAIN, 1), 0.01 + 0.01j, dtype=torch.complex128))
+        to_noise_var_request(torch.full((N_TRAIN, 1), 0.01 + 0.01j, dtype=torch.complex128), "train_Yvar")
 
 
 @pytest.mark.parametrize("is_per_point", [False, True])
@@ -452,9 +449,9 @@ def test_kernel_without_scale_kernel_fixes_hp_sig2_k(data):
     X_train_mat, Y_train_mat, X_post_mat = data
     model = fit(GpFlashFittedSingleTaskGP(X_train_mat, Y_train_mat, covar_module=RBFKernel(ard_num_dims=N_DIM)))
     assert model.mll_optz_result().hp_val_struct.hp_sig2_k == 1.0
-    assert_matches_gpflash(model, X_post_mat, sig2_f_val=-1.0)
+    assert_matches_gpflash(model, X_post_mat, sig2_f_val="estimate")
     optz_opts = gpflash.OptzOptions()
-    optz_opts.hp_sig2_k_fixed = 0.5
+    optz_opts.hp_sig2_k.fixed_val_vec = 0.5
     with pytest.raises(ValueError, match="no ScaleKernel"):
         GpFlashFittedSingleTaskGP(
             X_train_mat, Y_train_mat, covar_module=RBFKernel(ard_num_dims=N_DIM), optz_opts=optz_opts
@@ -465,8 +462,8 @@ def test_priors_in_optz_opts_are_refused(data):
     # The modules carry the priors, so a prior in optz_opts could disagree with them.
     X_train_mat, Y_train_mat, _ = data
     optz_opts = gpflash.OptzOptions()
-    optz_opts.hp_gamma_prior.kind = gpflash.HpPriorKind.LogNormal
-    with pytest.raises(ValueError, match="hp_gamma_prior must be unset"):
+    optz_opts.length_scale_prior.kind = gpflash.HpPriorKind.LogNormal
+    with pytest.raises(ValueError, match="length_scale_prior must be unset"):
         GpFlashFittedSingleTaskGP(X_train_mat, Y_train_mat, optz_opts=optz_opts)
 
 
@@ -498,7 +495,7 @@ def test_prior_kinds_match_gpytorch(data, prior_set_name):
         }
 
     model = fit(GpFlashFittedSingleTaskGP(X_train_mat, Y_train_mat, **make_modules()))
-    assert_matches_gpflash(model, X_post_mat, sig2_f_val=-1.0)
+    assert_matches_gpflash(model, X_post_mat, sig2_f_val="estimate")
 
     reference = fit(SingleTaskGP(X_train_mat, Y_train_mat, **make_modules()))
     hp_val_init_struct = gpflash.HpVal()
@@ -543,7 +540,7 @@ def test_default_model_reaches_botorch_optimum(n_dim):
 
     native_optz_opts = make_botorch_default_optz_opts(n_dim)
     native_optz_opts.hp_val_init_struct = model.mll_optz_result().hp_val_struct
-    native_optz_opts.max_evals = 1  # a fit stopped after one evaluation stays at its start
+    native_optz_opts.local_optz.max_evals = 1  # a fit stopped after one evaluation stays at its start
     native = fit(GpFlashBoTorchModel(X_train_mat, Y_train_mat, optz_opts=native_optz_opts))
     assert native.mll_optz_result().mll_plus_ln_prior() == pytest.approx(
         model.mll_optz_result().mll_plus_ln_prior(), rel=rel_tol
@@ -567,9 +564,9 @@ def test_map_gradient_matches_gpytorch_autograd(data):
     lengthscale_vec = np.array([0.4, 0.7, 1.1])
     sig2_f_val = 0.02
     train_data = gpflash.TrainingData()
-    train_data.X_ndim_ntrain_mat = reference.train_inputs[0].numpy().T
+    train_data.X_ntrain_ndim_mat = reference.train_inputs[0].numpy()
     train_data.f_val_train_vec = reference.train_targets.numpy()
-    train_data.sig2_f_val = -1.0
+    train_data.sig2_f_val = "estimate"
     optz_opts = make_botorch_default_optz_opts(N_DIM)
     hp_val_struct = gpflash.HpVal()
     hp_val_struct.hp_gamma_vec = 1.0 / lengthscale_vec
@@ -612,8 +609,8 @@ def test_map_gradient_matches_gpytorch_autograd(data):
     # GpFlash's priors are these, to float32 rounding.
     lengthscale_prior = reference.covar_module.lengthscale_prior
     noise_prior = reference.likelihood.noise_covar.noise_prior
-    assert lengthscale_prior.loc.item() == pytest.approx(optz_opts.hp_gamma_prior.ln_mean, rel=1e-6)
-    assert noise_prior.loc.item() == pytest.approx(optz_opts.hp_sig2_f_val_prior.ln_mean, rel=1e-6)
+    assert lengthscale_prior.loc.item() == pytest.approx(optz_opts.length_scale_prior.ln_mean, rel=1e-6)
+    assert noise_prior.loc.item() == pytest.approx(optz_opts.hp_sig2_f_val.prior.ln_mean, rel=1e-6)
 
     # d/d lengthscale = d/d hp_gamma times -1 / lengthscale^2.
     gpflash_grad_lengthscale_vec = -mll_result.mll_hp_grad_struct.d_mll_d_hp_gamma_vec / lengthscale_vec**2 + [
@@ -639,10 +636,16 @@ def test_map_gradient_matches_gpytorch_autograd(data):
 
 def test_unsupported_mean_model_options_are_refused(data):
     X_train_mat, Y_train_mat, _ = data
-    optz_opts = gpflash.OptzOptions()
-    optz_opts.model_options.mean_model_degree_vec = [1]
-    with pytest.raises(ValueError, match="constant mean model"):
-        GpFlashFittedSingleTaskGP(X_train_mat, Y_train_mat, optz_opts=optz_opts)
+    n_dim = X_train_mat.shape[-1]
+    for field_name, val, match in (
+        ("mean_model_degree_vec", [1], "constant mean model"),
+        ("mean_model_power_nterm_ndim_mat", np.ones((1, n_dim)), "constant mean model"),
+        ("hp_beta_fixed_vec", [0.5], "hp_beta_fixed_vec"),
+    ):
+        optz_opts = gpflash.OptzOptions()
+        setattr(optz_opts.model_options, field_name, val)
+        with pytest.raises(ValueError, match=match):
+            GpFlashFittedSingleTaskGP(X_train_mat, Y_train_mat, optz_opts=optz_opts)
 
 
 def test_symmetry_model_is_refused(data):
@@ -660,7 +663,7 @@ def test_unbounded_fit_with_unconstrained_modules(data):
     optz_opts = gpflash.OptzOptions()
     optz_opts.use_bounds = False
     model = fit(GpFlashFittedSingleTaskGP(X_train_mat, Y_train_mat, optz_opts=optz_opts, **sq_exp_modules(N_DIM)))
-    assert_matches_gpflash(model, X_post_mat, sig2_f_val=-1.0)
+    assert_matches_gpflash(model, X_post_mat, sig2_f_val="estimate")
 
 
 def test_tensor_observation_noise_with_per_point_noise(data):

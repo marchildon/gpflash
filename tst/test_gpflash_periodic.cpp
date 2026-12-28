@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "GpFlashKernelReference.hpp"
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/assembly/KernelMatrix.hpp"   // calc_kmat_lower
 #include "gpflash/kernels/KernelDispatch.hpp"  // kernel_by_id
@@ -15,25 +16,6 @@ using gpflash_test::make_points;
 using gpflash_test::report;
 
 namespace {
-
-// The periodic kernel's closed form for the pair (i_row, i_col), straight from the definition:
-// exp(-2 sum_d hp_amplitude_d^2 sin^2(pi hp_gamma_d (x_id - x_jd))). The independent reference both tests compare to.
-double periodic_closed_form(
-        const arma::mat& X_ndim_ntrain_mat,
-        const int i_row,
-        const int i_col,
-        const arma::vec& hp_gamma_vec,
-        const arma::vec& hp_amplitude_vec) {
-    double sum_sin_sq = 0.0;
-    for (int i_dim = 0; i_dim < static_cast<int>(hp_gamma_vec.n_elem); ++i_dim) {
-        const double theta = arma::datum::pi * hp_gamma_vec(i_dim)
-                * (X_ndim_ntrain_mat(i_dim, i_row) - X_ndim_ntrain_mat(i_dim, i_col));
-        const double sin_theta = std::sin(theta);
-        sum_sin_sq += hp_amplitude_vec(i_dim) * hp_amplitude_vec(i_dim) * sin_theta * sin_theta;
-    }
-
-    return std::exp(-2.0 * sum_sin_sq);
-}
 
 // SqExp on Periodic::calc_feature_points_mat output must reproduce the periodic closed form
 // exp(-2 sum_d hp_amplitude_d^2 sin^2(pi hp_gamma_d r_d)) -- the equality that lets the periodic kernel reuse the
@@ -66,6 +48,8 @@ bool test_periodic_feature_map_is_exact(const char* name) {
     // The assembly the periodic model runs: scale by the tied amplitudes, then SqExp on the squared distance.
     const arma::mat Ydot_nfeature_ntrain_mat = Y_nfeature_ntrain_mat.each_col() % hp_amplitude_tied_vec;
 
+    const arma::mat K_ref_mat = gpflash_test::calc_kmat_ref(
+            gpflash::kernel::KernelId::Periodic, X_ndim_ntrain_mat, X_ndim_ntrain_mat, hp_gamma_vec, hp_amplitude_vec);
     double worst = 0.0, period_pair_val = 0.0, period_pair_ref = 0.0;
     for (int i_col = 0; i_col < n_train; ++i_col)
         for (int i_row = i_col + 1; i_row < n_train; ++i_row) {
@@ -74,8 +58,7 @@ bool test_periodic_feature_map_is_exact(const char* name) {
             gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::SqExp)
                     .calc_kern_val_inplace(&via_features, 1, nullptr);
 
-            const double closed_form =
-                    periodic_closed_form(X_ndim_ntrain_mat, i_row, i_col, hp_gamma_vec, hp_amplitude_vec);
+            const double closed_form = K_ref_mat(i_row, i_col);
 
             worst = std::max(
                     worst, std::fabs(via_features - closed_form) / std::max(std::fabs(closed_form), kRelScaleFloor));
@@ -121,15 +104,16 @@ bool test_periodic_through_calc_scaled_feature_points(const char* name) {
 
     // The map must raise the dimension, and the round trip back must recover the input width.
     const bool dims_ok = Y_nfeature_ntrain_mat.n_rows == static_cast<arma::uword>(2 * n_dim)
-            && periodic.calc_n_dim_input(static_cast<int>(Y_nfeature_ntrain_mat.n_rows)) == n_dim
+            && periodic.calc_n_feature(n_dim) == static_cast<int>(Y_nfeature_ntrain_mat.n_rows)
             && n_hp_kern_extra == n_dim;
 
+    const arma::mat K_ref_mat = gpflash_test::calc_kmat_ref(
+            gpflash::kernel::KernelId::Periodic, X_ndim_ntrain_mat, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
     double worst = 0.0, diag_err = 0.0;
     for (int i_col = 0; i_col < n_train; ++i_col) {
         diag_err = std::max(diag_err, std::fabs(K_built_mat(i_col, i_col) - 1.0));
         for (int i_row = i_col + 1; i_row < n_train; ++i_row) {
-            const double closed_form =
-                    periodic_closed_form(X_ndim_ntrain_mat, i_row, i_col, hp_gamma_vec, hp_kern_extra_vec);
+            const double closed_form = K_ref_mat(i_row, i_col);
             worst = std::max(
                     worst, std::fabs(K_built_mat(i_row, i_col) - closed_form) / std::max(closed_form, kRelScaleFloor));
         }

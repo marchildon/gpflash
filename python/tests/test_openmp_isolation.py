@@ -25,7 +25,7 @@ _FIT_SCRIPT = textwrap.dedent(
     rng = np.random.default_rng(0)
     X_train_mat = rng.random((300, 4))
     f_val_train_vec = np.sin(3 * X_train_mat).sum(axis=1)
-    print(gpflash.GaussianProcess().fit(X_train_mat, f_val_train_vec, sig2_f_val=-1.0).mll())
+    print(gpflash.GaussianProcess().fit(X_train_mat, f_val_train_vec, sig2_f_val="estimate").mll())
     """
 )
 

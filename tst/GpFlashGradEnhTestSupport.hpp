@@ -7,25 +7,19 @@
 #include <cmath>
 #include <vector>
 
+#include "GpFlashKernelReference.hpp"
 #include "gpflash/core/Errors.hpp"              // ErrorNotImplemented
 #include "gpflash/inputs/EigMaxUbMethod.hpp"    // EigMaxUbMethod
-#include "gpflash/inputs/HpVal.hpp"             // HpVal
 #include "gpflash/inputs/KernMatRowLayout.hpp"  // KernMatRowLayout
 #include "gpflash/inputs/ModelOptions.hpp"      // ModelOptions
 #include "gpflash/inputs/SymmetrySpec.hpp"      // SymmetrySpec
 #include "gpflash/inputs/TrainingData.hpp"      // TrainingData
 #include "gpflash/kernels/KernelDispatch.hpp"   // kernel_by_id
-#include "gpflash/kernels/radial/Matern52.hpp"
-#include "gpflash/kernels/radial/RatQuad.hpp"
-#include "gpflash/kernels/radial/SqExp.hpp"
-#include "gpflash/kernels/stationary/Periodic.hpp"
 
 namespace gpflash_test {
 
 using gpflash::kernel::KernelBase;
 using gpflash::kernel::KernelId;
-
-using FactorFun = double (*)(double, const double*);
 
 inline arma::vec make_gamma_vec(const int n_dim) {
     arma::vec hp_gamma_vec(n_dim);
@@ -33,15 +27,15 @@ inline arma::vec make_gamma_vec(const int n_dim) {
     return hp_gamma_vec;
 }
 
-// A kernel, with its unfactored forms, the static functions the factored loops are checked against, its factors at
-// rdot_norm = 0, its extras, and the mirror of a symmetry model built on it.
+// A kernel's value and derivative factors at one distance.
+struct KernFactors {
+    double kern_val, kern_common_rdot, kern_common_rdot2, kern_common_rdot3;
+};
+
+// A kernel with its factors at rdot_norm = 0, its extras, and the mirror of a symmetry model built on it.
 struct KernelCase {
     const char* label;
     const KernelBase& kern_fun;
-    FactorFun calc_kern_val;
-    FactorFun calc_kern_common_rdot;
-    FactorFun calc_kern_common_rdot2;
-    FactorFun calc_kern_common_rdot3;
     double f_grad_diag_scale;
     double kern_common_rdot2_at_zero;
     double kern_common_rdot3_at_zero;
@@ -51,6 +45,26 @@ struct KernelCase {
 
     const double* hp_kern_extra_ptr() const {
         return hp_kern_extra_vec.is_empty() ? nullptr : hp_kern_extra_vec.memptr();
+    }
+
+    // The value's closed form (GpFlashKernelReference.hpp).
+    double calc_kern_val(const double rdot_sq_norm) const {
+        return calc_kern_val_ref(kern_fun.kernel_id(), rdot_sq_norm, hp_kern_extra_ptr());
+    }
+
+    // The library's own factors, which shape_factors in test_gpflash_grad_enh_kernel.cpp checks against differences of
+    // the closed form.
+    KernFactors calc_kern_factors(const double rdot_sq_norm) const {
+        KernFactors kern_factors;
+        kern_factors.kern_val = rdot_sq_norm;
+        kern_fun.calc_kern_val_and_common_rdot_with_f_grad_inplace(
+                &kern_factors.kern_val,
+                1,
+                hp_kern_extra_ptr(),
+                &kern_factors.kern_common_rdot,
+                &kern_factors.kern_common_rdot2,
+                &kern_factors.kern_common_rdot3);
+        return kern_factors;
     }
 
     bool is_periodic() const { return kern_fun.kernel_id() == KernelId::Periodic; }
@@ -78,31 +92,11 @@ struct KernelCase {
 };
 
 inline KernelCase make_sq_exp_case() {
-    using gpflash::kernel::SqExp;
-    return KernelCase{
-            "sq_exp",
-            gpflash::kernel::kernel_by_id(KernelId::SqExp),
-            SqExp::calc_kern_val_unfactored,
-            SqExp::calc_kern_common_rdot_unfactored,
-            SqExp::calc_kern_common_rdot2_unfactored,
-            SqExp::calc_kern_common_rdot3_unfactored,
-            1.0,
-            1.0,
-            -1.0};
+    return KernelCase{"sq_exp", gpflash::kernel::kernel_by_id(KernelId::SqExp), 1.0, 1.0, -1.0};
 }
 
 inline KernelCase make_matern_case() {
-    using gpflash::kernel::Matern52;
-    return KernelCase{
-            "matern_5_2",
-            gpflash::kernel::kernel_by_id(KernelId::Matern52),
-            Matern52::calc_kern_val_unfactored,
-            Matern52::calc_kern_common_rdot_unfactored,
-            Matern52::calc_kern_common_rdot2_unfactored,
-            Matern52::calc_kern_common_rdot3_unfactored,
-            5.0 / 3.0,
-            25.0 / 3.0,
-            0.0};
+    return KernelCase{"matern_5_2", gpflash::kernel::kernel_by_id(KernelId::Matern52), 5.0 / 3.0, 25.0 / 3.0, 0.0};
 }
 
 // Non-integer, and large enough that a derivative's row can be the one the Gershgorin bound is reached on: at a small
@@ -110,15 +104,10 @@ inline KernelCase make_matern_case() {
 constexpr double kRatQuadHpRhoGradEnh = 5.7;
 
 inline KernelCase make_rat_quad_case() {
-    using gpflash::kernel::RatQuad;
     const double hp_rho = kRatQuadHpRhoGradEnh;
     KernelCase kernel_case{
             "rat_quad",
             gpflash::kernel::kernel_by_id(KernelId::RatQuad),
-            RatQuad::calc_kern_val_unfactored,
-            RatQuad::calc_kern_common_rdot_unfactored,
-            RatQuad::calc_kern_common_rdot2_unfactored,
-            RatQuad::calc_kern_common_rdot3_unfactored,
             1.0,
             (hp_rho + 1.0) / hp_rho,
             -(hp_rho + 1.0) * (hp_rho + 2.0) / (hp_rho * hp_rho)};
@@ -128,17 +117,7 @@ inline KernelCase make_rat_quad_case() {
 
 // Amplitudes large enough that a derivative's row can be the one the Gershgorin bound is reached on.
 inline KernelCase make_periodic_case() {
-    using gpflash::kernel::Periodic;
-    KernelCase kernel_case{
-            "periodic",
-            gpflash::kernel::kernel_by_id(KernelId::Periodic),
-            Periodic::calc_kern_val_unfactored,
-            Periodic::calc_kern_common_rdot_unfactored,
-            Periodic::calc_kern_common_rdot2_unfactored,
-            Periodic::calc_kern_common_rdot3_unfactored,
-            1.0,
-            1.0,
-            -1.0};
+    KernelCase kernel_case{"periodic", gpflash::kernel::kernel_by_id(KernelId::Periodic), 1.0, 1.0, -1.0};
     kernel_case.hp_kern_extra_vec = {2.0, 1.7, 1.8};
     return kernel_case;
 }
@@ -169,7 +148,7 @@ inline void set_kernel_and_mean_model(
         const bool has_mean_model_constant,
         const arma::uvec& mean_model_degree_vec,
         gpflash::ModelOptions& model_opts) {
-    model_opts.kernel_id = kernel_case.kern_fun.kernel_id();
+    model_opts.kernel_spec = kernel_case.kern_fun.kernel_id();
     model_opts.symmetry_spec = kernel_case.make_symmetry_spec(mean_model_degree_vec.n_elem);
     model_opts.has_mean_model_constant = has_mean_model_constant && !model_opts.symmetry_spec.is_odd_symmetry();
     model_opts.mean_model_degree_vec = mean_model_degree_vec;
@@ -184,11 +163,8 @@ inline void set_kernel_and_mean_model(
 // rdot_norm^2 in terms of r_vec, and the first and second derivatives of its half, input by input: gamma^2 r^2 / 2 for
 // a radial kernel, 2 amplitude^2 sin^2(pi gamma r) for Periodic.
 inline double calc_rdot_sq_norm(const KernelCase& kernel_case, const arma::vec& r_vec, const arma::vec& hp_gamma_vec) {
-    if (kernel_case.is_periodic())
-        return arma::accu(arma::square(
-                2.0 * kernel_case.make_hp_kern_extra_vec(r_vec.n_elem)
-                % arma::sin(arma::datum::pi * hp_gamma_vec % r_vec)));
-    return arma::accu(arma::square(hp_gamma_vec % r_vec));
+    return calc_rdot_sq_norm_ref(
+            kernel_case.kern_fun.kernel_id(), r_vec, hp_gamma_vec, kernel_case.make_hp_kern_extra_vec(r_vec.n_elem));
 }
 
 inline arma::vec calc_hr_vec(const KernelCase& kernel_case, const arma::vec& r_vec, const arma::vec& hp_gamma_vec) {
@@ -214,25 +190,23 @@ inline arma::mat make_scaled_points_mat(
             X_ndim_npoint_mat, arma::zeros<arma::vec>(n_dim), hp_gamma_vec, kernel_case.make_hp_kern_extra_vec(n_dim));
 }
 
-// The base kernel's K_blk from its definition: (n_dim + 1) square, for r_vec = x_i - x_j.
+// The base kernel's K_blk from its definition: (n_dim + 1) square, for r_vec = x_i - x_j. The value is the closed form.
 inline arma::mat build_K_base_blk_mat(
         const KernelCase& kernel_case, const arma::vec& r_vec, const arma::vec& hp_gamma_vec) {
     const int n_dim = static_cast<int>(r_vec.n_elem);
     const double rdot_sq_norm = calc_rdot_sq_norm(kernel_case, r_vec, hp_gamma_vec);
-    const double kern_val = kernel_case.calc_kern_val(rdot_sq_norm, kernel_case.hp_kern_extra_ptr());
-    const double kern_common_rdot = kernel_case.calc_kern_common_rdot(rdot_sq_norm, kernel_case.hp_kern_extra_ptr());
-    const double kern_common_rdot2 = kernel_case.calc_kern_common_rdot2(rdot_sq_norm, kernel_case.hp_kern_extra_ptr());
+    const KernFactors kern_factors = kernel_case.calc_kern_factors(rdot_sq_norm);
     const arma::vec hr_vec = calc_hr_vec(kernel_case, r_vec, hp_gamma_vec);
     const arma::vec d_hr_d_r_vec = calc_d_hr_d_r_vec(kernel_case, r_vec, hp_gamma_vec);
 
     arma::mat K_blk_mat(n_dim + 1, n_dim + 1);
-    K_blk_mat(0, 0) = kern_val;
+    K_blk_mat(0, 0) = kernel_case.calc_kern_val(rdot_sq_norm);
     for (int i_dim = 0; i_dim < n_dim; ++i_dim) {
-        K_blk_mat(0, 1 + i_dim) = -kern_common_rdot * hr_vec(i_dim);
-        K_blk_mat(1 + i_dim, 0) = kern_common_rdot * hr_vec(i_dim);
+        K_blk_mat(0, 1 + i_dim) = -kern_factors.kern_common_rdot * hr_vec(i_dim);
+        K_blk_mat(1 + i_dim, 0) = kern_factors.kern_common_rdot * hr_vec(i_dim);
         for (int i_dim_col = 0; i_dim_col < n_dim; ++i_dim_col)
-            K_blk_mat(1 + i_dim, 1 + i_dim_col) = -kern_common_rdot2 * hr_vec(i_dim) * hr_vec(i_dim_col);
-        K_blk_mat(1 + i_dim, 1 + i_dim) -= kern_common_rdot * d_hr_d_r_vec(i_dim);
+            K_blk_mat(1 + i_dim, 1 + i_dim_col) = -kern_factors.kern_common_rdot2 * hr_vec(i_dim) * hr_vec(i_dim_col);
+        K_blk_mat(1 + i_dim, 1 + i_dim) -= kern_factors.kern_common_rdot * d_hr_d_r_vec(i_dim);
     }
     return K_blk_mat;
 }
@@ -280,11 +254,11 @@ inline arma::mat build_K_mat(
     return arma::trimatl(K_mat_lower);
 }
 
-// Which derivatives a model has: those in the first n_dim_w_der inputs at the first n_train_w_der points, 0 for all.
+// Which derivatives a model has: those in the first n_der inputs at the first n_train_w_der points, 0 for all.
 struct DerCase {
     const char* label;
     int n_train_w_der;
-    int n_dim_w_der;
+    int n_der;
 };
 
 // The counts of a case written out, for the kernel methods that take them.
@@ -293,7 +267,7 @@ inline gpflash::KernMatRowLayout make_der_case_layout(const DerCase& der_case, c
     kern_mat_row_layout.n_train = n_train;
     kern_mat_row_layout.n_dim = n_dim;
     kern_mat_row_layout.n_train_w_der = der_case.n_train_w_der > 0 ? der_case.n_train_w_der : n_train;
-    kern_mat_row_layout.n_dim_w_der = der_case.n_dim_w_der > 0 ? der_case.n_dim_w_der : n_dim;
+    kern_mat_row_layout.n_der = der_case.n_der > 0 ? der_case.n_der : n_dim;
     return kern_mat_row_layout;
 }
 
@@ -305,7 +279,7 @@ inline arma::uvec make_kept_row_vec(const DerCase& der_case, const int n_train, 
     for (int i_train = 0; i_train < n_train; ++i_train)
         for (int i_blk_row = 0; i_blk_row < n_dim + 1; ++i_blk_row, ++idx_row) {
             const bool is_point_kept = der_case.n_train_w_der == 0 || i_train < der_case.n_train_w_der;
-            const bool is_dim_kept = der_case.n_dim_w_der == 0 || i_blk_row <= der_case.n_dim_w_der;
+            const bool is_dim_kept = der_case.n_der == 0 || i_blk_row <= der_case.n_der;
             if (i_blk_row == 0 || (is_point_kept && is_dim_kept)) kept_rows.push_back(idx_row);
         }
     return arma::uvec(kept_rows);
@@ -315,14 +289,14 @@ inline arma::uvec make_kept_row_vec(const DerCase& der_case, const int n_train, 
 inline void set_f_grad_train(
         const DerCase& der_case, const arma::mat& F_grad_ndim_ntrain_mat, gpflash::TrainingData& train_data) {
     train_data.n_train_w_der = der_case.n_train_w_der;
-    train_data.n_dim_w_der = der_case.n_dim_w_der;
-    train_data.f_grad_train_ndimwder_ntrainwder_mat = F_grad_ndim_ntrain_mat;
+    train_data.n_der = der_case.n_der;
+    train_data.f_grad_train_nder_ntrainwder_mat = F_grad_ndim_ntrain_mat;
     if (der_case.n_train_w_der > 0)
-        train_data.f_grad_train_ndimwder_ntrainwder_mat =
-                arma::mat(train_data.f_grad_train_ndimwder_ntrainwder_mat.head_cols(der_case.n_train_w_der));
-    if (der_case.n_dim_w_der > 0)
-        train_data.f_grad_train_ndimwder_ntrainwder_mat =
-                arma::mat(train_data.f_grad_train_ndimwder_ntrainwder_mat.head_rows(der_case.n_dim_w_der));
+        train_data.f_grad_train_nder_ntrainwder_mat =
+                arma::mat(train_data.f_grad_train_nder_ntrainwder_mat.head_cols(der_case.n_train_w_der));
+    if (der_case.n_der > 0)
+        train_data.f_grad_train_nder_ntrainwder_mat =
+                arma::mat(train_data.f_grad_train_nder_ntrainwder_mat.head_rows(der_case.n_der));
 }
 
 // The absolute row sums of K_corr, K with a unit diagonal. The largest is the Gershgorin bound on lambda_max(K_corr).
@@ -339,15 +313,14 @@ inline double calc_eta_ref(const arma::mat& K_mat, const gpflash::EigMaxUbMethod
 }
 
 // The evaluations of the target function in row order: each point's value row, then its derivative rows.
-inline arma::vec build_f_data_vec(
-        const arma::vec& f_val_train_vec, const arma::mat& f_grad_train_ndimwder_ntrainwder_mat) {
-    const arma::uword n_dim = f_grad_train_ndimwder_ntrainwder_mat.n_rows;
+inline arma::vec build_f_data_vec(const arma::vec& f_val_train_vec, const arma::mat& f_grad_train_nder_ntrainwder_mat) {
+    const arma::uword n_dim = f_grad_train_nder_ntrainwder_mat.n_rows;
     const arma::uword n_row_per_point = n_dim + 1;
     arma::vec f_data_train_vec(f_val_train_vec.n_elem * n_row_per_point);
     for (arma::uword i_train = 0; i_train < f_val_train_vec.n_elem; ++i_train) {
         f_data_train_vec(i_train * n_row_per_point) = f_val_train_vec(i_train);
         f_data_train_vec.subvec(i_train * n_row_per_point + 1, i_train * n_row_per_point + n_dim) =
-                f_grad_train_ndimwder_ntrainwder_mat.col(i_train);
+                f_grad_train_nder_ntrainwder_mat.col(i_train);
     }
     return f_data_train_vec;
 }

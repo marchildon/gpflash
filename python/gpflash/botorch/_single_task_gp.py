@@ -10,6 +10,7 @@ GpFlash's prior on the same quantity.
 from __future__ import annotations
 
 import math
+import operator
 from typing import Any
 
 import numpy as np
@@ -30,11 +31,11 @@ from torch import Tensor
 
 from .. import _core  # pyright: ignore[reportPrivateUsage]  (the package's own compiled module)
 from ._tensors import (
-    Sig2FValRequest,
+    NoiseVarRequest,
     check_input_transform_fixed,
     check_train_tensors,
     make_train_data,
-    to_sig2_f_val_request,
+    to_noise_var_request,
 )
 
 # How far inside a GPyTorch constraint GpFlash's bound is pulled, so a fitted value cannot round to just outside it.
@@ -81,13 +82,24 @@ def _narrowed_bounds(
     return narrowed_lb_vec, narrowed_ub_vec
 
 
-# The GPyTorch priors GpFlash supports: HpPriorKind and (GPyTorch attribute, HpPrior field) per parameter.
-_HP_PRIOR_FIELDS_BY_CLASS = {
-    LogNormalPrior: (_core.HpPriorKind.LogNormal, (("loc", "ln_mean"), ("scale", "ln_stddev"))),
-    GammaPrior: (_core.HpPriorKind.Gamma, (("concentration", "concentration"), ("rate", "rate"))),
-    HalfCauchyPrior: (_core.HpPriorKind.HalfCauchy, (("scale", "scale"),)),
-    NormalPrior: (_core.HpPriorKind.Normal, (("loc", "mean"), ("scale", "stddev"))),
+# The OptzOptions fields for the priors GPyTorch's modules may have.
+_HP_PRIOR_FIELD_NAMES = ("length_scale_prior", "hp_sig2_k.prior", "hp_sig2_f_val.prior")
+
+# The GPyTorch priors GpFlash supports: the HpPrior factory, and the GPyTorch attributes that are its arguments.
+_HP_PRIOR_FACTORY_BY_CLASS = {
+    LogNormalPrior: (_core.HpPrior.log_normal, ("loc", "scale")),
+    GammaPrior: (_core.HpPrior.gamma, ("concentration", "rate")),
+    HalfCauchyPrior: (_core.HpPrior.half_cauchy, ("scale",)),
+    NormalPrior: (_core.HpPrior.normal, ("loc", "scale")),
 }
+
+
+def _to_fixed_hp_sig2_k(optz_opts: _core.OptzOptions) -> float | None:
+    """The value optz_opts.hp_sig2_k.fixed_val_vec holds hp_sig2_k at, or None where the fit searches it."""
+    fixed_val_vec = optz_opts.hp_sig2_k.fixed_val_vec
+    if fixed_val_vec.size == 0:
+        return None
+    return float(fixed_val_vec[0])
 
 
 def _to_hp_prior(prior: Prior, prior_name: str) -> _core.HpPrior:
@@ -96,24 +108,23 @@ def _to_hp_prior(prior: Prior, prior_name: str) -> _core.HpPrior:
 
     GPyTorch evaluates the density at the constrained value itself, and so does GpFlash.
     """
-    if type(prior) not in _HP_PRIOR_FIELDS_BY_CLASS:
-        names = ", ".join(prior_class.__name__ for prior_class in _HP_PRIOR_FIELDS_BY_CLASS)
+    if type(prior) not in _HP_PRIOR_FACTORY_BY_CLASS:
+        names = ", ".join(prior_class.__name__ for prior_class in _HP_PRIOR_FACTORY_BY_CLASS)
         raise ValueError(f"GpFlash supports a {names}, but {prior_name} is a {type(prior).__name__}.")
     # With a transform GPyTorch evaluates the density at transform(value); GpFlash does not.
     if getattr(prior, "_transform", None) is not None:
         raise ValueError(f"GpFlash's priors take no transform, but {prior_name} has one; drop it.")
-    kind, field_names = _HP_PRIOR_FIELDS_BY_CLASS[type(prior)]
-    hp_prior = _core.HpPrior()
-    hp_prior.kind = kind
-    for attribute_name, field_name in field_names:
+    make_hp_prior, attribute_names = _HP_PRIOR_FACTORY_BY_CLASS[type(prior)]
+    parameter_list = []
+    for attribute_name in attribute_names:
         parameter_vec = torch.unique(getattr(prior, attribute_name).detach())
         if parameter_vec.numel() != 1:
             raise ValueError(
                 f"GpFlash applies one prior to every component, but {prior_name} has several values of "
                 f"{attribute_name}."
             )
-        setattr(hp_prior, field_name, float(parameter_vec[0]))
-    return hp_prior
+        parameter_list.append(float(parameter_vec[0]))
+    return make_hp_prior(*parameter_list)
 
 
 class GpFlashFittedSingleTaskGP(SingleTaskGP):
@@ -233,11 +244,11 @@ class GpFlashFittedSingleTaskGP(SingleTaskGP):
             for prior_name, owner, prior, *_ in module.named_priors():
                 attribute_name = prior_name.rsplit(".", 1)[-1]
                 if owner is self._base_kernel and attribute_name == "lengthscale_prior":
-                    field_name = "hp_gamma_prior"
+                    field_name = "length_scale_prior"
                 elif owner is self.covar_module and attribute_name == "outputscale_prior":
-                    field_name = "hp_sig2_k_prior"
+                    field_name = "hp_sig2_k.prior"
                 elif owner is noise_covar and attribute_name == "noise_prior":
-                    field_name = "hp_sig2_f_val_prior"
+                    field_name = "hp_sig2_f_val.prior"
                 else:
                     raise ValueError(
                         f"GpFlash cannot honor the prior {module_name}.{prior_name}: it takes priors only on the "
@@ -248,10 +259,23 @@ class GpFlashFittedSingleTaskGP(SingleTaskGP):
 
     def _check_optz_opts(self) -> None:
         model_opts = self._optz_opts.model_options
-        if not model_opts.has_mean_model_constant or np.any(np.asarray(model_opts.mean_model_degree_vec) != 0):
+        is_constant_mean = (
+            model_opts.has_mean_model_constant
+            and not np.any(np.asarray(model_opts.mean_model_degree_vec) != 0)
+            and model_opts.mean_model_power_nterm_ndim_mat.size == 0
+        )
+        if not is_constant_mean:
             raise ValueError(
                 "optz_opts.model_options must keep the constant mean model (has_mean_model_constant = True, every "
-                "mean_model_degree_vec entry 0): the GPyTorch model's mean is a ConstantMean."
+                "mean_model_degree_vec entry 0, no mean_model_power_nterm_ndim_mat): the GPyTorch model's mean is a "
+                "ConstantMean."
+            )
+        if model_opts.hp_beta_fixed_vec.size > 0:
+            raise ValueError("optz_opts.model_options.hp_beta_fixed_vec must be empty: the fit sets the ConstantMean.")
+        if model_opts.kernel_spec.is_sum_of_products():
+            raise ValueError(
+                "optz_opts.model_options.kernel_spec must not be a sum of products: covar_module is the kernel. "
+                "GpFlashBoTorchModel takes a sum of products."
             )
         if model_opts.symmetry_spec.is_on():
             raise ValueError("optz_opts.model_options.symmetry_spec must be off: GPyTorch's kernels have no mirror.")
@@ -260,25 +284,25 @@ class GpFlashFittedSingleTaskGP(SingleTaskGP):
                 "optz_opts.x_spread_method and optz_opts.x_scale_vec must be unset: the lengthscale's constraint and "
                 "prior are in the inputs' units. Scale the inputs with an input_transform instead."
             )
-        for field_name in ("hp_gamma_prior", "hp_sig2_k_prior", "hp_sig2_f_val_prior"):
-            if getattr(self._optz_opts, field_name).kind != _core.HpPriorKind.None_:
+        for field_name in _HP_PRIOR_FIELD_NAMES:
+            if operator.attrgetter(field_name)(self._optz_opts).kind != _core.HpPriorKind.None_:
                 raise ValueError(
                     f"optz_opts.{field_name} must be unset: the priors come from the GPyTorch modules; set them there."
                 )
-        hp_sig2_k_fixed = self._optz_opts.hp_sig2_k_fixed
-        if not self._has_scale_kernel and hp_sig2_k_fixed > 0.0 and hp_sig2_k_fixed != 1.0:
+        hp_sig2_k_fixed = _to_fixed_hp_sig2_k(self._optz_opts)
+        if not self._has_scale_kernel and hp_sig2_k_fixed is not None and hp_sig2_k_fixed != 1.0:
             raise ValueError(
-                f"covar_module has no ScaleKernel, so its outputscale is 1, but optz_opts.hp_sig2_k_fixed is "
+                f"covar_module has no ScaleKernel, so its outputscale is 1, but optz_opts.hp_sig2_k.fixed_val_vec is "
                 f"{hp_sig2_k_fixed:.6g}; leave it unset or put the kernel in a ScaleKernel."
             )
 
     # ── The fit ──────────────────────────────────────────────────────────────
 
-    def _sig2_f_val_request(self) -> Sig2FValRequest:
-        """GpFlash's noise variance request: -1 to estimate it, or the fixed-noise likelihood's known ones."""
+    def _sig2_f_val_request(self) -> NoiseVarRequest:
+        """GpFlash's noise variance request: "estimate", or the fixed-noise likelihood's known ones."""
         if not isinstance(self.likelihood, FixedNoiseGaussianLikelihood):
-            return -1.0
-        return to_sig2_f_val_request(self.likelihood.noise_covar.noise)
+            return "estimate"
+        return to_noise_var_request(self.likelihood.noise_covar.noise, "train_Yvar")
 
     def custom_fit(self, mll: MarginalLogLikelihood, **kwargs: Any) -> MarginalLogLikelihood:
         """Fit with GpFlash and load the result. fit_gpytorch_mll calls this; its optimizer arguments are ignored."""
@@ -288,7 +312,7 @@ class GpFlashFittedSingleTaskGP(SingleTaskGP):
                 X_train_mat = self.input_transform.preprocess_transform(X_train_mat)
         train_data = make_train_data(X_train_mat, self.train_targets, self._sig2_f_val_request())
 
-        optz_opts = self._constrained_optz_opts(train_data.f_val_train_vec, train_data.sig2_f_val < 0.0)
+        optz_opts = self._constrained_optz_opts(train_data.f_val_train_vec, isinstance(train_data.sig2_f_val, str))
         mll_optz_result = _core.select_hp_with_max_mll(train_data, optz_opts)
 
         mll.train()  # so that eval() rebuilds GPyTorch's prediction caches
@@ -300,14 +324,16 @@ class GpFlashFittedSingleTaskGP(SingleTaskGP):
         """The fit's OptzOptions, its bounds narrowed to the modules' constraints so that every fitted value loads.
 
         The variance bounds are relative to f_val_train's sample variance, the constant mean model's residual variance,
-        unless scale_variance_bounds_by_residual_var is cleared. A fixed hp_sig2_k (optz_opts.hp_sig2_k_fixed) is not
-        searched, so it is checked against the outputscale's constraint instead of narrowing a bound. A kernel without a
-        ScaleKernel has an outputscale of 1, so hp_sig2_k is fixed there. The modules' priors are set here.
+        unless scale_variance_bounds_by_residual_var is cleared. A fixed hp_sig2_k (optz_opts.hp_sig2_k.fixed_val_vec)
+        is not searched, so it is checked against the outputscale's constraint instead of narrowing a bound. A kernel
+        without a ScaleKernel has an outputscale of 1, so hp_sig2_k is fixed there. The modules' priors are set here.
         """
         optz_opts = _core.OptzOptions(self._optz_opts)
-        optz_opts.model_options.kernel_id = self._kernel_id
+        optz_opts.model_options.kernel_spec = self._kernel_id
         for field_name, hp_prior in self._hp_prior_by_field.items():
-            setattr(optz_opts, field_name, hp_prior)
+            block_name, _, attribute_name = field_name.rpartition(".")
+            owner = getattr(optz_opts, block_name) if block_name else optz_opts
+            setattr(owner, attribute_name, hp_prior)
         base_kernel = self._base_kernel
         n_dim = base_kernel.ard_num_dims
         variance_scale_val = (
@@ -326,15 +352,16 @@ class GpFlashFittedSingleTaskGP(SingleTaskGP):
             ),
         }
         if not self._has_scale_kernel:
-            optz_opts.hp_sig2_k_fixed = 1.0
+            optz_opts.hp_sig2_k.fixed_val_vec = 1.0
         else:
             outputscale_lb_val, outputscale_ub_val = _constraint_bounds(self.covar_module.raw_outputscale_constraint)
-            if optz_opts.hp_sig2_k_fixed > 0.0:
+            hp_sig2_k_fixed = _to_fixed_hp_sig2_k(optz_opts)
+            if hp_sig2_k_fixed is not None:
                 # Both are in the standardized space, so the value compares with the constraint as it is. _load_hp
                 # assigns it to the outputscale, which GPyTorch refuses outside its constraint.
-                if not outputscale_lb_val <= optz_opts.hp_sig2_k_fixed <= outputscale_ub_val:
+                if not outputscale_lb_val <= hp_sig2_k_fixed <= outputscale_ub_val:
                     raise ValueError(
-                        f"optz_opts.hp_sig2_k_fixed = {optz_opts.hp_sig2_k_fixed:.6g} lies outside the GPyTorch "
+                        f"optz_opts.hp_sig2_k.fixed_val_vec = {hp_sig2_k_fixed:.6g} lies outside the GPyTorch "
                         f"constraint on the outputscale, [{outputscale_lb_val:.6g}, {outputscale_ub_val:.6g}]."
                     )
             else:
@@ -362,23 +389,12 @@ class GpFlashFittedSingleTaskGP(SingleTaskGP):
                 )
             return optz_opts
 
-        hp_gamma_lb_vec, hp_gamma_ub_vec = _narrowed_bounds(
-            np.broadcast_to(np.asarray(optz_opts.hp_gamma_lb_vec, dtype=np.float64), (n_dim,)),
-            np.broadcast_to(np.asarray(optz_opts.hp_gamma_ub_vec, dtype=np.float64), (n_dim,)),
-            *blocks["hp_gamma"],
-        )
-        optz_opts.hp_gamma_lb_vec, optz_opts.hp_gamma_ub_vec = hp_gamma_lb_vec, hp_gamma_ub_vec
-        if "hp_sig2_k" in blocks:
-            hp_sig2_k_lb_vec, hp_sig2_k_ub_vec = _narrowed_bounds(
-                np.array([optz_opts.hp_sig2_k_lb]), np.array([optz_opts.hp_sig2_k_ub]), *blocks["hp_sig2_k"]
+        for block_name, block in blocks.items():
+            hp_block_opts = getattr(optz_opts, block_name)
+            n_hp = n_dim if block_name == "hp_gamma" else 1
+            hp_block_opts.lb_vec, hp_block_opts.ub_vec = _narrowed_bounds(
+                np.broadcast_to(hp_block_opts.lb_vec, (n_hp,)), np.broadcast_to(hp_block_opts.ub_vec, (n_hp,)), *block
             )
-            optz_opts.hp_sig2_k_lb, optz_opts.hp_sig2_k_ub = float(hp_sig2_k_lb_vec[0]), float(hp_sig2_k_ub_vec[0])
-        if is_noise_var_estimated:
-            hp_sig2_f_val_lb_vec, hp_sig2_f_val_ub_vec = _narrowed_bounds(
-                np.array([optz_opts.hp_sig2_f_val_lb]), np.array([optz_opts.hp_sig2_f_val_ub]), *blocks["hp_sig2_f_val"]
-            )
-            optz_opts.hp_sig2_f_val_lb = float(hp_sig2_f_val_lb_vec[0])
-            optz_opts.hp_sig2_f_val_ub = float(hp_sig2_f_val_ub_vec[0])
         return optz_opts
 
     def mll_optz_result(self) -> _core.MllOptzResult:

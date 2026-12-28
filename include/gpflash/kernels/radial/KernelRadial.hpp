@@ -16,29 +16,24 @@
  *     d(k)/d(r_l)     = h^(r,l) c^(rdot)
  *     d(k)/d(gamma_l) = h^(gamma,l) c^(rdot)
  *
- * The h terms are shared by every radial kernel, so the chain rules that use them are written once here. The s
- * and c terms are each kernel's own, so a derived kernel writes:
+ * The h terms are shared by every radial kernel, so the chain rules that use them are written once here and are
+ * `final`. The s and c terms are each kernel's own, and it writes them entry by entry as a profile, for which
+ * ProfileLoops.hpp has every loop. So a radial kernel is
  *
- *     calc_kern_val_inplace                    values alone, over a run
- *     calc_kern_val_and_common_rdot_inplace    values and c^(rdot), over a run
- *     kernel_name, kernel_id
+ *     class Name final : public ProfileLoops<KernelRadial, NameProfile>
  *
- * and, where it carries extras, n_hp_kern_extra and add_hp_kern_extra_grad_contribution with its _mirrored
- * counterpart -- only RatQuad does. The squared-distance machinery is on the KernelStationary base; the MLL gradient
- * and posterior chain rules specific to a radial kernel are here and `final`.
+ * with kernel_name, kernel_id and, for sample paths, draw_spectral_var; Matern52.hpp is an example. One with
+ * hyperparameters of its own derives from KernelRadialWithExtras<NameProfile> instead, as RatQuad does.
  *
- * A kernel that fits the gradients of the target function also writes is_f_grad_capable, calc_f_grad_diag_scale and
- * calc_kern_val_and_common_rdot_with_f_grad_inplace; the chain rules of K's blocks are on the KernelStationaryFGrad
- * base, which reads the h terms from RadialHrTerms.
+ * The squared-distance machinery is on the KernelStationary base, and the chain rules of a gradient-enhanced model on
+ * the KernelStationaryFGrad base, which reads the h terms from RadialHrTerms.
  *
  * This family runs no feature map, so Y is X, n_feature is n_dim, and Ydot is Xdot = hp_gamma .* X. It inherits
  * KernelBase's feature-point defaults, which is why only X appears below.
  */
 #pragma once
 
-#include <algorithm>    // std::min
 #include <armadillo>    // arma::mat, arma::vec
-#include <cmath>        // std::sqrt
 #include <cstddef>      // std::ptrdiff_t
 #include <random>       // std::mt19937_64
 #include <type_traits>  // std::false_type
@@ -47,7 +42,6 @@
 #include "gpflash/core/RandomDraw.hpp"                // draw_gamma_val
 #include "gpflash/kernels/HpGradInputs.hpp"           // HpGradInputs
 #include "gpflash/kernels/KernelStationaryFGrad.hpp"  // KernelStationaryFGrad
-#include "gpflash/linear_algebra/VectorMath.hpp"      // fill_exp
 
 namespace gpflash {
 namespace kernel {
@@ -139,15 +133,20 @@ struct RadialHrTerms {
     }
 
     // hr_vec . lin_sol_der = (xdot' - xdot_i) . b_i, with b_i = hp_gamma_vec .* lin_sol_der.
-    static void fill_mean_post_b(
-            const int n_dim,
-            const int n_dim_w_der,
-            const double* /*xdot_train_ptr*/,
-            const double* hp_gamma_ptr,
-            const double* lin_sol_der_ptr,
-            double* b_ptr) {
-        for (int i_dim = 0; i_dim < n_dim; ++i_dim)
-            b_ptr[i_dim] = i_dim < n_dim_w_der ? hp_gamma_ptr[i_dim] * lin_sol_der_ptr[i_dim] : 0.0;
+    GPFLASH_SIMD_CLONES static void fill_mean_post_b(
+            const arma::mat& /*Xdot_npoint_ndim_mat*/,
+            const arma::vec& hp_gamma_vec,
+            const int i_dim,
+            const double* GPFLASH_RESTRICT lin_sol_der_ptr,
+            const std::ptrdiff_t lin_sol_stride,
+            const std::ptrdiff_t n_point_w_der,
+            double* b_ptr_out,
+            const std::ptrdiff_t feature_stride) {
+        const double hp_gamma = hp_gamma_vec(static_cast<arma::uword>(i_dim));
+        double* GPFLASH_RESTRICT b_col_ptr = b_ptr_out + i_dim * feature_stride;
+        GPFLASH_OMP_SIMD
+        for (std::ptrdiff_t i_point = 0; i_point < n_point_w_der; ++i_point)
+            b_col_ptr[i_point] = hp_gamma * lin_sol_der_ptr[i_point * lin_sol_stride];
     }
     // sum_i q_i gamma_l (xdot'_l - xdot_il).
     static double calc_q_hr_sum(
@@ -194,35 +193,21 @@ class KernelRadial : public KernelStationaryFGrad<RadialHrTerms> {
             const int idx_a,
             const int idx_b_begin,
             const int idx_b_end,
-            const double* GPFLASH_RESTRICT A_ptr,
-            double* GPFLASH_RESTRICT d_mll_d_hp_gamma_ptr,
-            double* GPFLASH_RESTRICT d_mll_d_hp_kern_extra_ptr) const final {
-        add_hp_gamma_grad_contribution</*kHasMirror=*/false>(
-                hp_grad_inputs, idx_a, idx_b_begin, idx_b_end, A_ptr, nullptr, d_mll_d_hp_gamma_ptr);
+            const double* A_ptr,
+            const double* mirror_sign_ptr,
+            double* d_mll_d_hp_gamma_ptr,
+            double* d_mll_d_hp_kern_extra_ptr) const final {
+        if (mirror_sign_ptr)
+            add_hp_gamma_grad_contribution</*kHasMirror=*/true>(
+                    hp_grad_inputs, idx_a, idx_b_begin, idx_b_end, A_ptr, mirror_sign_ptr, d_mll_d_hp_gamma_ptr);
+        else
+            add_hp_gamma_grad_contribution</*kHasMirror=*/false>(
+                    hp_grad_inputs, idx_a, idx_b_begin, idx_b_end, A_ptr, nullptr, d_mll_d_hp_gamma_ptr);
 
         // Reached only by a kernel that has hp_kern_extra, and only when the caller asks for its MLL gradient.
         if (d_mll_d_hp_kern_extra_ptr)
             add_hp_kern_extra_grad_contribution(
-                    hp_grad_inputs, idx_a, idx_b_begin, idx_b_end, A_ptr, d_mll_d_hp_kern_extra_ptr);
-    }
-
-    // The mirrored term of a symmetry model, which differs from the sum above only in the sign the second
-    // point's coordinate carries.
-    void add_hp_grad_contribution_mirrored(
-            const HpGradInputs& hp_grad_inputs,
-            const int idx_a,
-            const int idx_b_begin,
-            const int idx_b_end,
-            const double* GPFLASH_RESTRICT A_ptr,
-            const arma::vec& mirror_sign_vec,
-            double* GPFLASH_RESTRICT d_mll_d_hp_gamma_ptr,
-            double* GPFLASH_RESTRICT d_mll_d_hp_kern_extra_ptr) const final {
-        add_hp_gamma_grad_contribution</*kHasMirror=*/true>(
-                hp_grad_inputs, idx_a, idx_b_begin, idx_b_end, A_ptr, mirror_sign_vec.memptr(), d_mll_d_hp_gamma_ptr);
-
-        if (d_mll_d_hp_kern_extra_ptr)
-            add_hp_kern_extra_grad_contribution_mirrored(
-                    hp_grad_inputs, idx_a, idx_b_begin, idx_b_end, A_ptr, mirror_sign_vec, d_mll_d_hp_kern_extra_ptr);
+                    hp_grad_inputs, idx_a, idx_b_begin, idx_b_end, A_ptr, mirror_sign_ptr, d_mll_d_hp_kern_extra_ptr);
     }
 
    protected:
@@ -232,31 +217,6 @@ class KernelRadial : public KernelStationaryFGrad<RadialHrTerms> {
     // g ~ Gamma(nu, 1), so its frequencies are Student t with 2 nu degrees of freedom.
     static double draw_matern_spectral_var(std::mt19937_64& rng, const double smoothness) {
         return smoothness / detail::draw_gamma_val(rng, smoothness);
-    }
-
-    // The Matern kernels' loop: per chunk of PERF_EXP_CHUNK_LEN entries, forms
-    // s = sqrt(rdot_sq_norm_factor ||rdot_vec||^2) and c^(k) = exp(-s), the exponentials as one array, then calls
-    // entry_fun(i_elem, s, c^(k)). entry_fun may overwrite rdot_sq_norm_ptr[i_elem].
-    template <class EntryFun>
-    GPFLASH_SIMD_CLONES static void apply_in_exp_chunks(
-            const double* rdot_sq_norm_ptr,
-            const std::ptrdiff_t n_elem,
-            const double rdot_sq_norm_factor,
-            EntryFun&& entry_fun) {
-        double scaled_rdot_norm_chunk[PERF_EXP_CHUNK_LEN];
-        double kern_common_k_chunk[PERF_EXP_CHUNK_LEN];
-        for (std::ptrdiff_t i_first = 0; i_first < n_elem; i_first += PERF_EXP_CHUNK_LEN) {
-            const std::ptrdiff_t n_elem_chunk = std::min(n_elem - i_first, PERF_EXP_CHUNK_LEN);
-            GPFLASH_OMP_SIMD
-            for (std::ptrdiff_t i_chunk = 0; i_chunk < n_elem_chunk; ++i_chunk) {
-                const double scaled_rdot_norm = std::sqrt(rdot_sq_norm_factor * rdot_sq_norm_ptr[i_first + i_chunk]);
-                scaled_rdot_norm_chunk[i_chunk] = scaled_rdot_norm;
-                kern_common_k_chunk[i_chunk] = -scaled_rdot_norm;
-            }
-            detail::fill_exp(kern_common_k_chunk, n_elem_chunk, kern_common_k_chunk);
-            for (std::ptrdiff_t i_chunk = 0; i_chunk < n_elem_chunk; ++i_chunk)
-                entry_fun(i_first + i_chunk, scaled_rdot_norm_chunk[i_chunk], kern_common_k_chunk[i_chunk]);
-        }
     }
 
    private:

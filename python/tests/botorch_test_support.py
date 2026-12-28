@@ -19,7 +19,7 @@ def fit(model):
 
 def sq_exp_optz_opts():
     optz_opts = gpflash.OptzOptions()
-    optz_opts.model_options.kernel_id = gpflash.KernelId.SqExp
+    optz_opts.model_options.kernel_spec = gpflash.KernelId.SqExp
     return optz_opts
 
 
@@ -52,7 +52,7 @@ def make_reference_at_fit(native, *args, **kwargs):
     optz_opts = sq_exp_optz_opts()
     optz_opts.model_options = native.mll_optz_result().model_options  # the same nugget, through cond_max
     optz_opts.hp_val_init_struct = native.mll_optz_result().hp_val_struct
-    optz_opts.max_evals = 1
+    optz_opts.local_optz.max_evals = 1
     return fit(GpFlashFittedSingleTaskGP(*args, optz_opts=optz_opts, **kwargs))
 
 

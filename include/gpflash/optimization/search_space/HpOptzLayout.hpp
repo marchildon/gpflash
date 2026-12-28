@@ -3,11 +3,13 @@
  *
  * One block per HpBlock, in enum order, contiguous from 0. An unsearched block has width 0 and no entry:
  *
- *   Gamma      hp_gamma, one per input dimension, less those OptzOptions::hp_gamma_fixed_vec fixes
- *   KernExtra  the kernel's extras, if it declares any, less those OptzOptions::hp_kern_extra_fixed_vec fixes
+ *   Gamma      hp_gamma, one per input that a kernel reads, less those OptzOptions::hp_gamma.fixed_val_vec fixes
+ *   KernExtra  the kernel's extras, if it declares any, less those OptzOptions::hp_kern_extra.fixed_val_vec fixes
  *   Sig2K      sigma_k^2, unless it is fixed, or noise-free values and gradients give it in closed form
  *   Sig2FVal   sigma_f^2, only when the noise on the values is estimated
  *   Sig2FGrad  sigma_f_grad^2, only when the noise on the gradients of the target function is estimated
+ *   KernWeight the weights of the terms of a sum of kernels after the first, less those
+ *              OptzOptions::hp_kern_weight.fixed_val_vec fixes
  *
  * A vector block holds its searched components in increasing order. Widths and offsets are computed from the stored
  * fields. Append to HpBlock, never insert: a recorded fit is sliced back against these offsets. The packing is in
@@ -16,12 +18,14 @@
 #pragma once
 
 #include <armadillo>  // arma::vec
+#include <array>      // std::array, the list of blocks
+#include <cstddef>    // std::size_t
 #include <string>     // std::string
 
-#include "gpflash/core/Errors.hpp"      // the field checks
-#include "gpflash/core/NoiseModel.hpp"  // NoiseRequest
-#include "gpflash/core/Platform.hpp"    // GPFLASH_CHECK
-#include "gpflash/inputs/HpVal.hpp"     // HpVal
+#include "gpflash/core/Errors.hpp"       // the field checks
+#include "gpflash/core/Platform.hpp"     // GPFLASH_CHECK
+#include "gpflash/inputs/HpVal.hpp"      // HpVal, KernHpCount
+#include "gpflash/inputs/NoiseSpec.hpp"  // NoiseRequest
 
 namespace gpflash {
 
@@ -32,10 +36,22 @@ enum class HpBlock {
     Sig2K,
     Sig2FVal,
     Sig2FGrad,
+    KernWeight,
     End,  // one past the last, for loops over the blocks
 };
 
 constexpr int N_HP_BLOCK = static_cast<int>(HpBlock::End);
+
+// Every block, in that order, for loops over them.
+inline const std::array<HpBlock, N_HP_BLOCK>& all_hp_blocks() {
+    static const std::array<HpBlock, N_HP_BLOCK> hp_block_list = [] {
+        std::array<HpBlock, N_HP_BLOCK> block_list{};
+        for (int i_block = 0; i_block < N_HP_BLOCK; ++i_block)
+            block_list[static_cast<std::size_t>(i_block)] = static_cast<HpBlock>(i_block);
+        return block_list;
+    }();
+    return hp_block_list;
+}
 
 namespace detail {
 
@@ -52,17 +68,17 @@ inline int count_hp_fixed(const arma::vec& hp_fixed_vec) {
 }  // namespace detail
 
 struct HpOptzLayout {
-    int n_dim = 0;
-    int n_hp_kern_extra = 0;
+    KernHpCount kern_hp_count;  // every hyperparameter of the kernel, searched or fixed
     // The noise case of the values and of the gradients of the target function; the second is NoiseFree for a
     // gradient-free model.
     NoiseRequest f_val_noise_request = NoiseRequest::NoiseFree;
     NoiseRequest f_grad_noise_request = NoiseRequest::NoiseFree;
-    bool is_hp_sig2_k_fixed = false;  // whether OptzOptions::hp_sig2_k_fixed fixes sigma_k^2
-    // OptzOptions::hp_gamma_fixed_vec and hp_kern_extra_fixed_vec, broadcast to the block's length: > 0 where a
-    // component is fixed at that value, < 0 where it is searched. Empty when the block fixes none.
+    bool is_hp_sig2_k_fixed = false;  // whether OptzOptions::hp_sig2_k.fixed_val_vec fixes sigma_k^2
+    // What HpBlockOptions::fixed_val_vec and idx_fixed_vec fix in each vector block, with one entry per component: > 0
+    // where it is fixed at that value, < 0 where it is searched. Empty when the block fixes none.
     arma::vec hp_gamma_fixed_vec;
     arma::vec hp_kern_extra_fixed_vec;
+    arma::vec hp_kern_weight_fixed_vec;
 
     // Whether the data is noise-free in values and gradients, which gives sigma_k^2 a closed form unless it is fixed.
     bool is_noise_free() const {
@@ -73,15 +89,17 @@ struct HpOptzLayout {
     int width(const HpBlock hp_block) const {
         switch (hp_block) {
             case HpBlock::Gamma:
-                return n_dim - detail::count_hp_fixed(hp_gamma_fixed_vec);
+                return kern_hp_count.n_hp_gamma - detail::count_hp_fixed(hp_gamma_fixed_vec);
             case HpBlock::KernExtra:
-                return n_hp_kern_extra - detail::count_hp_fixed(hp_kern_extra_fixed_vec);
+                return kern_hp_count.n_hp_kern_extra - detail::count_hp_fixed(hp_kern_extra_fixed_vec);
             case HpBlock::Sig2K:
                 return (!is_noise_free() && !is_hp_sig2_k_fixed) ? 1 : 0;
             case HpBlock::Sig2FVal:
                 return (f_val_noise_request == NoiseRequest::Estimate) ? 1 : 0;
             case HpBlock::Sig2FGrad:
                 return (f_grad_noise_request == NoiseRequest::Estimate) ? 1 : 0;
+            case HpBlock::KernWeight:
+                return kern_hp_count.n_hp_kern_weight - detail::count_hp_fixed(hp_kern_weight_fixed_vec);
             case HpBlock::End:
                 break;
         }
@@ -90,13 +108,15 @@ struct HpOptzLayout {
 
     bool is_searched(const HpBlock hp_block) const { return width(hp_block) > 0; }
 
-    // Components of the block, searched or fixed: n_dim, n_hp_kern_extra, or 1 for a variance the model reads.
+    // Components of the block, searched or fixed; 1 for a variance the model reads.
     int n_hp_in_block(const HpBlock hp_block) const {
         switch (hp_block) {
             case HpBlock::Gamma:
-                return n_dim;
+                return kern_hp_count.n_hp_gamma;
             case HpBlock::KernExtra:
-                return n_hp_kern_extra;
+                return kern_hp_count.n_hp_kern_extra;
+            case HpBlock::KernWeight:
+                return kern_hp_count.n_hp_kern_weight;
             case HpBlock::Sig2K:
             case HpBlock::Sig2FVal:
             case HpBlock::Sig2FGrad:
@@ -111,6 +131,7 @@ struct HpOptzLayout {
         static const arma::vec empty_vec;
         if (hp_block == HpBlock::Gamma) return hp_gamma_fixed_vec;
         if (hp_block == HpBlock::KernExtra) return hp_kern_extra_fixed_vec;
+        if (hp_block == HpBlock::KernWeight) return hp_kern_weight_fixed_vec;
 
         return empty_vec;
     }
@@ -132,8 +153,10 @@ struct HpOptzLayout {
         if (!is_searched(hp_block)) return -1;
 
         int i_hp_optz = 0;
-        for (int i_block = 0; i_block < static_cast<int>(hp_block); ++i_block)
-            i_hp_optz += width(static_cast<HpBlock>(i_block));
+        for (const HpBlock earlier_block : all_hp_blocks()) {
+            if (earlier_block == hp_block) break;
+            i_hp_optz += width(earlier_block);
+        }
 
         return i_hp_optz;
     }
@@ -141,7 +164,7 @@ struct HpOptzLayout {
     // Length of the flat vector: the searched hyperparameters only.
     int n_hp_optz() const {
         int n_hp_optz_sum = 0;
-        for (int i_block = 0; i_block < N_HP_BLOCK; ++i_block) n_hp_optz_sum += width(static_cast<HpBlock>(i_block));
+        for (const HpBlock hp_block : all_hp_blocks()) n_hp_optz_sum += width(hp_block);
 
         return n_hp_optz_sum;
     }
@@ -160,6 +183,8 @@ inline const char* to_hp_block_name(const HpBlock hp_block) {
             return "hp_sig2_f_val";
         case HpBlock::Sig2FGrad:
             return "hp_sig2_f_grad";
+        case HpBlock::KernWeight:
+            return "hp_kern_weight";
         case HpBlock::End:
             break;
     }
@@ -169,8 +194,7 @@ inline const char* to_hp_block_name(const HpBlock hp_block) {
 // Name of one entry: "hp_gamma[2]", by its position in the block rather than in the flat vector, or "hp_sig2_k" for a
 // block of one component.
 inline std::string to_hp_entry_name(const HpOptzLayout& hp_optz_layout, const int i_hp_optz) {
-    for (int i_block = 0; i_block < N_HP_BLOCK; ++i_block) {
-        const HpBlock hp_block = static_cast<HpBlock>(i_block);
+    for (const HpBlock hp_block : all_hp_blocks()) {
         const int idx_block = hp_optz_layout.offset(hp_block);
         if (idx_block < 0 || i_hp_optz < idx_block || i_hp_optz >= idx_block + hp_optz_layout.width(hp_block)) continue;
 
@@ -191,44 +215,35 @@ namespace detail {
 // Precondition: both widths come from the caller's data and kernel, and the fixed values from OptzOptions, already
 // broadcast and checked (calc_hp_fixed_block_vec).
 inline void check_hp_optz_layout(const HpOptzLayout& hp_optz_layout, const char* caller) {
-    check_positive_count(hp_optz_layout.n_dim, "HpOptzLayout::n_dim", caller, "Every kernel fits one per dimension.");
-    check_non_negative_count(hp_optz_layout.n_hp_kern_extra, "HpOptzLayout::n_hp_kern_extra", caller);
+    check_positive_count(
+            hp_optz_layout.kern_hp_count.n_hp_gamma,
+            "HpOptzLayout::kern_hp_count.n_hp_gamma",
+            caller,
+            "Every kernel fits one per input it reads.");
+    check_non_negative_count(
+            hp_optz_layout.kern_hp_count.n_hp_kern_extra, "HpOptzLayout::kern_hp_count.n_hp_kern_extra", caller);
+    check_non_negative_count(
+            hp_optz_layout.kern_hp_count.n_hp_kern_weight, "HpOptzLayout::kern_hp_count.n_hp_kern_weight", caller);
     check_enum_val(hp_optz_layout.f_val_noise_request, "NoiseRequest", "HpOptzLayout::f_val_noise_request", caller);
     check_enum_val(hp_optz_layout.f_grad_noise_request, "NoiseRequest", "HpOptzLayout::f_grad_noise_request", caller);
     if (!hp_optz_layout.hp_gamma_fixed_vec.is_empty())
         check_vec_len(
-                hp_optz_layout.hp_gamma_fixed_vec, hp_optz_layout.n_dim, "HpOptzLayout::hp_gamma_fixed_vec", caller);
+                hp_optz_layout.hp_gamma_fixed_vec,
+                hp_optz_layout.kern_hp_count.n_hp_gamma,
+                "HpOptzLayout::hp_gamma_fixed_vec",
+                caller);
     if (!hp_optz_layout.hp_kern_extra_fixed_vec.is_empty())
         check_vec_len(
                 hp_optz_layout.hp_kern_extra_fixed_vec,
-                hp_optz_layout.n_hp_kern_extra,
+                hp_optz_layout.kern_hp_count.n_hp_kern_extra,
                 "HpOptzLayout::hp_kern_extra_fixed_vec",
                 caller);
-}
-
-inline HpOptzLayout build_hp_optz_layout(
-        const int n_dim,
-        const int n_hp_kern_extra,
-        const NoiseRequest f_val_noise_request,
-        const NoiseRequest f_grad_noise_request,
-        const bool is_hp_sig2_k_fixed,
-        const arma::vec& hp_gamma_fixed_vec,
-        const arma::vec& hp_kern_extra_fixed_vec,
-        const char* caller) {
-    HpOptzLayout hp_optz_layout;
-    hp_optz_layout.n_dim = n_dim;
-    hp_optz_layout.n_hp_kern_extra = n_hp_kern_extra;
-    hp_optz_layout.f_val_noise_request = f_val_noise_request;
-    hp_optz_layout.f_grad_noise_request = f_grad_noise_request;
-    hp_optz_layout.is_hp_sig2_k_fixed = is_hp_sig2_k_fixed;
-    // A vector that fixes nothing is stored empty, so a fit that fixes no component packs as it did before fixing
-    // existed.
-    if (detail::count_hp_fixed(hp_gamma_fixed_vec) > 0) hp_optz_layout.hp_gamma_fixed_vec = hp_gamma_fixed_vec;
-    if (detail::count_hp_fixed(hp_kern_extra_fixed_vec) > 0)
-        hp_optz_layout.hp_kern_extra_fixed_vec = hp_kern_extra_fixed_vec;
-
-    check_hp_optz_layout(hp_optz_layout, caller);
-    return hp_optz_layout;
+    if (!hp_optz_layout.hp_kern_weight_fixed_vec.is_empty())
+        check_vec_len(
+                hp_optz_layout.hp_kern_weight_fixed_vec,
+                hp_optz_layout.kern_hp_count.n_hp_kern_weight,
+                "HpOptzLayout::hp_kern_weight_fixed_vec",
+                caller);
 }
 
 // The searched components of a vector block given at its full length, in flat-vector order. Without a fixed component,
@@ -242,52 +257,35 @@ inline arma::vec to_hp_searched_block_vec(
 
 // ── Between named hyperparameters and the flat vector ────────────────────────
 
-// Pack the blocks into the flat vector, skipping unsearched ones and fixed components. Also packs the MLL gradient
-// (MllOptzObjective.hpp). The vector blocks come at their full length, n_dim and n_hp_kern_extra; every extent comes
-// from the layout, so the length checks are postconditions on the caller's slicing.
-inline arma::vec to_hp_optz_vec_from_blocks(
+// Writes one block of the flat vector, or of a vector with the same layout, such as the MLL gradient. The block comes
+// at its full length, HpOptzLayout::n_hp_in_block, and its fixed components are left out; an unsearched block has no
+// entry to write. The caller names each block, so that no value can land in another's place.
+inline void fill_hp_block_inplace(
         const HpOptzLayout& hp_optz_layout,
-        const arma::vec& gamma_block_vec,
-        const arma::vec& kern_extra_block_vec,
-        const double sig2_k_block,
-        const double sig2_f_val_block,
-        const double sig2_f_grad_block) {
-    const int n_gamma = hp_optz_layout.width(HpBlock::Gamma);
-    const int n_kern_extra = hp_optz_layout.width(HpBlock::KernExtra);
-    // The caller is named inline: a local would be unused in a build without GPFLASH_DEBUG_CHECKS.
-    GPFLASH_CHECK(
-            check_vec_len(gamma_block_vec, hp_optz_layout.n_dim, "gamma_block_vec", "to_hp_optz_vec_from_blocks"));
+        const HpBlock hp_block,
+        const arma::vec& full_block_vec,
+        arma::vec& hp_optz_vec_out) {
     GPFLASH_CHECK(check_vec_len(
-            kern_extra_block_vec,
-            hp_optz_layout.n_hp_kern_extra,
-            "kern_extra_block_vec",
-            "to_hp_optz_vec_from_blocks"));
+            full_block_vec,
+            hp_optz_layout.n_hp_in_block(hp_block),
+            to_hp_block_name(hp_block),
+            "fill_hp_block_inplace"));
+    if (!hp_optz_layout.is_searched(hp_block)) return;
 
-    arma::vec hp_optz_vec(hp_optz_layout.n_hp_optz());
-    if (n_gamma > 0)
-        hp_optz_vec.head(n_gamma) = to_hp_searched_block_vec(hp_optz_layout, gamma_block_vec, HpBlock::Gamma);
-    if (hp_optz_layout.is_searched(HpBlock::KernExtra)) {
-        const arma::uword i_first = static_cast<arma::uword>(hp_optz_layout.offset(HpBlock::KernExtra));
-        hp_optz_vec.subvec(i_first, i_first + static_cast<arma::uword>(n_kern_extra) - 1) =
-                to_hp_searched_block_vec(hp_optz_layout, kern_extra_block_vec, HpBlock::KernExtra);
-    }
-    if (hp_optz_layout.is_searched(HpBlock::Sig2K)) hp_optz_vec(hp_optz_layout.offset(HpBlock::Sig2K)) = sig2_k_block;
-    if (hp_optz_layout.is_searched(HpBlock::Sig2FVal))
-        hp_optz_vec(hp_optz_layout.offset(HpBlock::Sig2FVal)) = sig2_f_val_block;
-    if (hp_optz_layout.is_searched(HpBlock::Sig2FGrad))
-        hp_optz_vec(hp_optz_layout.offset(HpBlock::Sig2FGrad)) = sig2_f_grad_block;
-
-    return hp_optz_vec;
+    const arma::uword i_first = static_cast<arma::uword>(hp_optz_layout.offset(hp_block));
+    const arma::uword i_last = i_first + static_cast<arma::uword>(hp_optz_layout.width(hp_block)) - 1;
+    hp_optz_vec_out.subvec(i_first, i_last) = to_hp_searched_block_vec(hp_optz_layout, full_block_vec, hp_block);
 }
 
 inline arma::vec to_hp_optz_vec(const HpOptzLayout& hp_optz_layout, const HpVal& hp_val_struct) {
-    return to_hp_optz_vec_from_blocks(
-            hp_optz_layout,
-            hp_val_struct.hp_gamma_vec,
-            hp_val_struct.hp_kern_extra_vec,
-            hp_val_struct.hp_sig2_k,
-            hp_val_struct.hp_sig2_f_val,
-            hp_val_struct.hp_sig2_f_grad);
+    arma::vec hp_optz_vec(hp_optz_layout.n_hp_optz(), arma::fill::zeros);
+    fill_hp_block_inplace(hp_optz_layout, HpBlock::Gamma, hp_val_struct.hp_gamma_vec, hp_optz_vec);
+    fill_hp_block_inplace(hp_optz_layout, HpBlock::KernExtra, hp_val_struct.hp_kern_extra_vec, hp_optz_vec);
+    fill_hp_block_inplace(hp_optz_layout, HpBlock::Sig2K, {hp_val_struct.hp_sig2_k}, hp_optz_vec);
+    fill_hp_block_inplace(hp_optz_layout, HpBlock::Sig2FVal, {hp_val_struct.hp_sig2_f_val}, hp_optz_vec);
+    fill_hp_block_inplace(hp_optz_layout, HpBlock::Sig2FGrad, {hp_val_struct.hp_sig2_f_grad}, hp_optz_vec);
+    fill_hp_block_inplace(hp_optz_layout, HpBlock::KernWeight, hp_val_struct.hp_kern_weight_vec, hp_optz_vec);
+    return hp_optz_vec;
 }
 
 // The searched entries of one block of a flat vector; empty when not searched. Works for vec and uvec.
@@ -321,6 +319,7 @@ inline HpVal to_hp_val(const HpOptzLayout& hp_optz_layout, const arma::vec& hp_o
     HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = to_hp_full_block_vec(hp_optz_layout, hp_optz_vec, HpBlock::Gamma);
     hp_val_struct.hp_kern_extra_vec = to_hp_full_block_vec(hp_optz_layout, hp_optz_vec, HpBlock::KernExtra);
+    hp_val_struct.hp_kern_weight_vec = to_hp_full_block_vec(hp_optz_layout, hp_optz_vec, HpBlock::KernWeight);
     if (hp_optz_layout.is_searched(HpBlock::Sig2K))
         hp_val_struct.hp_sig2_k = hp_optz_vec(hp_optz_layout.offset(HpBlock::Sig2K));
     if (hp_optz_layout.is_searched(HpBlock::Sig2FVal))

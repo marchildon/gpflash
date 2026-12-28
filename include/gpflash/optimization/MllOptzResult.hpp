@@ -28,7 +28,7 @@ struct MllOptzResult {
     HpVal hp_val_struct;         // every fitted hyperparameter, closed-form ones included
     ModelOptions model_options;  // the options the fit ran with
     double optimality = -1.0;    // projected gradient norm at the winner
-    // At the winner, as eval_mll reports them (MllResult), with hold_hp_sig2_k = is_hp_sig2_k_fixed().
+    // At the winner, as eval_mll reports them (MllResult), with is_hp_sig2_k_fixed = is_hp_sig2_k_fixed().
     arma::vec hp_beta_vec;      // (n_basis) the mean model weights
     double ln_det_sigma = 0.0;  // ln|Sigma|, the kernel nugget included
     // The kernel nugget, on K's diagonal in Sigma = hp_sig2_k (K + kmat_eta W) + V; positive for n_train > 1.
@@ -52,7 +52,8 @@ struct MllOptzResult {
     int n_ind_optz_run() const { return multistart_result.n_ind_optz_run(); }
     int idx_best() const { return multistart_result.idx_best(); }
     LocalOptzResult build_best_local_optz_result() const { return multistart_result.build_best_local_optz_result(); }
-    // Whether OptzOptions::hp_sig2_k_fixed held hp_sig2_k: eval_mll's hold_hp_sig2_k, to reproduce this fit.
+    // Whether OptzOptions::hp_sig2_k.fixed_val_vec held hp_sig2_k: eval_mll's is_hp_sig2_k_fixed, to reproduce this
+    // fit.
     bool is_hp_sig2_k_fixed() const { return hp_optz_layout().is_hp_sig2_k_fixed; }
     // The MLL plus the log prior: what a fit with priors maximizes, and the MLL without them.
     double mll_plus_ln_prior() const { return -multistart_result.best_objective_val(); }
@@ -91,18 +92,14 @@ inline void check_mll_optz_result(const MllOptzResult& mll_optz_result, const ch
     check_finite_val(mll_optz_result.ln_det_sigma, "MllOptzResult::ln_det_sigma", caller);
     check_finite_non_negative_val(mll_optz_result.kmat_eta, "MllOptzResult::kmat_eta", caller);
     check_finite_non_negative_val(mll_optz_result.mean_model_eta, "MllOptzResult::mean_model_eta", caller);
-    for (int i_block = 0; i_block < N_HP_BLOCK; ++i_block)
-        check_hp_prior(mll_optz_result.hp_prior_by_block[i_block], "MllOptzResult::hp_prior_by_block", caller);
+    for (const HpPrior& hp_prior : mll_optz_result.hp_prior_by_block)
+        check_hp_prior(hp_prior, "MllOptzResult::hp_prior_by_block", caller);
     check_finite_val(mll_optz_result.ln_prior_val, "MllOptzResult::ln_prior_val", caller);
     if (!mll_optz_result.has_hp_prior() && mll_optz_result.ln_prior_val != 0.0)
         throw ErrorInvalidInput(
                 error_prefix(caller, "MllOptzResult::ln_prior_val") + " must be 0 for a fit without a prior (got "
                 + to_val_string(mll_optz_result.ln_prior_val) + ").");
-    check_hp_val(
-            mll_optz_result.hp_val_struct,
-            mll_optz_result.hp_optz_layout().n_dim,
-            mll_optz_result.hp_optz_layout().n_hp_kern_extra,
-            caller);
+    check_hp_val(mll_optz_result.hp_val_struct, mll_optz_result.hp_optz_layout().kern_hp_count, caller);
     // A finished fit always resolves the signal variance, searched or closed-form, so it is never left unset.
     check_supplied_hp_sig2_k(mll_optz_result.hp_val_struct, caller);
 }

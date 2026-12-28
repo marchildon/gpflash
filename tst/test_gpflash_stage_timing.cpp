@@ -12,7 +12,7 @@
 #include <cstdio>
 
 #include "GpFlashTestSupport.hpp"
-#include "gpflash/training/EvalMllDispatch.hpp"
+#include "gpflash/training/EvalMll.hpp"
 
 using gpflash_test::kDetailLen;
 using gpflash_test::make_points;
@@ -31,7 +31,7 @@ bool test_stage_timing_records(const char* name, const double sig2_f_val) {
     for (int i_dim = 0; i_dim < n_dim; ++i_dim) hp_gamma_vec(i_dim) = 0.8 + 0.2 * i_dim;
 
     // Noise-free, hp_sig2_k is solved in closed form, so it takes the neutral 1.
-    const bool is_noise_free = gpflash::detail::classify_noise_request(sig2_f_val) == gpflash::NoiseRequest::NoiseFree;
+    const bool is_noise_free = sig2_f_val == 0.0;
     gpflash::detail::EvalVariances eval_variances;
     eval_variances.hp_sig2_k = is_noise_free ? 1.0 : 1.3;
     eval_variances.sig2_f_val = sig2_f_val;

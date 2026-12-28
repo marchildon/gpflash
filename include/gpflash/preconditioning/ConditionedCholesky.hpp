@@ -18,7 +18,6 @@
 #include <algorithm>  // std::min
 #include <armadillo>
 #include <cmath>
-#include <cstddef>  // std::ptrdiff_t
 
 #include "gpflash/core/Errors.hpp"                   // ErrorNumericalFailure, ErrorInvalidInput, check_enum_val
 #include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, the OMP macros and constants, GPFLASH_CHECK

@@ -32,7 +32,7 @@ TOL_TRAINING_POINT = 1e-7
 
 def make_gp(kernel_name: str = "matern_5_2") -> gpflash.GaussianProcess:
     optz_opts = gpflash.OptzOptions()
-    optz_opts.model_options.kernel_id = gpflash.parse_kernel_id(kernel_name)
+    optz_opts.model_options.kernel_spec = kernel_name
     optz_opts.model_options.cond_max = 1e10
     return gpflash.GaussianProcess(optz_opts)
 
@@ -211,7 +211,7 @@ def test_fit_reports_the_gradient_noise() -> None:
     X_train_mat, f_val_train_vec, f_grad_train_mat = make_fit_data()
     sig2_f_val = 1e-6
     gp = make_gp().fit(
-        X_train_mat, f_val_train_vec, sig2_f_val=sig2_f_val, f_grad_train_mat=f_grad_train_mat, sig2_f_grad=-1.0
+        X_train_mat, f_val_train_vec, sig2_f_val=sig2_f_val, f_grad_train_mat=f_grad_train_mat, sig2_f_grad="estimate"
     )
     mll_optz_result = gp.mll_optz_result()
     hp_val_struct = gp.hp_val_struct()
@@ -230,7 +230,7 @@ def test_fit_reports_the_gradient_noise() -> None:
         hp_true_struct,
         sig2_f_val=sig2_f_val,
         f_grad_train_mat=f_grad_train_mat,
-        sig2_f_grad=-1.0,
+        sig2_f_grad="estimate",
     ).mll
     assert gp.mll() >= mll_at_true_val - 1e-8 * abs(mll_at_true_val)
     # An estimate from 30 noisy entries, so it is near the true value rather than at it.
@@ -252,7 +252,7 @@ def test_estimated_noise_survives_make_posterior() -> None:
         hp_val_struct,
         sig2_f_val=SIG2_F_VAL,
         f_grad_train_mat=F_GRAD_TRAIN_MAT,
-        sig2_f_grad=-1.0,
+        sig2_f_grad="estimate",
     )
     assert gp.hp_val_struct().hp_sig2_f_grad == 0.05
     assert gp.posterior().post_model_info().sig2_f_grad == 0.05
@@ -262,7 +262,7 @@ def test_omitting_the_gradients_is_gradient_free() -> None:
     gp = make_gp()
     grad_free_mll = gp.eval_mll(X_TRAIN_MAT, F_VAL_TRAIN_VEC, make_hp_val_struct(), sig2_f_val=SIG2_F_VAL).mll
     train_data = gpflash.TrainingData()
-    train_data.X_ndim_ntrain_mat = X_TRAIN_MAT.T
+    train_data.X_ntrain_ndim_mat = X_TRAIN_MAT
     train_data.f_val_train_vec = F_VAL_TRAIN_VEC
     train_data.sig2_f_val = SIG2_F_VAL
     # Two factorizations of one small, well-conditioned Sigma, which some BLAS builds repeat only to rounding.
@@ -354,7 +354,7 @@ def test_symmetry_model_mirrors_the_posterior(kernel_name: str, is_even_symmetry
     parity_sign = 1.0 if is_even_symmetry else -1.0
     optz_opts = gpflash.OptzOptions()
     model_opts = optz_opts.model_options
-    model_opts.kernel_id = gpflash.parse_kernel_id(kernel_name)
+    model_opts.kernel_spec = kernel_name
     model_opts.symmetry_spec.mirror_sign_vec = mirror_sign_vec
     model_opts.symmetry_spec.is_even_symmetry = is_even_symmetry
     model_opts.has_mean_model_constant = is_even_symmetry
@@ -373,30 +373,30 @@ def test_symmetry_model_mirrors_the_posterior(kernel_name: str, is_even_symmetry
     )
 
 
-# Which derivatives are given, as (n_train_w_der, n_dim_w_der); None means all of them.
+# Which derivatives are given, as (n_train_w_der, n_der); None means all of them.
 PARTIAL_COUNTS = [(2, None), (None, 1), (2, 1)]
 
 
-@pytest.mark.parametrize(("n_train_w_der", "n_dim_w_der"), PARTIAL_COUNTS)
-def test_partial_gradients_reproduce_the_data(n_train_w_der: int | None, n_dim_w_der: int | None) -> None:
-    f_grad_train_mat = F_GRAD_TRAIN_MAT[:n_train_w_der, :n_dim_w_der]
+@pytest.mark.parametrize(("n_train_w_der", "n_der"), PARTIAL_COUNTS)
+def test_partial_gradients_reproduce_the_data(n_train_w_der: int | None, n_der: int | None) -> None:
+    f_grad_train_mat = F_GRAD_TRAIN_MAT[:n_train_w_der, :n_der]
     gp = make_gp().make_posterior(
         X_TRAIN_MAT,
         F_VAL_TRAIN_VEC,
         make_hp_val_struct(),
         f_grad_train_mat=f_grad_train_mat,
         n_train_w_der=n_train_w_der,
-        n_dim_w_der=n_dim_w_der,
+        n_der=n_der,
     )
     prediction = gp.predict(X_TRAIN_MAT, return_mean_grad=True)
     d_mean_mat = prediction.d_mean_post_d_x_post_mat
     assert d_mean_mat.shape == X_TRAIN_MAT.shape  # every input, with or without derivatives
     assert prediction.mean_post_vec == pytest.approx(F_VAL_TRAIN_VEC, abs=TOL_TRAINING_POINT)
-    assert d_mean_mat[:n_train_w_der, :n_dim_w_der] == pytest.approx(f_grad_train_mat, abs=TOL_TRAINING_POINT)
+    assert d_mean_mat[:n_train_w_der, :n_der] == pytest.approx(f_grad_train_mat, abs=TOL_TRAINING_POINT)
 
 
 def test_largest_counts_mean_every_derivative() -> None:
-    def calc_mll(n_train_w_der: int | None, n_dim_w_der: int | None) -> float:
+    def calc_mll(n_train_w_der: int | None, n_der: int | None) -> float:
         return (
             make_gp()
             .eval_mll(
@@ -407,7 +407,7 @@ def test_largest_counts_mean_every_derivative() -> None:
                 f_grad_train_mat=F_GRAD_TRAIN_MAT,
                 sig2_f_grad=SIG2_F_GRAD,
                 n_train_w_der=n_train_w_der,
-                n_dim_w_der=n_dim_w_der,
+                n_der=n_der,
             )
             .mll
         )
@@ -443,21 +443,21 @@ def test_fit_takes_partial_gradients() -> None:
         f_grad_train_mat=f_grad_train_mat[:8, :1],
         sig2_f_grad=np.array([SIG2_F_GRAD_FIT]),
         n_train_w_der=8,
-        n_dim_w_der=1,
+        n_der=1,
     )
     assert gp.mll_optz_result().build_best_local_optz_result().stop_reason in CONVERGED_STOP_REASONS
     assert gp.posterior().lin_sol_sigma_residual_vec().size == 15 + 8
     assert gp.hp_val_struct().hp_sig2_f_grad < 0.0  # known noise, so nothing was estimated
 
 
-@pytest.mark.parametrize(("n_train_w_der", "n_dim_w_der"), PARTIAL_COUNTS)
-def test_partial_cache_round_trip(tmp_path: Path, n_train_w_der: int | None, n_dim_w_der: int | None) -> None:
+@pytest.mark.parametrize(("n_train_w_der", "n_der"), PARTIAL_COUNTS)
+def test_partial_cache_round_trip(tmp_path: Path, n_train_w_der: int | None, n_der: int | None) -> None:
     path = tmp_path / "partial.h5"
-    f_grad_train_mat = F_GRAD_TRAIN_MAT[:n_train_w_der, :n_dim_w_der]
+    f_grad_train_mat = F_GRAD_TRAIN_MAT[:n_train_w_der, :n_der]
     n_train, n_dim = f_grad_train_mat.shape
     sig2_f_grad_vec = np.array([0.03, 0.05])[:n_dim]
 
-    def load_verified(n_train_w_der: int | None, n_dim_w_der: int | None) -> gpflash.GaussianProcess:
+    def load_verified(n_train_w_der: int | None, n_der: int | None) -> gpflash.GaussianProcess:
         return make_gp().load_posterior_verified(
             path,
             X_TRAIN_MAT,
@@ -466,7 +466,7 @@ def test_partial_cache_round_trip(tmp_path: Path, n_train_w_der: int | None, n_d
             f_grad_train_mat=f_grad_train_mat,
             sig2_f_grad=sig2_f_grad_vec,
             n_train_w_der=n_train_w_der,
-            n_dim_w_der=n_dim_w_der,
+            n_der=n_der,
         )
 
     gp = make_gp().make_posterior(
@@ -476,20 +476,20 @@ def test_partial_cache_round_trip(tmp_path: Path, n_train_w_der: int | None, n_d
         f_grad_train_mat=f_grad_train_mat,
         sig2_f_grad=sig2_f_grad_vec,
         n_train_w_der=n_train_w_der,
-        n_dim_w_der=n_dim_w_der,
+        n_der=n_der,
     )
     gp.save_precompute(path)
     cache_info = gpflash.peek_info(str(path))
-    assert (cache_info.n_train_w_der, cache_info.n_dim_w_der) == (n_train, n_dim)
+    assert (cache_info.n_train_w_der, cache_info.n_der) == (n_train, n_dim)
     assert cache_info.has_sig2_f_grad_vec
     assert np.array_equal(cache_info.post_model_info.sig2_f_grad_vec, sig2_f_grad_vec)
     mean_post_vec = gp.predict(X_POST_MAT).mean_post_vec
-    assert np.array_equal(load_verified(n_train_w_der, n_dim_w_der).predict(X_POST_MAT).mean_post_vec, mean_post_vec)
+    assert np.array_equal(load_verified(n_train_w_der, n_der).predict(X_POST_MAT).mean_post_vec, mean_post_vec)
     assert np.array_equal(load_verified(n_train, n_dim).predict(X_POST_MAT).mean_post_vec, mean_post_vec)
 
 
 @pytest.mark.parametrize(
-    ("f_grad_train_mat", "n_train_w_der", "n_dim_w_der"),
+    ("f_grad_train_mat", "n_train_w_der", "n_der"),
     [
         (F_GRAD_TRAIN_MAT[:2], None, None),  # the count must be set
         (F_GRAD_TRAIN_MAT, 2, None),
@@ -503,7 +503,7 @@ def test_partial_cache_round_trip(tmp_path: Path, n_train_w_der: int | None, n_d
     ],
 )
 def test_bad_counts_are_refused(
-    f_grad_train_mat: np.ndarray | None, n_train_w_der: int | None, n_dim_w_der: int | None
+    f_grad_train_mat: np.ndarray | None, n_train_w_der: int | None, n_der: int | None
 ) -> None:
     with pytest.raises(gpflash.InvalidInputError):
         make_gp().eval_mll(
@@ -512,44 +512,127 @@ def test_bad_counts_are_refused(
             make_hp_val_struct(),
             f_grad_train_mat=f_grad_train_mat,
             n_train_w_der=n_train_w_der,
-            n_dim_w_der=n_dim_w_der,
+            n_der=n_der,
         )
+
+
+# The derivatives in the second input and then the first, at the third point and then the first.
+LISTED_KWARGS = {
+    "f_grad_train_mat": F_GRAD_TRAIN_MAT[np.ix_([2, 0], [1, 0])],
+    "idx_train_w_der_vec": [2, 0],
+    "idx_dim_w_der_vec": np.array([1, 0]),
+}
+
+
+def test_listed_gradients_reproduce_the_data(tmp_path: Path) -> None:
+    """The points and inputs, and all that comes back, stay in the user's order."""
+    gp = make_gp().make_posterior(X_TRAIN_MAT, F_VAL_TRAIN_VEC, make_hp_val_struct(), **LISTED_KWARGS)
+    prediction = gp.predict(X_TRAIN_MAT, return_mean_grad=True)
+    assert prediction.mean_post_vec == pytest.approx(F_VAL_TRAIN_VEC, abs=TOL_TRAINING_POINT)
+    assert prediction.d_mean_post_d_x_post_mat[[0, 2]] == pytest.approx(
+        F_GRAD_TRAIN_MAT[[0, 2]], abs=TOL_TRAINING_POINT
+    )
+
+    cache_path = tmp_path / "listed.h5"
+    gp.save_precompute(cache_path)
+    cache_info = gpflash.peek_info(str(cache_path))
+    assert cache_info.has_idx_train_w_der_vec and cache_info.has_idx_dim_w_der_vec
+    loaded_gp = make_gp().load_posterior_verified(
+        cache_path, X_TRAIN_MAT, F_VAL_TRAIN_VEC, make_hp_val_struct(), **LISTED_KWARGS
+    )
+    assert np.array_equal(loaded_gp.predict(X_TRAIN_MAT).mean_post_vec, prediction.mean_post_vec)
+
+
+def test_lists_match_reordered_data() -> None:
+    """Listing the second input at every other point fits what the same data in a derivatives-first order does."""
+    X_train_mat, f_val_train_vec, f_grad_train_mat = make_fit_data()
+    idx_train_w_der_vec, idx_dim_w_der_vec = np.arange(1, len(X_train_mat), 2), [1]
+    known_grad_mat = f_grad_train_mat[np.ix_(idx_train_w_der_vec, idx_dim_w_der_vec)]
+    sig2_kwargs = {"sig2_f_val": 1e-6, "sig2_f_grad": [SIG2_F_GRAD_FIT]}
+    listed_gp = make_gp().fit(
+        X_train_mat,
+        f_val_train_vec,
+        f_grad_train_mat=known_grad_mat,
+        idx_train_w_der_vec=idx_train_w_der_vec,
+        idx_dim_w_der_vec=idx_dim_w_der_vec,
+        **sig2_kwargs,
+    )
+    idx_train_vec = np.concatenate((idx_train_w_der_vec, np.arange(0, len(X_train_mat), 2)))
+    ordered_gp = make_gp().fit(
+        X_train_mat[idx_train_vec][:, ::-1],
+        f_val_train_vec[idx_train_vec],
+        f_grad_train_mat=known_grad_mat,
+        n_train_w_der=len(idx_train_w_der_vec),
+        n_der=1,
+        **sig2_kwargs,
+    )
+    assert listed_gp.mll() == pytest.approx(ordered_gp.mll(), rel=1e-8)
+    assert listed_gp.hp_val_struct().hp_gamma_vec == pytest.approx(
+        ordered_gp.hp_val_struct().hp_gamma_vec[::-1], rel=1e-3
+    )
+    # At one set of hyperparameters: the points left out come back in the order given.
+    loo_residual_vec = listed_gp.calc_leave_one_out().residual_vec
+    ordered_loo_residual_vec = ordered_gp.calc_leave_one_out().residual_vec
+    assert loo_residual_vec[idx_train_vec] == pytest.approx(ordered_loo_residual_vec, abs=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("changed_kwargs", "error_type", "message"),
+    [
+        ({"idx_train_w_der_vec": [2, 3]}, ValueError, "idx_train_w_der_vec"),  # no point 3
+        ({"idx_train_w_der_vec": [2, 2]}, ValueError, "idx_train_w_der_vec"),
+        ({"idx_train_w_der_vec": [2, -1]}, ValueError, "idx_train_w_der_vec"),
+        ({"idx_train_w_der_vec": [2, 0.5]}, ValueError, "idx_train_w_der_vec"),
+        ({"idx_train_w_der_vec": [2]}, ValueError, "f_grad_train_mat must be"),
+        ({"idx_train_w_der_vec": np.array([], dtype=int)}, ValueError, "empty"),  # must not mean all
+        ({"idx_dim_w_der_vec": [True, False]}, TypeError, "flatnonzero"),
+        ({"idx_dim_w_der_vec": [[0, 1]]}, ValueError, "1-D"),
+        ({"n_train_w_der": 2}, ValueError, "n_train_w_der"),  # a list and a count
+        ({"n_der": 2}, ValueError, "n_der"),
+        ({"f_grad_train_mat": None}, ValueError, "idx_train_w_der_vec"),
+    ],
+)
+def test_bad_lists_are_refused(changed_kwargs: dict, error_type: type[Exception], message: str) -> None:
+    with pytest.raises(error_type, match=message):
+        make_gp().eval_mll(X_TRAIN_MAT, F_VAL_TRAIN_VEC, make_hp_val_struct(), **{**LISTED_KWARGS, **changed_kwargs})
 
 
 def test_repr_names_the_partial_data() -> None:
     train_data = gpflash.TrainingData()
-    train_data.X_ndim_ntrain_mat = X_TRAIN_MAT.T
+    train_data.X_ntrain_ndim_mat = X_TRAIN_MAT
     train_data.f_val_train_vec = F_VAL_TRAIN_VEC
-    train_data.f_grad_train_ndimwder_ntrainwder_mat = F_GRAD_TRAIN_MAT[:, :1].T
-    train_data.n_dim_w_der = 1
-    train_data.sig2_f_grad_vec = [0.1]
-    assert repr(train_data) == (
-        "TrainingData(n_dim=2, n_train=3, sig2_f_val=0.0, n_dim_w_der=1, sig2_f_grad_vec=(n_dim_w_der))"
-    )
+    train_data.f_grad_train_ntrainwder_nder_mat = F_GRAD_TRAIN_MAT[:, :1]
+    train_data.n_der = 1
+    train_data.sig2_f_grad = [0.1]
+    assert repr(train_data) == ("TrainingData(n_dim=2, n_train=3, sig2_f_val=0.0, n_der=1, sig2_f_grad=(n_der))")
+    train_data.n_der = 0
+    train_data.idx_dim_w_der_vec = [1]
+    assert np.array_equal(train_data.idx_dim_w_der_vec, [1])
+    assert "idx_dim_w_der_vec=(n_der), " in repr(train_data)
 
 
-@pytest.mark.parametrize(("n_train_w_der", "n_dim_w_der"), [(None, None), *PARTIAL_COUNTS])
-def test_conditioning_on_a_value_reproduces_it(n_train_w_der: int | None, n_dim_w_der: int | None) -> None:
+@pytest.mark.parametrize(("n_train_w_der", "n_der"), [(None, None), *PARTIAL_COUNTS])
+def test_conditioning_on_a_value_reproduces_it(n_train_w_der: int | None, n_der: int | None) -> None:
     gp = make_gp().make_posterior(
         X_TRAIN_MAT,
         F_VAL_TRAIN_VEC,
         make_hp_val_struct(),
-        f_grad_train_mat=F_GRAD_TRAIN_MAT[:n_train_w_der, :n_dim_w_der],
+        f_grad_train_mat=F_GRAD_TRAIN_MAT[:n_train_w_der, :n_der],
         n_train_w_der=n_train_w_der,
-        n_dim_w_der=n_dim_w_der,
+        n_der=n_der,
         n_post_cond_obs_max=1,
     )
     obs_data = gpflash.TrainingData()
-    obs_data.X_ndim_ntrain_mat = X_POST_MAT.T
+    obs_data.X_ntrain_ndim_mat = X_POST_MAT
     obs_data.f_val_train_vec = [0.35]
     cond_posterior = gp.posterior().condition_on_observations(obs_data)
     X_all_mat = np.vstack((X_TRAIN_MAT, X_POST_MAT))
     f_val_all_vec = np.append(F_VAL_TRAIN_VEC, 0.35)
-    assert cond_posterior.eval(X_all_mat.T).mean_post_vec == pytest.approx(f_val_all_vec, abs=TOL_TRAINING_POINT)
+    assert cond_posterior.eval(X_all_mat).mean_post_vec == pytest.approx(f_val_all_vec, abs=TOL_TRAINING_POINT)
     assert cond_posterior.calc_leave_one_out().residual_vec.shape == (4,)
 
     # The observations are values alone.
-    obs_data.f_grad_train_ndimwder_ntrainwder_mat = np.ones((2, 1))
+    obs_data.f_grad_train_ntrainwder_nder_mat = np.ones((1, 2))
     with pytest.raises(gpflash.InvalidInputError, match="values alone"):
         gp.posterior().condition_on_observations(obs_data)
 

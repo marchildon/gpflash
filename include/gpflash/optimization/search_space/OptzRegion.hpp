@@ -15,10 +15,9 @@
 #include <string>     // std::string
 
 #include "gpflash/core/Errors.hpp"                             // check_vec_len, check_all_finite_vals, is_finite_val
-#include "gpflash/inputs/HpVal.hpp"                            // HpVal, the named form each corner is read into
 #include "gpflash/inputs/TrainingData.hpp"                     // TrainingData
 #include "gpflash/kernels/OptzSeeding.hpp"                     // OptzSeeding, check_optz_seeding
-#include "gpflash/optimization/search_space/HpOptzLayout.hpp"  // HpOptzLayout, to_hp_optz_vec, to_hp_entry_name
+#include "gpflash/optimization/search_space/HpOptzLayout.hpp"  // HpOptzLayout, to_hp_optz_vec
 #include "gpflash/optimization/search_space/OptzOptions.hpp"   // OptzOptions
 #include "gpflash/optimization/search_space/XSpread.hpp"       // calc_ln_hp_unit_vec
 
@@ -37,10 +36,9 @@ struct OptzRegion {
     // (OptzOptions::n_sampled_start_candidate). Inside the constraint box, always finite.
     arma::vec default_start_vec;
 
-    // The spread s_d hp_gamma_d is searched relative to, (n_dim) (OptzOptions::x_spread_method), and the logarithm of
-    // the unit the optimizer measures each entry in, ln(s_d) for a searched hp_gamma component and 0 for the rest: the
-    // optimizer searches this region shifted by it (run_local_optz). Both empty where hp_gamma is searched in the
-    // inputs' units, which leaves the search exactly as without them.
+    // The spread s_d of each hp_gamma entry's input, (n_hp_gamma) (OptzOptions::x_spread_method), and the shift that
+    // run_local_optz gives each searched entry: ln(s_d) for hp_gamma and 0 for the rest. Both are empty where hp_gamma
+    // is searched in the inputs' units.
     arma::vec x_spread_vec;
     arma::vec ln_hp_unit_vec;
 };
@@ -73,7 +71,8 @@ inline void check_optz_region(const OptzRegion& optz_region, const HpOptzLayout&
     check_ln_finite_vec(optz_region.start_vec, n_hp_optz, "OptzRegion::start_vec", caller);
     check_ln_finite_vec(optz_region.default_start_vec, n_hp_optz, "OptzRegion::default_start_vec", caller);
     if (!optz_region.x_spread_vec.is_empty() || !optz_region.ln_hp_unit_vec.is_empty()) {
-        check_vec_len(optz_region.x_spread_vec, hp_optz_layout.n_dim, "OptzRegion::x_spread_vec", caller);
+        check_vec_len(
+                optz_region.x_spread_vec, hp_optz_layout.kern_hp_count.n_hp_gamma, "OptzRegion::x_spread_vec", caller);
         check_all_positive_vals(optz_region.x_spread_vec, "OptzRegion::x_spread_vec", caller);
         check_all_finite_vals(optz_region.x_spread_vec, "OptzRegion::x_spread_vec", caller);
         check_ln_finite_vec(optz_region.ln_hp_unit_vec, n_hp_optz, "OptzRegion::ln_hp_unit_vec", caller);
@@ -119,17 +118,11 @@ inline void check_optz_region(const OptzRegion& optz_region, const HpOptzLayout&
 
 // ── Resolving the corners in natural space ───────────────────────────────────
 
-// Clamp every entry into [constraint_lb, constraint_ub].
-inline void fill_within_constraint_inplace(
-        const arma::vec& constraint_lb_vec, const arma::vec& constraint_ub_vec, arma::vec& hp_optz_vec) {
-    hp_optz_vec = arma::min(arma::max(hp_optz_vec, constraint_lb_vec), constraint_ub_vec);
-}
-
 // The mean square of the gradient data, in its own units. No mean model is taken out: an offset in the values has no
 // gradient, and this scale needs only the units.
 inline double calc_f_grad_mean_sq(const TrainingData& train_data) {
     if (!has_f_grad_train(train_data)) return 0.0;
-    return arma::mean(arma::vectorise(arma::square(train_data.f_grad_train_ndimwder_ntrainwder_mat)));
+    return arma::mean(arma::vectorise(arma::square(train_data.f_grad_train_nder_ntrainwder_mat)));
 }
 
 // The variance options are multiples of a variance scale in the units of what they bound: hp_sig2_k and hp_sig2_f_val
@@ -141,89 +134,43 @@ inline double calc_variance_scale(const double train_var_scale, const OptzOption
     return (train_var_scale > 0.0 && is_finite_val(train_var_scale)) ? train_var_scale : 1.0;
 }
 
-// A single entry broadcasts over the block; one per component passes through. check_hp_bound_vec established the
-// length is 1 or n_hp_in_block where the block is searched. A block with every component fixed is never packed, and
-// its bounds are not read, so it gets zeros of the block's length, whatever the option holds.
-inline arma::vec calc_hp_bound_block_vec(const arma::vec& bound_vec, const int n_hp_in_block, const bool is_searched) {
-    if (n_hp_in_block == 0) return arma::vec();  // a kernel with no extras
-    if (!is_searched) return arma::zeros<arma::vec>(static_cast<arma::uword>(n_hp_in_block));
-    if (static_cast<int>(bound_vec.n_elem) == n_hp_in_block) return bound_vec;
+// The variance scale of each kind of data.
+struct VarianceScales {
+    double f_val_var_scale = 1.0;   // of hp_sig2_k and hp_sig2_f_val
+    double f_grad_var_scale = 1.0;  // of hp_sig2_f_grad
+};
 
-    arma::vec bound_block_vec(n_hp_in_block);
-    bound_block_vec.fill(bound_vec(0));
+// The unit each component of a block's bounds and init_val_vec is given in, (n_hp_in_block): 1 / s_d for hp_gamma with
+// x_spread_vec, the variance scale for a variance, and 1 for the rest.
+inline arma::vec calc_hp_block_unit_vec(
+        const HpOptzLayout& hp_optz_layout,
+        const HpBlock hp_block,
+        const VarianceScales& var_scales,
+        const arma::vec& x_spread_vec) {
+    if (hp_block == HpBlock::Gamma && !x_spread_vec.is_empty()) return 1.0 / x_spread_vec;
 
-    return bound_block_vec;
+    double hp_unit_val = 1.0;
+    if (hp_block == HpBlock::Sig2K || hp_block == HpBlock::Sig2FVal) hp_unit_val = var_scales.f_val_var_scale;
+    if (hp_block == HpBlock::Sig2FGrad) hp_unit_val = var_scales.f_grad_var_scale;
+
+    return arma::vec(static_cast<arma::uword>(hp_optz_layout.n_hp_in_block(hp_block))).fill(hp_unit_val);
 }
 
-// The constraint box in natural space. Both ends in one function so a field read into the wrong corner shows as a
-// mismatched pair. An unsearched bound is set and never packed.
-// With x_spread_vec, hp_gamma's bounds are multiples of 1 / s_d.
-inline void fill_constraint_bound_natural_vecs(
-        const OptzOptions& optz_opts,
-        const HpOptzLayout& hp_optz_layout,
-        const double var_scale,
-        const double f_grad_var_scale,
-        const arma::vec& x_spread_vec,
-        arma::vec& constraint_lb_natural_vec_out,
-        arma::vec& constraint_ub_natural_vec_out,
-        const char* caller) {
-    const int n_dim = hp_optz_layout.n_dim;
-    const int n_hp_kern_extra = hp_optz_layout.n_hp_kern_extra;
-
-    HpVal lb_hp_val;
-    HpVal ub_hp_val;
-    const bool is_hp_gamma_searched = hp_optz_layout.is_searched(HpBlock::Gamma);
-    const bool is_hp_kern_extra_searched = hp_optz_layout.is_searched(HpBlock::KernExtra);
-    lb_hp_val.hp_gamma_vec = calc_hp_bound_block_vec(optz_opts.hp_gamma_lb_vec, n_dim, is_hp_gamma_searched);
-    ub_hp_val.hp_gamma_vec = calc_hp_bound_block_vec(optz_opts.hp_gamma_ub_vec, n_dim, is_hp_gamma_searched);
-    if (!x_spread_vec.is_empty()) {
-        lb_hp_val.hp_gamma_vec /= x_spread_vec;
-        ub_hp_val.hp_gamma_vec /= x_spread_vec;
-    }
-    lb_hp_val.hp_kern_extra_vec =
-            calc_hp_bound_block_vec(optz_opts.hp_kern_extra_lb_vec, n_hp_kern_extra, is_hp_kern_extra_searched);
-    ub_hp_val.hp_kern_extra_vec =
-            calc_hp_bound_block_vec(optz_opts.hp_kern_extra_ub_vec, n_hp_kern_extra, is_hp_kern_extra_searched);
-    // No variance below POSITIVE_MIN, which a posterior refuses: bounds scaled by a tiny residual variance would
-    // otherwise let the fit return one. A searched variance whose whole interval lies below the floor is refused here,
-    // naming the cause. The floor is a little above POSITIVE_MIN because the search is over logarithms, and
-    // exp(log(POSITIVE_MIN)) rounds to just below it.
+// Raises a variance's lower bound to POSITIVE_MIN, the smallest variance a posterior accepts. A variance whose whole
+// interval lies below is refused. The floor is a little above POSITIVE_MIN, as exp(log(POSITIVE_MIN)) rounds to just
+// below it.
+inline void fill_variance_floor_inplace(
+        const HpBlock hp_block, const double var_scale, const double ub_val, double& lb_val, const char* caller) {
     constexpr double VARIANCE_FLOOR = POSITIVE_MIN * (1.0 + 1e-12);
-    const auto check_ub_above_floor = [&](const double ub,
-                                          const double scale,
-                                          const HpBlock hp_block,
-                                          const char* ub_field_name,
-                                          const char* data_name) {
-        if (hp_optz_layout.is_searched(hp_block) && !(ub * scale > VARIANCE_FLOOR))
-            throw ErrorInvalidInput(
-                    error_prefix(caller, ub_field_name) + " scaled by the data's variance " + to_val_string(scale)
-                    + " is " + to_val_string(ub * scale)
-                    + ", below POSITIVE_MIN, the smallest variance GpFlash accepts. Rescale " + data_name
-                    + " to larger units.");
-    };
-    check_ub_above_floor(
-            optz_opts.hp_sig2_k_ub, var_scale, HpBlock::Sig2K, "OptzOptions::hp_sig2_k_ub", "f_val_train_vec");
-    check_ub_above_floor(
-            optz_opts.hp_sig2_f_val_ub,
-            var_scale,
-            HpBlock::Sig2FVal,
-            "OptzOptions::hp_sig2_f_val_ub",
-            "f_val_train_vec");
-    check_ub_above_floor(
-            optz_opts.hp_sig2_f_grad_ub,
-            f_grad_var_scale,
-            HpBlock::Sig2FGrad,
-            "OptzOptions::hp_sig2_f_grad_ub",
-            "f_grad_train_ndimwder_ntrainwder_mat");
-    lb_hp_val.hp_sig2_k = std::max(optz_opts.hp_sig2_k_lb * var_scale, VARIANCE_FLOOR);
-    ub_hp_val.hp_sig2_k = optz_opts.hp_sig2_k_ub * var_scale;
-    lb_hp_val.hp_sig2_f_val = std::max(optz_opts.hp_sig2_f_val_lb * var_scale, VARIANCE_FLOOR);
-    ub_hp_val.hp_sig2_f_val = optz_opts.hp_sig2_f_val_ub * var_scale;
-    lb_hp_val.hp_sig2_f_grad = std::max(optz_opts.hp_sig2_f_grad_lb * f_grad_var_scale, VARIANCE_FLOOR);
-    ub_hp_val.hp_sig2_f_grad = optz_opts.hp_sig2_f_grad_ub * f_grad_var_scale;
-
-    constraint_lb_natural_vec_out = to_hp_optz_vec(hp_optz_layout, lb_hp_val);
-    constraint_ub_natural_vec_out = to_hp_optz_vec(hp_optz_layout, ub_hp_val);
+    if (!(ub_val > VARIANCE_FLOOR)) {
+        const char* data_name = hp_block == HpBlock::Sig2FGrad ? "f_grad_train_nder_ntrainwder_mat" : "f_val_train_vec";
+        throw ErrorInvalidInput(
+                error_prefix(caller, to_hp_block_field_name(hp_block, "ub_vec").c_str())
+                + " scaled by the data's variance " + to_val_string(var_scale) + " is " + to_val_string(ub_val)
+                + ", below POSITIVE_MIN, the smallest variance GpFlash accepts. Rescale " + data_name
+                + " to larger units.");
+    }
+    lb_val = std::max(lb_val, VARIANCE_FLOOR);
 }
 
 // hp_gamma_d = 1 / stddev(X_d); a constant dimension falls back to 1. The kernel's center is subtracted first: a
@@ -240,93 +187,119 @@ inline arma::vec calc_hp_gamma_start_vec(const arma::mat& X_ndim_ntrain_mat, con
     return hp_gamma_start_vec;
 }
 
-// The default start before the kernel's seeding: hp_gamma from the data, 1 / s_d with x_spread_vec, every other block
-// from its _init option. Unclamped.
-inline arma::vec calc_start_natural_vec(
+// OptzRegion's boxes and start while they are built: in natural space, one entry per searched hyperparameter.
+struct NaturalRegion {
+    arma::vec constraint_lb_vec;
+    arma::vec constraint_ub_vec;
+    arma::vec sample_lb_vec;
+    arma::vec sample_ub_vec;
+    arma::vec start_vec;
+};
+
+// Clamp every entry of hp_optz_vec into the constraint box.
+inline void fill_within_constraint_inplace(const NaturalRegion& natural_region, arma::vec& hp_optz_vec) {
+    hp_optz_vec = arma::min(arma::max(hp_optz_vec, natural_region.constraint_lb_vec), natural_region.constraint_ub_vec);
+}
+
+// The region before the kernel's seeding, from each searched block's lb_vec, ub_vec and init_val_vec: the sampling box
+// is the whole constraint box. The start is unclamped. An hp_gamma without an init_val_vec starts at 1 / stddev(X_d),
+// or at 1 / s_d with x_spread_vec.
+inline NaturalRegion build_unseeded_natural_region(
         const TrainingData& train_data,
         const arma::vec& x_center_vec,
         const OptzOptions& optz_opts,
         const HpOptzLayout& hp_optz_layout,
-        const double var_scale,
-        const double f_grad_var_scale,
-        const arma::vec& x_spread_vec) {
-    HpVal start_hp_val;
-    start_hp_val.hp_gamma_vec = x_spread_vec.is_empty()
-            ? calc_hp_gamma_start_vec(train_data.X_ndim_ntrain_mat, x_center_vec)
-            : arma::vec(1.0 / x_spread_vec);
-    start_hp_val.hp_kern_extra_vec.set_size(hp_optz_layout.n_hp_kern_extra);
-    start_hp_val.hp_kern_extra_vec.fill(optz_opts.hp_kern_extra_init);
-    start_hp_val.hp_sig2_k = optz_opts.hp_sig2_k_init * var_scale;
-    start_hp_val.hp_sig2_f_val = optz_opts.hp_sig2_f_val_init * var_scale;
-    start_hp_val.hp_sig2_f_grad = optz_opts.hp_sig2_f_grad_init * f_grad_var_scale;
+        const VarianceScales& var_scales,
+        const arma::vec& x_spread_vec,
+        const arma::uvec& idx_dim_of_hp_gamma_vec,
+        const char* caller) {
+    NaturalRegion natural_region;
+    natural_region.constraint_lb_vec.set_size(hp_optz_layout.n_hp_optz());
+    natural_region.constraint_ub_vec.set_size(hp_optz_layout.n_hp_optz());
+    natural_region.start_vec.set_size(hp_optz_layout.n_hp_optz());
 
-    return to_hp_optz_vec(hp_optz_layout, start_hp_val);
+    for (const HpBlock hp_block : all_hp_blocks()) {
+        if (!hp_optz_layout.is_searched(hp_block)) continue;
+
+        const HpBlockOptions& hp_block_opts = select_hp_block_options(optz_opts, hp_block);
+        const int n_hp_in_block = hp_optz_layout.n_hp_in_block(hp_block);
+        const arma::vec hp_unit_vec = calc_hp_block_unit_vec(hp_optz_layout, hp_block, var_scales, x_spread_vec);
+        arma::vec lb_block_vec = calc_hp_broadcast_vec(hp_block_opts.lb_vec, n_hp_in_block) % hp_unit_vec;
+        const arma::vec ub_block_vec = calc_hp_broadcast_vec(hp_block_opts.ub_vec, n_hp_in_block) % hp_unit_vec;
+        if (hp_block == HpBlock::Sig2K || hp_block == HpBlock::Sig2FVal || hp_block == HpBlock::Sig2FGrad)
+            fill_variance_floor_inplace(hp_block, hp_unit_vec(0), ub_block_vec(0), lb_block_vec(0), caller);
+
+        arma::vec start_block_vec;
+        if (!hp_block_opts.init_val_vec.is_empty())
+            start_block_vec = calc_hp_broadcast_vec(hp_block_opts.init_val_vec, n_hp_in_block) % hp_unit_vec;
+        else if (!x_spread_vec.is_empty())
+            start_block_vec = hp_unit_vec;
+        else
+            start_block_vec =
+                    calc_hp_gamma_start_vec(train_data.X_ndim_ntrain_mat, x_center_vec).elem(idx_dim_of_hp_gamma_vec);
+
+        fill_hp_block_inplace(hp_optz_layout, hp_block, lb_block_vec, natural_region.constraint_lb_vec);
+        fill_hp_block_inplace(hp_optz_layout, hp_block, ub_block_vec, natural_region.constraint_ub_vec);
+        fill_hp_block_inplace(hp_optz_layout, hp_block, start_block_vec, natural_region.start_vec);
+    }
+    natural_region.sample_lb_vec = natural_region.constraint_lb_vec;
+    natural_region.sample_ub_vec = natural_region.constraint_ub_vec;
+
+    return natural_region;
 }
 
-// Write the kernel's seeding over the shared start and sampling corners. Only the blocks it names are touched, and
-// only their searched components: the kernel seeds a whole block, of which a fixed component takes no entry.
+// Writes the kernel's seeding over the start and sampling corners of the searched components. Where
+// OptzOptions::hp_gamma.init_val_vec gives the start, a single entry keeps the kernel's start factors, and one per
+// component is taken as it is.
 inline void fill_seeded_natural_inplace(
         const OptzSeeding& optz_seeding,
         const OptzOptions& optz_opts,
         const HpOptzLayout& hp_optz_layout,
-        arma::vec& start_natural_vec,
-        arma::vec& sample_lb_natural_vec,
-        arma::vec& sample_ub_natural_vec,
+        NaturalRegion& natural_region,
         const char* caller) {
-    const int n_dim = hp_optz_layout.n_dim;
-    const arma::uword n_gamma = static_cast<arma::uword>(hp_optz_layout.width(HpBlock::Gamma));
-    const char* len_hint = "A kernel seeds the whole hp_gamma block, or none of it.";
-
-    if (!optz_seeding.hp_gamma_start_vec.is_empty()) {
-        check_vec_len(optz_seeding.hp_gamma_start_vec, n_dim, "OptzSeeding::hp_gamma_start_vec", caller, len_hint);
-        if (n_gamma > 0)
-            start_natural_vec.head(n_gamma) =
-                    to_hp_searched_block_vec(hp_optz_layout, optz_seeding.hp_gamma_start_vec, HpBlock::Gamma);
-    }
-
-    if (!optz_seeding.hp_gamma_sample_lb_vec.is_empty()) {
+    // The seeded entries that are not 0, over the entries of hp_optz_vec's hp_gamma block, which comes first.
+    const auto fill_seeded_hp_gamma = [&](const arma::vec& seeded_vec, const char* field_name, arma::vec& hp_optz_vec) {
+        if (seeded_vec.is_empty()) return;
         check_vec_len(
-                optz_seeding.hp_gamma_sample_lb_vec, n_dim, "OptzSeeding::hp_gamma_sample_lb_vec", caller, len_hint);
+                seeded_vec,
+                hp_optz_layout.kern_hp_count.n_hp_gamma,
+                field_name,
+                caller,
+                "A kernel seeds the whole hp_gamma block, or none of it.");
+        const arma::vec searched_seeded_vec = to_hp_searched_block_vec(hp_optz_layout, seeded_vec, HpBlock::Gamma);
+        for (arma::uword i_hp_optz = 0; i_hp_optz < searched_seeded_vec.n_elem; ++i_hp_optz)
+            if (searched_seeded_vec(i_hp_optz) > 0.0) hp_optz_vec(i_hp_optz) = searched_seeded_vec(i_hp_optz);
+    };
+    const arma::uword n_hp_gamma_init = optz_opts.hp_gamma.init_val_vec.n_elem;
+    if (n_hp_gamma_init == 0)
+        fill_seeded_hp_gamma(
+                optz_seeding.hp_gamma_start_vec, "OptzSeeding::hp_gamma_start_vec", natural_region.start_vec);
+    fill_seeded_hp_gamma(
+            optz_seeding.hp_gamma_sample_lb_vec, "OptzSeeding::hp_gamma_sample_lb_vec", natural_region.sample_lb_vec);
+    fill_seeded_hp_gamma(
+            optz_seeding.hp_gamma_sample_ub_vec, "OptzSeeding::hp_gamma_sample_ub_vec", natural_region.sample_ub_vec);
+
+    if (!optz_seeding.hp_gamma_start_factor_vec.is_empty() && n_hp_gamma_init <= 1) {
         check_vec_len(
-                optz_seeding.hp_gamma_sample_ub_vec, n_dim, "OptzSeeding::hp_gamma_sample_ub_vec", caller, len_hint);
-        if (n_gamma > 0) {
-            sample_lb_natural_vec.head(n_gamma) =
-                    to_hp_searched_block_vec(hp_optz_layout, optz_seeding.hp_gamma_sample_lb_vec, HpBlock::Gamma);
-            sample_ub_natural_vec.head(n_gamma) =
-                    to_hp_searched_block_vec(hp_optz_layout, optz_seeding.hp_gamma_sample_ub_vec, HpBlock::Gamma);
-        }
+                optz_seeding.hp_gamma_start_factor_vec,
+                hp_optz_layout.kern_hp_count.n_hp_gamma,
+                "OptzSeeding::hp_gamma_start_factor_vec",
+                caller);
+        if (hp_optz_layout.is_searched(HpBlock::Gamma))
+            natural_region.start_vec.head(hp_optz_layout.width(HpBlock::Gamma)) %=
+                    to_hp_searched_block_vec(hp_optz_layout, optz_seeding.hp_gamma_start_factor_vec, HpBlock::Gamma);
     }
 
     // The extras band is [init / factor, init * factor].
     if (optz_seeding.hp_kern_extra_sample_factor != 0.0 && hp_optz_layout.is_searched(HpBlock::KernExtra)) {
         const arma::uword i_first = static_cast<arma::uword>(hp_optz_layout.offset(HpBlock::KernExtra));
         const arma::uword i_last = i_first + static_cast<arma::uword>(hp_optz_layout.width(HpBlock::KernExtra)) - 1;
-        sample_lb_natural_vec.subvec(i_first, i_last)
-                .fill(optz_opts.hp_kern_extra_init / optz_seeding.hp_kern_extra_sample_factor);
-        sample_ub_natural_vec.subvec(i_first, i_last)
-                .fill(optz_opts.hp_kern_extra_init * optz_seeding.hp_kern_extra_sample_factor);
-    }
-}
-
-// The first ordering check on the hp_gamma and hp_kern_extra bounds, entry by entry once broadcast. In natural
-// space, so the message names the caller's numbers.
-inline void check_constraint_bound_natural_vecs(
-        const arma::vec& constraint_lb_natural_vec,
-        const arma::vec& constraint_ub_natural_vec,
-        const HpOptzLayout& hp_optz_layout,
-        const char* caller) {
-    const char* hint = "A single-entry bound is broadcast over its block before the two corners are compared.";
-    for (arma::uword i_hp_optz = 0; i_hp_optz < constraint_lb_natural_vec.n_elem; ++i_hp_optz) {
-        const std::string entry_name = to_hp_entry_name(hp_optz_layout, static_cast<int>(i_hp_optz));
-        const std::string lb_field_name = entry_name + " lower bound";
-        const std::string ub_field_name = entry_name + " upper bound";
-        check_bound_pair_val(
-                constraint_lb_natural_vec(i_hp_optz),
-                constraint_ub_natural_vec(i_hp_optz),
-                lb_field_name.c_str(),
-                ub_field_name.c_str(),
-                caller,
-                hint);
+        // The start still holds init_val_vec here, which a kernel seeds for hp_gamma alone.
+        const arma::vec hp_kern_extra_init_val_vec = natural_region.start_vec.subvec(i_first, i_last);
+        natural_region.sample_lb_vec.subvec(i_first, i_last) =
+                hp_kern_extra_init_val_vec / optz_seeding.hp_kern_extra_sample_factor;
+        natural_region.sample_ub_vec.subvec(i_first, i_last) =
+                hp_kern_extra_init_val_vec * optz_seeding.hp_kern_extra_sample_factor;
     }
 }
 
@@ -335,7 +308,8 @@ inline void check_constraint_bound_natural_vecs(
 // Constraint box, then sampling box and start, then the kernel's seeding, each clamped into the box, then the log.
 // use_bounds is applied after the log, so an unconstrained fit still starts and samples where the options say.
 // OptzOptions::hp_val_init_struct, where set, replaces the seeded start, and is clamped only when use_bounds is set.
-// x_spread_vec is the spread hp_gamma is searched relative to (calc_x_spread_vec), or empty for the inputs' units.
+// idx_dim_of_hp_gamma_vec is the input behind each hp_gamma entry (KernelBase::calc_idx_dim_of_hp_gamma_vec), and
+// x_spread_vec the spread each entry is searched relative to, or empty for the inputs' units.
 inline OptzRegion build_optz_region(
         const TrainingData& train_data,
         const arma::vec& x_center_vec,
@@ -343,57 +317,44 @@ inline OptzRegion build_optz_region(
         const OptzOptions& optz_opts,
         const OptzSeeding& optz_seeding,
         const HpOptzLayout& hp_optz_layout,
+        const arma::uvec& idx_dim_of_hp_gamma_vec,
         const char* caller,
         const arma::vec& x_spread_vec = arma::vec()) {
     check_optz_seeding(optz_seeding, caller);
-    const double var_scale = calc_variance_scale(f_val_train_residual_var, optz_opts);
-    const double f_grad_var_scale = calc_variance_scale(calc_f_grad_mean_sq(train_data), optz_opts);
+    VarianceScales var_scales;
+    var_scales.f_val_var_scale = calc_variance_scale(f_val_train_residual_var, optz_opts);
+    var_scales.f_grad_var_scale = calc_variance_scale(calc_f_grad_mean_sq(train_data), optz_opts);
 
-    arma::vec constraint_lb_natural_vec;
-    arma::vec constraint_ub_natural_vec;
-    fill_constraint_bound_natural_vecs(
+    NaturalRegion natural_region = build_unseeded_natural_region(
+            train_data,
+            x_center_vec,
             optz_opts,
             hp_optz_layout,
-            var_scale,
-            f_grad_var_scale,
+            var_scales,
             x_spread_vec,
-            constraint_lb_natural_vec,
-            constraint_ub_natural_vec,
+            idx_dim_of_hp_gamma_vec,
             caller);
-    check_constraint_bound_natural_vecs(constraint_lb_natural_vec, constraint_ub_natural_vec, hp_optz_layout, caller);
+    fill_seeded_natural_inplace(optz_seeding, optz_opts, hp_optz_layout, natural_region, caller);
 
-    // Sample the whole constraint box unless the kernel narrows it.
-    arma::vec sample_lb_natural_vec = constraint_lb_natural_vec;
-    arma::vec sample_ub_natural_vec = constraint_ub_natural_vec;
-    arma::vec start_natural_vec = calc_start_natural_vec(
-            train_data, x_center_vec, optz_opts, hp_optz_layout, var_scale, f_grad_var_scale, x_spread_vec);
-    fill_seeded_natural_inplace(
-            optz_seeding,
-            optz_opts,
-            hp_optz_layout,
-            start_natural_vec,
-            sample_lb_natural_vec,
-            sample_ub_natural_vec,
-            caller);
-
-    arma::vec default_start_natural_vec = start_natural_vec;
+    arma::vec default_start_natural_vec = natural_region.start_vec;
     const bool is_start_from_hp_val_init = is_hp_val_init_set(optz_opts);
-    if (is_start_from_hp_val_init) start_natural_vec = to_hp_optz_vec(hp_optz_layout, optz_opts.hp_val_init_struct);
+    if (is_start_from_hp_val_init)
+        natural_region.start_vec = to_hp_optz_vec(hp_optz_layout, optz_opts.hp_val_init_struct);
 
-    fill_within_constraint_inplace(constraint_lb_natural_vec, constraint_ub_natural_vec, sample_lb_natural_vec);
-    fill_within_constraint_inplace(constraint_lb_natural_vec, constraint_ub_natural_vec, sample_ub_natural_vec);
-    fill_within_constraint_inplace(constraint_lb_natural_vec, constraint_ub_natural_vec, default_start_natural_vec);
+    fill_within_constraint_inplace(natural_region, natural_region.sample_lb_vec);
+    fill_within_constraint_inplace(natural_region, natural_region.sample_ub_vec);
+    fill_within_constraint_inplace(natural_region, default_start_natural_vec);
     if (!is_start_from_hp_val_init || optz_opts.use_bounds)
-        fill_within_constraint_inplace(constraint_lb_natural_vec, constraint_ub_natural_vec, start_natural_vec);
+        fill_within_constraint_inplace(natural_region, natural_region.start_vec);
 
     OptzRegion optz_region;
-    optz_region.sample_lb_vec = arma::log(sample_lb_natural_vec);
-    optz_region.sample_ub_vec = arma::log(sample_ub_natural_vec);
-    optz_region.start_vec = arma::log(start_natural_vec);
+    optz_region.sample_lb_vec = arma::log(natural_region.sample_lb_vec);
+    optz_region.sample_ub_vec = arma::log(natural_region.sample_ub_vec);
+    optz_region.start_vec = arma::log(natural_region.start_vec);
     optz_region.default_start_vec = arma::log(default_start_natural_vec);
     if (optz_opts.use_bounds) {
-        optz_region.constraint_lb_vec = arma::log(constraint_lb_natural_vec);
-        optz_region.constraint_ub_vec = arma::log(constraint_ub_natural_vec);
+        optz_region.constraint_lb_vec = arma::log(natural_region.constraint_lb_vec);
+        optz_region.constraint_ub_vec = arma::log(natural_region.constraint_ub_vec);
     } else {
         optz_region.constraint_lb_vec =
                 arma::vec(hp_optz_layout.n_hp_optz()).fill(-std::numeric_limits<double>::infinity());

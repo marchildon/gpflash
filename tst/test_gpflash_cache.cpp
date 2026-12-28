@@ -2,7 +2,7 @@
 //
 //   1) roundtrip_predictions_match  save then load reproduces the original's predictions, single and batch, and
 //                                   its mean model, for the constant, zero and {2, 1, 0} mean models
-//   2) peek_kernel_id               the file's kernel is readable from the header, before the arrays
+//   2) peek_kernel_spec               the file's kernel is readable from the header, before the arrays
 //   3) kernel_mismatch_is_rejected  naming a kernel other than the file's throws, through
 //                                   load_precompute_for_kernel and load_posterior_verified
 //   4) bad_format_version           a foreign format_version, or a minor version above this build's, is refused by
@@ -93,7 +93,7 @@ int main() {
 #include "gpflash/posterior_cache/PosteriorCache.hpp"     // peek_info, save_precompute, load_precompute
 #include "gpflash/posterior_cache/PosteriorContents.hpp"  // cache::PosteriorContents
 #include "gpflash/posterior_eval/GpPosterior.hpp"         // load_posterior
-#include "gpflash/training/EvalMllDispatch.hpp"           // eval_mll, for the cross-tier MLL check
+#include "gpflash/training/EvalMll.hpp"                   // eval_mll, for the cross-tier MLL check
 
 // C++14 stand-ins for the three <filesystem> facilities this test needs: <filesystem> is C++17, and an
 // <experimental/filesystem> shim would drag in the -lstdc++fs link on GCC 7/8.
@@ -169,7 +169,7 @@ FitInputs make_fit_inputs() {
     fit_inputs.hp_val_struct.hp_sig2_k = 2.7;
     // The kernel these tests fit with: make_posterior resolves it from this field, and every file below records
     // it.
-    fit_inputs.model_opts.kernel_id = gpflash::kernel::KernelId::SqExp;
+    fit_inputs.model_opts.kernel_spec = gpflash::kernel::KernelId::SqExp;
 
     return fit_inputs;
 }
@@ -291,29 +291,29 @@ bool test_roundtrip_predictions_match(
 }
 
 // -----------------------------------------------------------------------
-// Test 2: peek_kernel_id reports the file's kernel from the header, without loading the arrays.
-bool test_peek_kernel_id_reports_correct_kernel() {
+// Test 2: peek_kernel_spec reports the file's kernel from the header, without loading the arrays.
+bool test_peek_kernel_spec_reports_correct_kernel() {
     FitInputs fit_inputs = make_fit_inputs();
     const std::string path = "test_cache_peek.h5";
     make_posterior(fit_inputs.train_data, fit_inputs.hp_val_struct, fit_inputs.model_opts).save_precompute(path);
-    const gpflash::kernel::KernelId sq_exp_peeked_id = cache::peek_kernel_id(path);
+    const gpflash::KernelSpec sq_exp_peeked_spec = cache::peek_kernel_spec(path);
 
     // SqExp is KernelId 0, which a zero-filled kernel slot also reads as, so a non-zero id shows the slot is read.
-    fit_inputs.model_opts.kernel_id = gpflash::kernel::KernelId::Matern52;
+    fit_inputs.model_opts.kernel_spec = gpflash::kernel::KernelId::Matern52;
     make_posterior(fit_inputs.train_data, fit_inputs.hp_val_struct, fit_inputs.model_opts).save_precompute(path);
-    const gpflash::kernel::KernelId matern52_peeked_id = cache::peek_kernel_id(path);
+    const gpflash::KernelSpec matern52_peeked_spec = cache::peek_kernel_spec(path);
     gpf_fs::remove(path);
 
-    const bool pass = sq_exp_peeked_id == gpflash::kernel::KernelId::SqExp
-            && matern52_peeked_id == gpflash::kernel::KernelId::Matern52;
+    const bool pass = sq_exp_peeked_spec == gpflash::kernel::KernelId::SqExp
+            && matern52_peeked_spec == gpflash::kernel::KernelId::Matern52;
     char detail[gpflash_test::kDetailLen];
     std::snprintf(
             detail,
             sizeof(detail),
-            "sq_exp read as %d  matern52 read as %d",
-            static_cast<int>(sq_exp_peeked_id),
-            static_cast<int>(matern52_peeked_id));
-    report("peek_kernel_id_reports_correct_kernel", pass, detail);
+            "sq_exp read as %s  matern52 read as %s",
+            gpflash::kernel::to_kernel_name(sq_exp_peeked_spec).c_str(),
+            gpflash::kernel::to_kernel_name(matern52_peeked_spec).c_str());
+    report("peek_kernel_spec_reports_correct_kernel", pass, detail);
     return pass;
 }
 
@@ -333,7 +333,7 @@ bool test_kernel_mismatch_is_rejected() {
     });
 
     ModelOptions model_opts_other_kernel = fit_inputs.model_opts;
-    model_opts_other_kernel.kernel_id = gpflash::kernel::KernelId::Matern52;
+    model_opts_other_kernel.kernel_spec = gpflash::kernel::KernelId::Matern52;
     const bool verified_refuses = throws_naming("load_posterior_verified", [&] {
         load_posterior_verified(path, fit_inputs.train_data, fit_inputs.hp_val_struct, model_opts_other_kernel);
     });
@@ -358,7 +358,7 @@ void write_hand_made_file(const std::string& path, Tamper&& tamper, const bool i
     gpflash::cache::CacheInfo cache_info;
     cache_info.format_version = cache::cache_format_version;
     cache_info.format_minor_version = cache::cache_format_minor_version;
-    cache_info.post_model_info.kernel_id = gpflash::kernel::KernelId::SqExp;
+    cache_info.post_model_info.kernel_spec = gpflash::kernel::KernelId::SqExp;
     cache_info.n_dim = n_dim;
     cache_info.n_train = n_train;
     cache_info.n_feature = n_dim;
@@ -575,7 +575,7 @@ bool test_input_hash_detects_stale_cache() {
 
     // Changed noise: rejected, because it changes Sigma.
     TrainingData train_data_changed_noise = fit_inputs.train_data;
-    train_data_changed_noise.sig2_f_val *= 2.0;
+    train_data_changed_noise.sig2_f_val = 2.0 * fit_inputs.train_data.sig2_f_val.sig2();
     const bool changed_noise_rejected = is_stale_refusal([&] {
         load_posterior_verified(path, train_data_changed_noise, fit_inputs.hp_val_struct, fit_inputs.model_opts);
     });
@@ -632,7 +632,7 @@ bool test_input_hash_detects_stale_cache() {
     HpVal hp_rat_quad_struct = fit_inputs.hp_val_struct;
     hp_rat_quad_struct.hp_kern_extra_vec = {gpflash_test::kRatQuadHpRho};
     ModelOptions model_opts_rat_quad = fit_inputs.model_opts;
-    model_opts_rat_quad.kernel_id = gpflash::kernel::KernelId::RatQuad;
+    model_opts_rat_quad.kernel_spec = gpflash::kernel::KernelId::RatQuad;
     make_posterior(fit_inputs.train_data, hp_rat_quad_struct, model_opts_rat_quad).save_precompute(rat_quad_path);
     HpVal hp_changed_kern_extra_struct = hp_rat_quad_struct;
     hp_changed_kern_extra_struct.hp_kern_extra_vec(0) *= 2.0;
@@ -683,7 +683,7 @@ bool test_version_and_note_round_trip() {
     const bool pass = with_note.note == note && no_note.note.empty() && with_note.version_major == GPFLASH_VERSION_MAJOR
             && with_note.version_minor == GPFLASH_VERSION_MINOR && with_note.version_patch == GPFLASH_VERSION_PATCH
             && with_note.format_version == cache::cache_format_version
-            && with_note.post_model_info.kernel_id == gpflash::kernel::KernelId::SqExp
+            && with_note.post_model_info.kernel_spec == gpflash::kernel::KernelId::SqExp
             // A note leaves the loaded arrays unchanged.
             && close(mean_with_note, mean_no_note);
     report("version_and_note_round_trip", pass);
@@ -700,9 +700,8 @@ bool test_feature_dim_differs_from_input_dim() {
     std::mt19937_64 rng(13);
 
     gpflash::detail::PosteriorPrecompute written;
-    written.n_dim = n_dim;
+    written.kern_mat_row_layout = gpflash::detail::make_kern_mat_row_layout(n_train, n_dim, /*has_f_grad=*/false);
     written.n_feature = n_feature;
-    written.n_train = n_train;
     written.Ydot_nfeature_ntrain_mat = draw_uniform_mat(rng, n_feature, n_train);
     written.Ydot_ntrain_nfeature_mat = written.Ydot_nfeature_ntrain_mat.t();
     written.ydot_train_sq_norm_vec = arma::sum(arma::square(written.Ydot_nfeature_ntrain_mat), 0).t();
@@ -717,7 +716,7 @@ bool test_feature_dim_differs_from_input_dim() {
     written.hp_sig2_k = 1.3;
 
     gpflash::cache::PosteriorModelInfo written_model_info;
-    written_model_info.kernel_id = gpflash::kernel::KernelId::SqExp;
+    written_model_info.kernel_spec = gpflash::kernel::KernelId::SqExp;
     written_model_info.input_hash = 12345;
     written_model_info.mll = -42.5;
     written_model_info.sig2_f_val = 0.013;
@@ -730,7 +729,7 @@ bool test_feature_dim_differs_from_input_dim() {
     const gpflash::detail::PosteriorPrecompute& loaded_precompute = post_contents.post_precompute;
 
     // The shape check accepted the file, so hp_gamma was measured against n_dim and not n_feature.
-    const bool n_dim_kept = loaded_precompute.n_dim == n_dim;
+    const bool n_dim_kept = loaded_precompute.kern_mat_row_layout.n_dim == n_dim;
     const bool n_feature_kept = loaded_precompute.n_feature == n_feature;
     const bool transpose_rebuilt =
             loaded_precompute.Ydot_ntrain_nfeature_mat.n_rows == static_cast<arma::uword>(n_train)
@@ -746,7 +745,7 @@ bool test_feature_dim_differs_from_input_dim() {
             sizeof(detail),
             "n_dim %d->%d  n_feature %d->%d",
             n_dim,
-            loaded_precompute.n_dim,
+            loaded_precompute.kern_mat_row_layout.n_dim,
             n_feature,
             loaded_precompute.n_feature);
     report("feature_dim_differs_from_input_dim", pass, detail);
@@ -1118,7 +1117,7 @@ bool test_verified_raises_on_stale_file() {
     try {
         const GpPosterior posterior_reloaded =
                 load_posterior_verified(path, fit_inputs.train_data, fit_inputs.hp_val_struct, fit_inputs.model_opts);
-        kernel_kept = posterior_reloaded.kernel_id() == fit_inputs.model_opts.kernel_id;
+        kernel_kept = posterior_reloaded.kernel_spec() == fit_inputs.model_opts.kernel_spec;
     } catch (...) {
         hit_is_silent = false;
     }
@@ -1184,7 +1183,7 @@ bool test_model_info_survives_resave() {
     // Bit-for-bit: these are copied, never recomputed, so anything but equality means a path dropped them.
     const cache::PosteriorModelInfo& first = first_info.post_model_info;
     const cache::PosteriorModelInfo& resaved = resaved_info.post_model_info;
-    const bool model_info_kept = resaved.kernel_id == first.kernel_id && resaved.input_hash == first.input_hash
+    const bool model_info_kept = resaved.kernel_spec == first.kernel_spec && resaved.input_hash == first.input_hash
             && resaved.mll == first.mll && resaved.sig2_f_val == first.sig2_f_val && resaved.cond_max == first.cond_max;
     // The zero a dropped fit info would leave behind, named so the test fails for the right reason.
     const bool not_zeroed = resaved.input_hash != 0 && resaved.mll != 0.0;
@@ -1259,7 +1258,7 @@ bool test_bound_method_round_trip() {
 bool test_summary_reports_mean_model_constant() {
     cache::CacheInfo cache_info;
     // The summary names the kernel and both bound methods.
-    cache_info.post_model_info.kernel_id = gpflash::kernel::KernelId::SqExp;
+    cache_info.post_model_info.kernel_spec = gpflash::kernel::KernelId::SqExp;
     cache_info.post_model_info.kmat_eig_max_ub_method = gpflash::EigMaxUbMethod::Gershgorin;
     cache_info.post_model_info.mean_model_eig_max_ub_method = gpflash::EigMaxUbMethod::Trace;
     // Distinct values in every same-typed group, so a swap of two printf arguments of one type shows.
@@ -1284,13 +1283,13 @@ bool test_summary_reports_mean_model_constant() {
     cache_info.has_mean_model_constant = false;
     cache_info.has_f_grad = true;
     cache_info.n_train_w_der = 40;
-    cache_info.n_dim_w_der = 5;
+    cache_info.n_der = 5;
     cache_info.post_model_info.sig2_f_grad = 0.5;
     const std::string zero_summary_str = cache::to_summary_string(cache_info);
     // Some derivatives missing, with their noise per input.
     cache::CacheInfo partial_info = cache_info;
     partial_info.n_train_w_der = 30;
-    partial_info.n_dim_w_der = 2;
+    partial_info.n_der = 2;
     partial_info.post_model_info.sig2_f_grad = 0.0;
     partial_info.post_model_info.sig2_f_grad_vec = {0.25, 0.125};
     const std::string partial_summary_str = cache::to_summary_string(partial_info);
@@ -1360,10 +1359,10 @@ bool test_summary_reports_mean_model_constant() {
 // Test 20: the default path is the kernel and the training set's shape, with one separator after a directory.
 bool test_default_cache_path_names_kernel_and_shape() {
     const FitInputs fit_inputs = make_fit_inputs();
-    const gpflash::kernel::KernelId kernel_id = fit_inputs.model_opts.kernel_id;
-    const std::string bare_path = cache::calc_default_cache_path(kernel_id, fit_inputs.train_data);
-    const std::string dir_path = cache::calc_default_cache_path(kernel_id, fit_inputs.train_data, "out");
-    const std::string slash_dir_path = cache::calc_default_cache_path(kernel_id, fit_inputs.train_data, "out/");
+    const gpflash::KernelSpec& kernel_spec = fit_inputs.model_opts.kernel_spec;
+    const std::string bare_path = cache::calc_default_cache_path(kernel_spec, fit_inputs.train_data);
+    const std::string dir_path = cache::calc_default_cache_path(kernel_spec, fit_inputs.train_data, "out");
+    const std::string slash_dir_path = cache::calc_default_cache_path(kernel_spec, fit_inputs.train_data, "out/");
 
     // make_fit_inputs fits SqExp to 40 points in 3 dimensions.
     const std::string expected_file_name = "gpflash_sq_exp_ntrain40_ndim3.h5";
@@ -1418,7 +1417,7 @@ bool is_header_slot_layout_pinned(const HeaderFlagCase& flag_case) {
     integer_header_vec(cache::slot_is_sig2_f_val_estimated) = 1;
     integer_header_vec(cache::slot_is_sig2_f_grad_estimated) = 1;
     integer_header_vec(cache::slot_n_train_w_der) = 7;
-    integer_header_vec(cache::slot_n_dim_w_der) = 4;
+    integer_header_vec(cache::slot_n_der) = 4;
     arma::vec real_header_vec(cache::n_cache_real_slots, arma::fill::zeros);
     real_header_vec(cache::slot_hp_sig2_k) = 2.7;
     real_header_vec(cache::slot_mll) = -1.0;
@@ -1437,7 +1436,7 @@ bool is_header_slot_layout_pinned(const HeaderFlagCase& flag_case) {
     const cache::PosteriorModelInfo& post_model_info = cache_info.post_model_info;
     return cache_info.format_version == cache::cache_format_version
             && cache_info.format_minor_version == cache::cache_format_minor_version
-            && post_model_info.kernel_id == gpflash::kernel::KernelId::RatQuad && cache_info.n_dim == 9
+            && post_model_info.kernel_spec == gpflash::kernel::KernelId::RatQuad && cache_info.n_dim == 9
             && cache_info.n_train == 12 && cache_info.n_feature == 10 && cache_info.version_major == 13
             && cache_info.version_minor == 14 && cache_info.version_patch == 15
             && cache_info.saved_unix_time_s == saved_unix_time_s && post_model_info.input_hash == input_hash
@@ -1450,7 +1449,7 @@ bool is_header_slot_layout_pinned(const HeaderFlagCase& flag_case) {
             && post_model_info.kmat_eta == 3e-9 && post_model_info.mean_model_eta == 4e-11 && cache_info.has_f_grad
             && post_model_info.sig2_f_grad == 0.021 && post_model_info.n_post_cond_obs_max == 3
             && post_model_info.is_sig2_f_val_estimated && post_model_info.is_sig2_f_grad_estimated
-            && cache_info.n_train_w_der == 7 && cache_info.n_dim_w_der == 4 && !cache_info.has_sig2_f_grad_vec
+            && cache_info.n_train_w_der == 7 && cache_info.n_der == 4 && !cache_info.has_sig2_f_grad_vec
             && cache_info.note == "layout";
 }
 
@@ -1481,7 +1480,7 @@ bool is_version_1_0_header_read_as_gradient_free() {
             && cache_info.post_model_info.mean_model_eta == 0.0 && cache_info.post_model_info.n_post_cond_obs_max == 0
             && !cache_info.post_model_info.is_sig2_f_val_estimated
             && !cache_info.post_model_info.is_sig2_f_grad_estimated && cache_info.n_train == 5
-            && cache_info.n_train_w_der == 0 && cache_info.n_dim_w_der == 0 && !cache_info.has_sig2_f_grad_vec;
+            && cache_info.n_train_w_der == 0 && cache_info.n_der == 0 && !cache_info.has_sig2_f_grad_vec;
 }
 
 bool test_header_slot_layout_is_pinned() {
@@ -1499,6 +1498,7 @@ bool test_header_slot_layout_is_pinned() {
                 ++integer_visit_count_vec(slot);
             },
             [&real_visit_count_vec](const cache::CacheRealIndex slot, const double) { ++real_visit_count_vec(slot); });
+    ++integer_visit_count_vec(cache::slot_kernel_id);  // read and written beside the list
     const bool is_every_slot_visited_once = integer_visit_count_vec.min() == 1 && integer_visit_count_vec.max() == 1
             && real_visit_count_vec.min() == 1 && real_visit_count_vec.max() == 1;
 
@@ -1515,8 +1515,10 @@ bool test_header_slot_layout_is_pinned() {
             && cache::slot_n_post_cond_obs_max == 17 && cache::slot_has_mean_model_var_data == 18
             && cache::slot_has_f_grad == 19 && cache::slot_is_sig2_f_val_estimated == 20
             && cache::slot_is_sig2_f_grad_estimated == 21 && cache::slot_content_hash == 22
-            && cache::slot_n_train_w_der == 23 && cache::slot_n_dim_w_der == 24 && cache::slot_has_sig2_f_grad_vec == 25
-            && cache::n_cache_integer_slots == 26;
+            && cache::slot_n_train_w_der == 23 && cache::slot_n_der == 24 && cache::slot_has_sig2_f_grad_vec == 25
+            && cache::slot_n_mean_model_term == 26 && cache::slot_has_fixed_mean_model_weights == 27
+            && cache::slot_n_kern_term == 28 && cache::slot_has_idx_train_w_der_vec == 29
+            && cache::slot_has_idx_dim_w_der_vec == 30 && cache::n_cache_integer_slots == 31;
     const bool is_real_layout_pinned = cache::slot_hp_sig2_k == 0 && cache::slot_mll == 1 && cache::slot_sig2_f_val == 2
             && cache::slot_cond_max == 3 && cache::slot_kmat_eta == 4 && cache::slot_mean_model_eta == 5
             && cache::slot_sig2_f_grad == 6 && cache::n_cache_real_slots == 7;
@@ -1528,7 +1530,9 @@ bool test_header_slot_layout_is_pinned() {
             && cache::cache_header_lengths_by_minor_version[2].n_integer_slots == 23
             && cache::cache_header_lengths_by_minor_version[2].n_real_slots == 7
             && cache::cache_header_lengths_by_minor_version[3].n_integer_slots == 26
-            && cache::cache_header_lengths_by_minor_version[3].n_real_slots == 7;
+            && cache::cache_header_lengths_by_minor_version[3].n_real_slots == 7
+            && cache::cache_header_lengths_by_minor_version[4].n_integer_slots == 31
+            && cache::cache_header_lengths_by_minor_version[4].n_real_slots == 7;
     const bool is_header_name_pinned = std::string(cd::header_u64_name) == "header_u64";
 
     // Across the three headers, with format_version 1 in each: format_version 111, has_variance_data 100,
@@ -1581,7 +1585,7 @@ bool test_header_slot_layout_is_pinned() {
 // Test 22: a note of any length reaches the summary whole, and no note reads as "(none)".
 bool test_summary_carries_whole_note() {
     cache::CacheInfo cache_info;
-    cache_info.post_model_info.kernel_id = gpflash::kernel::KernelId::SqExp;
+    cache_info.post_model_info.kernel_spec = gpflash::kernel::KernelId::SqExp;
     cache_info.post_model_info.kmat_eig_max_ub_method = gpflash::EigMaxUbMethod::Gershgorin;
     cache_info.post_model_info.mean_model_eig_max_ub_method = gpflash::EigMaxUbMethod::Trace;
     const std::string no_note_summary_str = cache::to_summary_string(cache_info);
@@ -1609,7 +1613,7 @@ bool test_summary_carries_whole_note() {
 // calendar conversion can represent.
 bool test_summary_written_at_is_utc_or_unknown() {
     cache::CacheInfo cache_info;
-    cache_info.post_model_info.kernel_id = gpflash::kernel::KernelId::SqExp;
+    cache_info.post_model_info.kernel_spec = gpflash::kernel::KernelId::SqExp;
     cache_info.post_model_info.kmat_eig_max_ub_method = gpflash::EigMaxUbMethod::Gershgorin;
     cache_info.post_model_info.mean_model_eig_max_ub_method = gpflash::EigMaxUbMethod::Trace;
 
@@ -1653,7 +1657,7 @@ bool test_factor_stored_packed(const char* name, const int n_post_cond_obs_max) 
     gpflash::PosteriorBuildOptions post_build_opts;
     post_build_opts.n_post_cond_obs_max = n_post_cond_obs_max;
     const cache::PosteriorContents post_contents = detail::build_posterior_precompute(
-            gpflash::kernel::kernel_by_id(fit_inputs.model_opts.kernel_id),
+            gpflash::kernel::kernel_by_id(fit_inputs.model_opts.kernel_spec.kernel_id()),
             fit_inputs.train_data,
             fit_inputs.hp_val_struct,
             fit_inputs.model_opts,
@@ -1851,7 +1855,6 @@ bool test_lower_minor_version_loads() {
     gpflash::TrainingData obs_data = fit_inputs.train_data;
     obs_data.X_ndim_ntrain_mat = obs_data.X_ndim_ntrain_mat.cols(0, 1) + 0.1;
     obs_data.f_val_train_vec = obs_data.f_val_train_vec.head(2);
-    obs_data.sig2_f_val_vec.reset();
     obs_data.sig2_f_val = 0.01;
     const bool is_conditioning_refused =
             gpflash_test::rejects([&] { loaded_posterior.condition_on_observations(obs_data); })
@@ -1891,13 +1894,13 @@ bool test_minor_version_0_noise_placement(const char* name, const bool has_mirro
     if (has_mirror) {
         fit_inputs.model_opts.symmetry_spec.mirror_sign_vec = {-1.0, 1.0, 1.0};
     } else {
-        fit_inputs.model_opts.kernel_id = gpflash::kernel::KernelId::Linear;
+        fit_inputs.model_opts.kernel_spec = gpflash::kernel::KernelId::Linear;
     }
     const std::string path = "test_cache_minor_version_0_noise.h5";
 
     bool is_noisy_refused = false;
     bool is_noise_free_loaded = false;
-    for (const double sig2_f_val : {fit_inputs.train_data.sig2_f_val, 0.0}) {
+    for (const double sig2_f_val : {fit_inputs.train_data.sig2_f_val.sig2(), 0.0}) {
         FitInputs case_inputs = fit_inputs;
         case_inputs.train_data.sig2_f_val = sig2_f_val;
         const GpPosterior posterior =
@@ -2041,7 +2044,7 @@ bool test_gradient_flag_on_gradient_free_file_is_refused() {
 TrainingData make_grad_train_data(const FitInputs& fit_inputs, const double sig2_f_grad) {
     std::mt19937_64 rng(43);
     TrainingData train_data = fit_inputs.train_data;
-    train_data.f_grad_train_ndimwder_ntrainwder_mat =
+    train_data.f_grad_train_nder_ntrainwder_mat =
             draw_uniform_mat(rng, train_data.X_ndim_ntrain_mat.n_rows, train_data.X_ndim_ntrain_mat.n_cols, -1.0, 1.0);
     train_data.sig2_f_grad = sig2_f_grad;
     return train_data;
@@ -2065,7 +2068,7 @@ bool test_minor_version_2_loads() {
     arma::u64_vec header_1_2_vec = integer_header_vec.head(23);
     header_1_2_vec(cache::slot_format_minor_version) = 2;
     header_1_2_vec(cache::slot_content_hash) = 0;
-    const cache::PosteriorContents post_contents = cache::load_precompute(path, fit_inputs.model_opts.kernel_id);
+    const cache::PosteriorContents post_contents = cache::load_precompute(path, fit_inputs.model_opts.kernel_spec);
     const gpflash::detail::PosteriorPrecompute& post_precompute = post_contents.post_precompute;
     cd::ContentHasher hasher;
     hasher.add_array(header_1_2_vec);
@@ -2084,7 +2087,7 @@ bool test_minor_version_2_loads() {
 
     const cache::CacheInfo cache_info = cache::peek_info(path);
     const bool is_info_right = cache_info.format_minor_version == 2 && cache_info.n_train_w_der == cache_info.n_train
-            && cache_info.n_dim_w_der == cache_info.n_dim;
+            && cache_info.n_der == cache_info.n_dim;
     const arma::mat& X_ndim_npost_mat = train_data.X_ndim_ntrain_mat;
     const bool is_loaded = !throws([&] {
         const GpPosterior loaded =
@@ -2114,8 +2117,8 @@ bool test_derivative_count_refusals() {
     const FitInputs fit_inputs = make_fit_inputs();
     TrainingData train_data = make_grad_train_data(fit_inputs, 0.02);
     const GpPosterior full_posterior = make_posterior(train_data, fit_inputs.hp_val_struct, fit_inputs.model_opts);
-    train_data.n_dim_w_der = 2;
-    train_data.f_grad_train_ndimwder_ntrainwder_mat.shed_row(2);
+    train_data.n_der = 2;
+    train_data.f_grad_train_nder_ntrainwder_mat.shed_row(2);
     const GpPosterior partial_posterior = make_posterior(train_data, fit_inputs.hp_val_struct, fit_inputs.model_opts);
     const GpPosterior grad_free_posterior = make_fitted_posterior();
     const std::string path = "test_cache_derivative_counts.h5";
@@ -2127,10 +2130,10 @@ bool test_derivative_count_refusals() {
                 gpf_fs::remove(path);
                 return is_load_refused;
             };
-    const bool is_above_max_refused = is_refused(partial_posterior, cache::slot_n_dim_w_der, 4)
+    const bool is_above_max_refused = is_refused(partial_posterior, cache::slot_n_der, 4)
             && is_refused(partial_posterior, cache::slot_n_train_w_der, 41);
-    const bool is_other_count_refused = is_refused(partial_posterior, cache::slot_n_dim_w_der, 1)
-            && is_refused(partial_posterior, cache::slot_n_dim_w_der, 0)
+    const bool is_other_count_refused = is_refused(partial_posterior, cache::slot_n_der, 1)
+            && is_refused(partial_posterior, cache::slot_n_der, 0)
             && is_refused(full_posterior, cache::slot_n_train_w_der, 30);
     const bool is_grad_free_refused = is_refused(grad_free_posterior, cache::slot_n_train_w_der, 3);
     const bool is_vec_claim_refused = is_refused(partial_posterior, cache::slot_has_sig2_f_grad_vec, 1);
@@ -2140,7 +2143,7 @@ bool test_derivative_count_refusals() {
     integer_header_vec.load(arma::hdf5_name(path, cache::detail::header_u64_name), arma::hdf5_binary);
     gpf_fs::remove(path);
     const bool is_full_stored_as_0 =
-            integer_header_vec(cache::slot_n_train_w_der) == 0 && integer_header_vec(cache::slot_n_dim_w_der) == 0;
+            integer_header_vec(cache::slot_n_train_w_der) == 0 && integer_header_vec(cache::slot_n_der) == 0;
 
     char detail[128];
     std::snprintf(
@@ -2204,10 +2207,9 @@ bool test_reserve_header_refusals() {
 // A load sets has_noise_in_K_corr, which conditioning reads, as the build did.
 bool test_noise_in_K_corr_as_built() {
     const FitInputs fit_inputs = make_fit_inputs();
-    const kernel::KernelBase& kern_fun = kernel::kernel_by_id(fit_inputs.model_opts.kernel_id);
+    const kernel::KernelBase& kern_fun = kernel::kernel_by_id(fit_inputs.model_opts.kernel_spec.kernel_id());
     TrainingData noise_per_point_data = fit_inputs.train_data;
-    noise_per_point_data.sig2_f_val = 0.0;
-    noise_per_point_data.sig2_f_val_vec = arma::linspace(0.01, 0.02, noise_per_point_data.f_val_train_vec.n_elem);
+    noise_per_point_data.sig2_f_val = arma::linspace(0.01, 0.02, noise_per_point_data.f_val_train_vec.n_elem);
     TrainingData noise_free_grad_data = make_grad_train_data(fit_inputs, 0.0);
     noise_free_grad_data.sig2_f_val = 0.0;
     // One noise value on a unit diagonal, per-point noise, and gradient-enhanced noisy and noise-free.
@@ -2306,7 +2308,7 @@ int main() {
     ok &= test_roundtrip_predictions_match("roundtrip_predictions_match/constant", true, arma::uvec{0});
     ok &= test_roundtrip_predictions_match("roundtrip_predictions_match/zero", false, arma::uvec{0});
     ok &= test_roundtrip_predictions_match("roundtrip_predictions_match/{2,1,0}", true, arma::uvec{2, 1, 0});
-    ok &= test_peek_kernel_id_reports_correct_kernel();
+    ok &= test_peek_kernel_spec_reports_correct_kernel();
     ok &= test_kernel_mismatch_is_rejected();
     ok &= test_bad_format_version_is_rejected();
     ok &= test_truncated_file_is_rejected();

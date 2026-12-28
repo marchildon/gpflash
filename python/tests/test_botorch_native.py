@@ -52,14 +52,14 @@ def model_pair(data):
     return native, make_reference_at_fit(native, X_train_mat, Y_train_mat, **sq_exp_modules(N_DIM))
 
 
-@pytest.mark.parametrize("sig2_f_val", [-1.0, 0.01])
+@pytest.mark.parametrize("sig2_f_val", ["estimate", 0.01])
 def test_fit_is_an_optimum_of_the_gpytorch_objective(data, sig2_f_val):
     # The GPyTorch model at the native fit's hyperparameters, refitted by BoTorch's own optimizer from there, does not
     # improve GPyTorch's objective beyond what GpFlash's stopping tolerances leave. The known noise's second noise
     # holds GpFlash's kernel nugget, which is not a hyperparameter, so it is not refitted.
     X_train_mat, Y_train_mat, _ = data
-    train_Yvar = None if sig2_f_val < 0.0 else torch.full_like(Y_train_mat, sig2_f_val)
-    modules = sq_exp_modules(N_DIM, is_noise_var_estimated=sig2_f_val < 0.0)
+    train_Yvar = None if sig2_f_val == "estimate" else torch.full_like(Y_train_mat, sig2_f_val)
+    modules = sq_exp_modules(N_DIM, is_noise_var_estimated=sig2_f_val == "estimate")
     native = fit(GpFlashBoTorchModel(X_train_mat, Y_train_mat, train_Yvar, optz_opts=sq_exp_optz_opts()))
     reference = make_reference_at_fit(native, X_train_mat, Y_train_mat, train_Yvar=train_Yvar, **modules)
     restarted = copy.deepcopy(reference)
@@ -195,19 +195,19 @@ def test_input_transform_matches_gpytorch_model(data, has_bounds):
     assert_posteriors_match(posterior, reference_posterior, reference)
 
 
-@pytest.mark.parametrize("sig2_f_val", [-1.0, 0.0, 0.01])
+@pytest.mark.parametrize("sig2_f_val", ["estimate", 0.0, 0.01])
 def test_any_gpflash_model_matches_gaussian_process(data, sig2_f_val):
     # Beyond what GPyTorch can express: the rational quadratic kernel, a linear mean model, and (sig2_f_val = 0)
     # GpFlash's noise-free fit, which a known zero train_Yvar reaches here.
     X_train_mat, Y_train_mat, X_post_tensor = data
     optz_opts = gpflash.OptzOptions()
-    optz_opts.model_options.kernel_id = gpflash.KernelId.RatQuad
+    optz_opts.model_options.kernel_spec = gpflash.KernelId.RatQuad
     optz_opts.model_options.mean_model_degree_vec = [1]
-    train_Yvar = None if sig2_f_val < 0.0 else torch.full_like(Y_train_mat, sig2_f_val)
+    train_Yvar = None if sig2_f_val == "estimate" else torch.full_like(Y_train_mat, sig2_f_val)
     native = fit(GpFlashBoTorchModel(X_train_mat, Y_train_mat, train_Yvar, optz_opts=optz_opts))
 
     Y_mean_val, Y_std_val = Y_train_mat.mean().item(), Y_train_mat.std().item()  # what Standardize applies
-    known_sig2_f_val = sig2_f_val / Y_std_val**2 if sig2_f_val > 0.0 else sig2_f_val
+    known_sig2_f_val = sig2_f_val if sig2_f_val == "estimate" else sig2_f_val / Y_std_val**2
     # At the fit's hyperparameters, since these values differ from Standardize's by rounding, which moves where a fit
     # stops far more than it moves a posterior at given hyperparameters.
     reference = gpflash.GaussianProcess(optz_opts).make_posterior(
@@ -303,7 +303,7 @@ def test_refit_starts_from_the_loaded_hyperparameters(data):
 
     # A fit stopped after one evaluation shows where it started.
     one_eval_optz_opts = sq_exp_optz_opts()
-    one_eval_optz_opts.max_evals = 1
+    one_eval_optz_opts.local_optz.max_evals = 1
     started = GpFlashBoTorchModel(X_train_mat, Y_train_mat, train_Yvar, optz_opts=one_eval_optz_opts)
     started.load_state_dict(previous.state_dict())
     fit(started)

@@ -19,30 +19,30 @@ SIG2_F_VAL = 1e-3
 @pytest.fixture(scope="module")
 def problem():
     rng = np.random.default_rng(42)
-    X_ndim_ntrain_mat = rng.random((N_DIM, N_TRAIN))
+    X_ntrain_ndim_mat = rng.random((N_TRAIN, N_DIM))
     f_val_train_vec = (
-        np.sin(3.0 * X_ndim_ntrain_mat[0]) + X_ndim_ntrain_mat[1] ** 2 + 0.01 * rng.standard_normal(N_TRAIN)
+        np.sin(3.0 * X_ntrain_ndim_mat[:, 0]) + X_ntrain_ndim_mat[:, 1] ** 2 + 0.01 * rng.standard_normal(N_TRAIN)
     )
     train_data = gpflash.TrainingData()
-    train_data.X_ndim_ntrain_mat = X_ndim_ntrain_mat
+    train_data.X_ntrain_ndim_mat = X_ntrain_ndim_mat
     train_data.f_val_train_vec = f_val_train_vec
     train_data.sig2_f_val = SIG2_F_VAL
     hp_val_struct = gpflash.HpVal()
     hp_val_struct.hp_gamma_vec = HP_GAMMA
     hp_val_struct.hp_sig2_k = HP_SIG2_K
     model_opts = gpflash.ModelOptions()
-    model_opts.kernel_id = gpflash.KernelId.SqExp
+    model_opts.kernel_spec = gpflash.KernelId.SqExp
     return train_data, hp_val_struct, model_opts
 
 
 def sq_exp(X_a_mat, X_b_mat, hp_gamma_vec):
-    diff = (X_a_mat[:, :, None] - X_b_mat[:, None, :]) * hp_gamma_vec[:, None, None]
-    return np.exp(-0.5 * np.sum(diff**2, axis=0))
+    diff = (X_a_mat[:, None, :] - X_b_mat[None, :, :]) * hp_gamma_vec
+    return np.exp(-0.5 * np.sum(diff**2, axis=2))
 
 
-def reference_fit(X_ndim_ntrain_mat, f_val_train_vec, hp_gamma_vec, hp_sig2_k, sig2_f_val, kmat_eta=0.0):
-    n_train = X_ndim_ntrain_mat.shape[1]
-    K = sq_exp(X_ndim_ntrain_mat, X_ndim_ntrain_mat, hp_gamma_vec)
+def reference_fit(X_ntrain_ndim_mat, f_val_train_vec, hp_gamma_vec, hp_sig2_k, sig2_f_val, kmat_eta=0.0):
+    n_train = X_ntrain_ndim_mat.shape[0]
+    K = sq_exp(X_ntrain_ndim_mat, X_ntrain_ndim_mat, hp_gamma_vec)
     Sigma = hp_sig2_k * (K + kmat_eta * np.eye(n_train)) + sig2_f_val * np.eye(n_train)
     L = np.linalg.cholesky(Sigma)
     ones = np.ones(n_train)
@@ -63,13 +63,14 @@ def test_mll_matches_reference(problem, sig2_f_val, rel_tol):
     train_data_case = gpflash.TrainingData(train_data)
     train_data_case.sig2_f_val = sig2_f_val
     mll_result = gpflash.eval_mll(train_data_case, hp_val_struct, model_opts_case)
-    hp_sig2_k = mll_result.hp_sig2_k if mll_result.hp_sig2_k_from_closed_form else HP_SIG2_K
+    assert mll_result.hp_sig2_k_from_closed_form == (sig2_f_val == 0.0)
+    assert mll_result.hp_sig2_k_from_closed_form or mll_result.hp_sig2_k == HP_SIG2_K
     assert mll_result.kmat_eta > 0.0
     _, beta, _, mll = reference_fit(
-        train_data.X_ndim_ntrain_mat,
+        train_data.X_ntrain_ndim_mat,
         train_data.f_val_train_vec,
         HP_GAMMA,
-        hp_sig2_k,
+        mll_result.hp_sig2_k,
         sig2_f_val,
         kmat_eta=mll_result.kmat_eta,
     )
@@ -103,18 +104,18 @@ def test_mll_gradient_matches_finite_difference(problem):
 
 def test_posterior_matches_reference(problem):
     train_data, hp_val_struct, model_opts = problem
-    X_ndim_ntrain_mat, f_val_train_vec = train_data.X_ndim_ntrain_mat, train_data.f_val_train_vec
+    X_ntrain_ndim_mat, f_val_train_vec = train_data.X_ntrain_ndim_mat, train_data.f_val_train_vec
     kmat_eta = gpflash.eval_mll(train_data, hp_val_struct, model_opts).kmat_eta
     Sigma, beta, alpha, _ = reference_fit(
-        X_ndim_ntrain_mat, f_val_train_vec, HP_GAMMA, HP_SIG2_K, SIG2_F_VAL, kmat_eta=kmat_eta
+        X_ntrain_ndim_mat, f_val_train_vec, HP_GAMMA, HP_SIG2_K, SIG2_F_VAL, kmat_eta=kmat_eta
     )
-    X_ndim_npost_mat = np.random.default_rng(7).random((N_DIM, 10))
-    k_star = HP_SIG2_K * sq_exp(X_ndim_ntrain_mat, X_ndim_npost_mat, HP_GAMMA)
+    X_npost_ndim_mat = np.random.default_rng(7).random((10, N_DIM))
+    k_star = HP_SIG2_K * sq_exp(X_ntrain_ndim_mat, X_npost_ndim_mat, HP_GAMMA)
     mean_ref = beta + k_star.T @ alpha
     var_ref = HP_SIG2_K - np.sum(k_star * np.linalg.solve(Sigma, k_star), axis=0)
 
     posterior = gpflash.make_posterior(train_data, hp_val_struct, model_opts)
-    posterior_result = posterior.eval(X_ndim_npost_mat)
+    posterior_result = posterior.eval(X_npost_ndim_mat)
     # The reference's Sigma is GpFlash's, so these agree to rounding; a small variance's rounding error is absolute.
     np.testing.assert_allclose(posterior_result.mean_post_vec, mean_ref, rtol=1e-11, atol=1e-11)
     np.testing.assert_allclose(posterior_result.var_post_vec, var_ref, rtol=1e-10, atol=1e-11)
@@ -124,20 +125,20 @@ def test_posterior_weights_match_reference(problem):
     # The weights are Sigma^-1 (f - beta), and with them the mean is beta + hp_sig2_k k_*^T v. Two solves with Sigma
     # differ by about cond(Sigma) eps max|v|, near 3e4 eps here; a wrong scale or noise would miss by order one.
     train_data, hp_val_struct, model_opts = problem
-    X_ndim_ntrain_mat, f_val_train_vec = train_data.X_ndim_ntrain_mat, train_data.f_val_train_vec
+    X_ntrain_ndim_mat, f_val_train_vec = train_data.X_ntrain_ndim_mat, train_data.f_val_train_vec
     kmat_eta = gpflash.eval_mll(train_data, hp_val_struct, model_opts).kmat_eta
     Sigma, _, alpha, _ = reference_fit(
-        X_ndim_ntrain_mat, f_val_train_vec, HP_GAMMA, HP_SIG2_K, SIG2_F_VAL, kmat_eta=kmat_eta
+        X_ntrain_ndim_mat, f_val_train_vec, HP_GAMMA, HP_SIG2_K, SIG2_F_VAL, kmat_eta=kmat_eta
     )
     posterior = gpflash.make_posterior(train_data, hp_val_struct, model_opts)
     weight_vec = posterior.lin_sol_sigma_residual_vec()
     atol_solve = 10.0 * np.linalg.cond(Sigma) * np.finfo(float).eps * np.abs(alpha).max()
     np.testing.assert_allclose(weight_vec, alpha, rtol=0.0, atol=atol_solve)
 
-    X_ndim_npost_mat = np.random.default_rng(7).random((N_DIM, 10))
-    k_star_mat = sq_exp(X_ndim_ntrain_mat, X_ndim_npost_mat, HP_GAMMA)
+    X_npost_ndim_mat = np.random.default_rng(7).random((10, N_DIM))
+    k_star_mat = sq_exp(X_ntrain_ndim_mat, X_npost_ndim_mat, HP_GAMMA)
     mean_vec = posterior.hp_beta_vec()[0] + posterior.hp_sig2_k() * k_star_mat.T @ weight_vec
-    np.testing.assert_allclose(posterior.eval(X_ndim_npost_mat).mean_post_vec, mean_vec, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(posterior.eval(X_npost_ndim_mat).mean_post_vec, mean_vec, rtol=1e-12, atol=1e-12)
 
 
 def test_posterior_weights_survive_a_save_and_load(problem, tmp_path):
@@ -162,34 +163,34 @@ def test_conditioning_appends_the_observations_weights(problem):
     posterior = gpflash.make_posterior(train_data, hp_val_struct, model_opts, post_build_opts)
     rng = np.random.default_rng(11)
     obs_data = gpflash.TrainingData()
-    obs_data.X_ndim_ntrain_mat = rng.random((N_DIM, n_obs))
-    obs_data.f_val_train_vec = np.sin(3.0 * obs_data.X_ndim_ntrain_mat[0]) + obs_data.X_ndim_ntrain_mat[1] ** 2
+    obs_data.X_ntrain_ndim_mat = rng.random((n_obs, N_DIM))
+    obs_data.f_val_train_vec = np.sin(3.0 * obs_data.X_ntrain_ndim_mat[:, 0]) + obs_data.X_ntrain_ndim_mat[:, 1] ** 2
     obs_data.sig2_f_val = SIG2_F_VAL
-    posterior.condition_on_observations(obs_data)
+    posterior.condition_on_observations_inplace(obs_data)
 
     weight_vec = posterior.lin_sol_sigma_residual_vec()
     assert weight_vec.shape == (N_TRAIN + n_obs,)
-    X_ndim_nall_mat = np.hstack((train_data.X_ndim_ntrain_mat, obs_data.X_ndim_ntrain_mat))
-    X_ndim_npost_mat = rng.random((N_DIM, 10))
-    k_star_mat = sq_exp(X_ndim_nall_mat, X_ndim_npost_mat, HP_GAMMA)
+    X_nall_ndim_mat = np.vstack((train_data.X_ntrain_ndim_mat, obs_data.X_ntrain_ndim_mat))
+    X_npost_ndim_mat = rng.random((10, N_DIM))
+    k_star_mat = sq_exp(X_nall_ndim_mat, X_npost_ndim_mat, HP_GAMMA)
     mean_vec = posterior.hp_beta_vec()[0] + posterior.hp_sig2_k() * k_star_mat.T @ weight_vec
-    np.testing.assert_allclose(posterior.eval(X_ndim_npost_mat).mean_post_vec, mean_vec, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(posterior.eval(X_npost_ndim_mat).mean_post_vec, mean_vec, rtol=1e-12, atol=1e-12)
 
 
 def test_eta_result_matches_the_fit(problem):
     # The nugget make_eta_result gives the kernel matrix is the one the MLL used; the two K differ only by the rounding
     # of how each is built, which moves a row sum of N_TRAIN terms by about 1e-15.
     train_data, hp_val_struct, model_opts = problem
-    K_mat = sq_exp(train_data.X_ndim_ntrain_mat, train_data.X_ndim_ntrain_mat, HP_GAMMA)
+    K_mat = sq_exp(train_data.X_ntrain_ndim_mat, train_data.X_ntrain_ndim_mat, HP_GAMMA)
     eta_result = gpflash.make_eta_result(K_mat, model_opts.cond_max)
     assert eta_result.eta == pytest.approx(gpflash.eval_mll(train_data, hp_val_struct, model_opts).kmat_eta, rel=1e-12)
 
 
 def make_spd_mat(n_row):
     # A kernel matrix scaled to a diagonal that is not 1, so the preconditioning matters.
-    X_ndim_nrow_mat = np.random.default_rng(5).random((N_DIM, n_row))
+    X_nrow_ndim_mat = np.random.default_rng(5).random((n_row, N_DIM))
     scale_vec = np.linspace(0.5, 3.0, n_row)
-    return scale_vec[:, None] * sq_exp(X_ndim_nrow_mat, X_ndim_nrow_mat, HP_GAMMA) * scale_vec[None, :]
+    return scale_vec[:, None] * sq_exp(X_nrow_ndim_mat, X_nrow_ndim_mat, HP_GAMMA) * scale_vec[None, :]
 
 
 def test_eta_result_against_its_definition():
@@ -257,8 +258,8 @@ def test_posterior_gradient_matches_finite_difference(problem):
         posterior_result_plus, posterior_result_minus = posterior.eval(x_plus_vec), posterior.eval(x_minus_vec)
         fd_mean = (posterior_result_plus.mean_post_vec[0] - posterior_result_minus.mean_post_vec[0]) / (2.0 * step)
         fd_var = (posterior_result_plus.var_post_vec[0] - posterior_result_minus.var_post_vec[0]) / (2.0 * step)
-        d_mean = posterior_result.d_mean_post_d_x_post_ndim_npost_mat[i_dim, 0]
-        d_var = posterior_result.d_var_post_d_x_post_ndim_npost_mat[i_dim, 0]
+        d_mean = posterior_result.d_mean_post_d_x_post_npost_ndim_mat[0, i_dim]
+        d_var = posterior_result.d_var_post_d_x_post_npost_ndim_mat[0, i_dim]
         assert d_mean == pytest.approx(fd_mean, rel=1e-5, abs=1e-8)
         assert d_var == pytest.approx(fd_var, rel=1e-4, abs=1e-8)
 
@@ -271,7 +272,7 @@ def test_fit_improves_mll_and_feeds_posterior(problem):
     assert mll_optz_result.mll() >= gpflash.eval_mll(train_data, hp_val_struct, model_opts).mll
     assert mll_optz_result.calc_n_failed_start() == 0
     assert mll_optz_result.calc_n_at_bound(mll_optz_result.idx_best()) == 0
-    assert mll_optz_result.model_options.kernel_id == gpflash.KernelId.SqExp
+    assert mll_optz_result.model_options.kernel_spec == gpflash.KernelId.SqExp
     # The fit's own MLL, re-evaluated at its hyperparameters.
     mll_result = gpflash.eval_mll(train_data, mll_optz_result.hp_val_struct, mll_optz_result.model_options)
     assert mll_result.mll == pytest.approx(mll_optz_result.mll(), rel=1e-11)
@@ -285,17 +286,17 @@ def test_save_and_load(problem, tmp_path):
     posterior = gpflash.make_posterior(train_data, hp_val_struct, model_opts)
     path = str(tmp_path / "model.h5")
     posterior.save_precompute(path, "test note")
-    X_ndim_npost_mat = np.random.default_rng(3).random((N_DIM, 8))
-    expected_result = posterior.eval(X_ndim_npost_mat)
+    X_npost_ndim_mat = np.random.default_rng(3).random((8, N_DIM))
+    expected_result = posterior.eval(X_npost_ndim_mat)
 
     loaded = gpflash.load_posterior(path)
-    assert loaded.kernel_id() == gpflash.KernelId.SqExp
+    assert loaded.kernel_spec() == gpflash.KernelId.SqExp
     assert loaded.input_hash() == posterior.input_hash()
-    np.testing.assert_array_equal(loaded.eval(X_ndim_npost_mat).mean_post_vec, expected_result.mean_post_vec)
-    np.testing.assert_array_equal(loaded.eval(X_ndim_npost_mat).var_post_vec, expected_result.var_post_vec)
+    np.testing.assert_array_equal(loaded.eval(X_npost_ndim_mat).mean_post_vec, expected_result.mean_post_vec)
+    np.testing.assert_array_equal(loaded.eval(X_npost_ndim_mat).var_post_vec, expected_result.var_post_vec)
 
     verified = gpflash.load_posterior_verified(path, train_data, hp_val_struct, model_opts)
-    np.testing.assert_array_equal(verified.eval(X_ndim_npost_mat).mean_post_vec, expected_result.mean_post_vec)
+    np.testing.assert_array_equal(verified.eval(X_npost_ndim_mat).mean_post_vec, expected_result.mean_post_vec)
     other_data = gpflash.TrainingData(train_data)
     other_data.f_val_train_vec = train_data.f_val_train_vec + 1.0
     with pytest.raises(gpflash.InvalidInputError):

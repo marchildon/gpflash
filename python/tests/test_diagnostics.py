@@ -12,8 +12,7 @@ def fit():
     X_train_mat = rng.random((30, 2))
     f_val_train_vec = np.sin(3.0 * X_train_mat[:, 0]) + X_train_mat[:, 1] ** 2
     optz_opts = gpflash.OptzOptions()
-    optz_opts.model_options.kernel_id = gpflash.KernelId.RatQuad
-    optz_opts.use_multistart = True
+    optz_opts.model_options.kernel_spec = gpflash.KernelId.RatQuad
     optz_opts.n_ind_optz = 3
     gp = gpflash.GaussianProcess(optz_opts).fit(X_train_mat, f_val_train_vec)
     return gp, X_train_mat, f_val_train_vec
@@ -51,15 +50,11 @@ def test_hp_at_bound_agrees_with_the_counts(fit):
     assert "hp_gamma" in best.to_summary_string()
 
 
-def test_multistart_report(fit, tmp_path, capsys):
+def test_multistart_report(fit, tmp_path):
     gp, _, _ = fit
     report = gpflash.to_multistart_report_string(gp.mll_optz_result(), "test fit")
     assert "test fit" in report
     assert "Per optimization" in report
-
-    # Printed through Python, so a notebook or capsys sees it.
-    gpflash.print_multistart_report(gp.mll_optz_result(), "test fit")
-    assert capsys.readouterr().out == report
 
     path = tmp_path / "report.txt"
     gpflash.save_multistart_report(str(path), gp.mll_optz_result(), "test fit")
@@ -78,21 +73,12 @@ def test_peek_info(fit, tmp_path):
     assert (cache_info.version_major, cache_info.version_minor, cache_info.version_patch) == tuple(
         int(part) for part in gpflash.__version__.split(".")
     )
-    assert cache_info.post_model_info.kernel_id == gpflash.KernelId.RatQuad
-    assert gpflash.peek_kernel_id(path) == gpflash.KernelId.RatQuad
+    assert cache_info.post_model_info.kernel_spec == gpflash.KernelId.RatQuad
+    assert gpflash.peek_kernel_spec(path) == gpflash.KernelId.RatQuad
     assert "peek test" in cache_info.to_summary_string()
 
     gp.save_precompute(str(tmp_path / "mean_only.h5"), include_variance_data=False)
     assert not gpflash.peek_info(str(tmp_path / "mean_only.h5")).has_variance_data
-
-
-def test_print_cache_info(fit, tmp_path, capsys):
-    gp, _, _ = fit
-    path = str(tmp_path / "model.h5")
-    gp.save_precompute(path)
-    cache_info = gpflash.peek_info(path)
-    gpflash.print_cache_info(cache_info, "label")
-    assert capsys.readouterr().out == cache_info.to_summary_string("label")
 
 
 def test_peek_info_on_a_missing_file_raises(tmp_path):
@@ -103,7 +89,7 @@ def test_peek_info_on_a_missing_file_raises(tmp_path):
 def test_post_model_info_matches_the_posterior_and_its_file(fit, tmp_path):
     gp, _, _ = fit
     post_model_info = gp.posterior().post_model_info()
-    assert post_model_info.kernel_id == gp.posterior().kernel_id()
+    assert post_model_info.kernel_spec == gp.posterior().kernel_spec()
     assert post_model_info.input_hash == gp.posterior().input_hash()
     assert post_model_info.mll == gp.posterior().mll()
     assert post_model_info.sig2_f_val == 0.0
@@ -117,7 +103,7 @@ def test_post_model_info_matches_the_posterior_and_its_file(fit, tmp_path):
 def test_calc_default_cache_path(fit):
     _, X_train_mat, f_val_train_vec = fit
     train_data = gpflash.TrainingData()
-    train_data.X_ndim_ntrain_mat = X_train_mat.T
+    train_data.X_ntrain_ndim_mat = X_train_mat
     train_data.f_val_train_vec = f_val_train_vec
     path = gpflash.calc_default_cache_path(gpflash.KernelId.RatQuad, train_data, "out")
     assert path == "out/gpflash_rat_quad_ntrain30_ndim2.h5"

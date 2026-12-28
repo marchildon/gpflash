@@ -25,7 +25,7 @@
 #include "gpflash/kernels/KernelDispatch.hpp"    // kernel_by_id
 #include "gpflash/optimization/HpOptimizer.hpp"  // select_hp_with_max_mll
 #include "gpflash/posterior_build/PosteriorBuild.hpp"
-#include "gpflash/training/EvalMllDispatch.hpp"
+#include "gpflash/training/EvalMll.hpp"
 using gpflash_test::kDetailLen;
 using gpflash_test::kTolExact;
 using gpflash_test::report;
@@ -109,7 +109,7 @@ std::vector<OffsetCase> make_offset_cases() {
 
 gpflash::ModelOptions make_model_opts(const OffsetCase& offset_case) {
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = offset_case.kernel_id;
+    model_opts.kernel_spec = offset_case.kernel_id;
     model_opts.symmetry_spec = offset_case.symmetry_spec;
     model_opts.has_mean_model_constant = offset_case.has_mean_model_constant;
     return model_opts;
@@ -166,11 +166,8 @@ arma::mat build_kmat_lower(const gpflash::kernel::KernelBase& kern_fun, const ar
             kern_fun,
             X_ndim_ntrain_mat,
             arma::zeros<arma::vec>(X_ndim_ntrain_mat.n_rows),
-            hp_val_struct.hp_gamma_vec,
-            hp_val_struct.hp_kern_extra_vec,
-            gpflash::SymmetrySpec(),
-            gpflash::ModelOptions().cond_max,
-            gpflash::EigMaxUbMethod::Gershgorin,
+            hp_val_struct,
+            gpflash::ModelOptions(),
             /*n_post_cond_obs_max=*/0,
             gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false),
             /*eval_grad=*/false,

@@ -27,10 +27,13 @@
 #pragma once
 
 #include <armadillo>
-#include <cmath>  // std::sqrt
+#include <cmath>   // std::sqrt
+#include <memory>  // std::shared_ptr
 #include <string>
 #include <utility>  // std::move
+#include <vector>
 
+#include "gpflash/assembly/SumKernelMatrix.hpp"             // find_sum_point_on_mirror_plane
 #include "gpflash/core/Errors.hpp"                          // ErrorInvalidInput, the checks
 #include "gpflash/core/Platform.hpp"                        // ScopedThreadLimit
 #include "gpflash/inputs/HpVal.hpp"                         // calc_hp_kern_extra_ptr
@@ -46,15 +49,17 @@
 namespace gpflash {
 namespace detail {
 
-// The observations' noise variances (n_obs): sig2_f_val_vec if set, else sig2_f_val, under the training data's rules.
-// Known, never estimated: a conditioning fits no hyperparameter.
+// The observations' noise variances (n_obs), under the training data's rules but known, never estimated: a conditioning
+// fits no hyperparameter.
 inline arma::vec calc_obs_noise_var_vec(const TrainingData& obs_data, const arma::uword n_obs, const char* caller) {
-    check_noise_var_fields(obs_data, "obs_data.", caller);
-    if (obs_data.sig2_f_val_vec.is_empty()) {
-        check_finite_non_negative_val(obs_data.sig2_f_val, "obs_data.sig2_f_val", caller);
-        return arma::vec(obs_data.sig2_f_val * arma::ones<arma::vec>(n_obs));
-    }
-    return obs_data.sig2_f_val_vec;
+    check_sig2_f_val(obs_data, "obs_data.sig2_f_val", caller);
+    if (obs_data.sig2_f_val.is_estimated())
+        throw ErrorInvalidInput(
+                error_prefix(caller, "obs_data.sig2_f_val")
+                + " asks for an estimated noise, but conditioning fits nothing: give the variance, such as the "
+                  "HpVal::hp_sig2_f_val of the fit.");
+    if (obs_data.sig2_f_val.has_sig2_vec()) return obs_data.sig2_f_val.sig2_vec();
+    return arma::vec(obs_data.sig2_f_val.sig2() * arma::ones<arma::vec>(n_obs));
 }
 
 // D (n_obs), what conditioning adds to each observation's diagonal (see the file header).
@@ -74,7 +79,7 @@ inline void check_kmat_eta_recorded(
         const PosteriorPrecompute& post_precompute,
         const cache::PosteriorModelInfo& post_model_info,
         const char* caller) {
-    if (post_precompute.n_train > 1 && !(post_model_info.kmat_eta > 0.0))
+    if (post_precompute.kern_mat_row_layout.n_train > 1 && !(post_model_info.kmat_eta > 0.0))
         throw ErrorInvalidInput(
                 error_prefix(caller, "the posterior")
                 + " has no recorded kernel nugget, as a posterior loaded from a cache file of format 1.0 has, so new "
@@ -92,13 +97,22 @@ inline void check_obs_off_mirror_plane(
     arma::vec ydot_obs_sq_norm_vec;
     const arma::mat Ydot_nfeature_nobs_mat =
             calc_scaled_post_points_mat(kern_fun, post_precompute, X_ndim_nobs_mat, ydot_obs_sq_norm_vec);
-    const arma::sword i_obs = find_point_on_mirror_plane(
-            kern_fun,
-            Ydot_nfeature_nobs_mat,
-            ydot_obs_sq_norm_vec,
-            post_precompute.symmetry_spec,
-            make_kern_mat_row_layout(X_ndim_nobs_mat, /*has_f_grad=*/false),
-            calc_hp_kern_extra_ptr(post_precompute.hp_kern_extra_vec));
+    const KernMatRowLayout obs_layout = make_kern_mat_row_layout(X_ndim_nobs_mat, /*has_f_grad=*/false);
+    arma::sword i_obs = -1;
+    if (post_precompute.bound_sum_ptr)
+        i_obs = find_sum_point_on_mirror_plane(
+                obs_layout,
+                calc_kern_diag_post_val_vec(kern_fun, post_precompute, Ydot_nfeature_nobs_mat, ydot_obs_sq_norm_vec),
+                calc_kern_base_diag_post_val_vec(
+                        kern_fun, post_precompute, Ydot_nfeature_nobs_mat, ydot_obs_sq_norm_vec));
+    else
+        i_obs = find_point_on_mirror_plane(
+                kern_fun,
+                Ydot_nfeature_nobs_mat,
+                ydot_obs_sq_norm_vec,
+                post_precompute.symmetry_spec,
+                obs_layout,
+                calc_hp_kern_extra_ptr(post_precompute.hp_kern_extra_vec));
     if (i_obs >= 0)
         throw ErrorInvalidInput(
                 error_prefix(caller, "obs_data.X_ndim_ntrain_mat") + " has observation " + std::to_string(i_obs)
@@ -121,12 +135,8 @@ inline arma::vec calc_obs_nugget_noise_vec(
     arma::vec ydot_obs_sq_norm_vec;
     const arma::mat Ydot_nfeature_nobs_mat =
             calc_scaled_post_points_mat(kern_fun, post_precompute, X_ndim_nobs_mat, ydot_obs_sq_norm_vec);
-    const arma::vec kern_diag_obs_vec = calc_kern_diag_post_val_vec(
-            kern_fun,
-            post_precompute,
-            Ydot_nfeature_nobs_mat,
-            ydot_obs_sq_norm_vec,
-            calc_hp_kern_extra_ptr(post_precompute.hp_kern_extra_vec));
+    const arma::vec kern_diag_obs_vec =
+            calc_kern_diag_post_val_vec(kern_fun, post_precompute, Ydot_nfeature_nobs_mat, ydot_obs_sq_norm_vec);
     return calc_obs_nugget_noise_vec(post_precompute, post_model_info.kmat_eta, kern_diag_obs_vec, noise_var_vec);
 }
 
@@ -141,7 +151,7 @@ inline arma::vec check_conditioning_inputs(
     check_kmat_eta_recorded(post_precompute, post_model_info, caller);
     if (has_f_grad_train(obs_data))
         throw ErrorInvalidInput(
-                error_prefix(caller, "obs_data.f_grad_train_ndimwder_ntrainwder_mat")
+                error_prefix(caller, "obs_data.f_grad_train_nder_ntrainwder_mat")
                 + " is set, but conditioning takes values alone. Leave the gradients out, or build the posterior again "
                   "from the enlarged data.");
     check_f_grad_train_fields(obs_data, caller);  // nor what describes gradients: their noise and counts
@@ -170,7 +180,7 @@ inline void condition_precompute_inplace(
     const arma::mat& X_new_ndim_nobs_mat = obs_data.X_ndim_ntrain_mat;
     const arma::uword n_obs = X_new_ndim_nobs_mat.n_cols;
 
-    const arma::uword n_row = static_cast<arma::uword>(post_precompute.n_row());
+    const arma::uword n_row = static_cast<arma::uword>(post_precompute.kern_mat_row_layout.n_row());
     const ScopedThreadLimit thread_limit(calc_n_thread_post_var(static_cast<std::ptrdiff_t>((n_row + n_obs) * n_obs)));
 
     ReservedCholFactor& L_factor = post_precompute.L_Sigma_factor;  // read until the commit below
@@ -179,7 +189,7 @@ inline void condition_precompute_inplace(
 
     // 1. B = L^-1 Sigma_nm.
     PostCrossCovBatch post_cross_cov =
-            build_post_cross_cov_batch(kern_fun, post_precompute, X_new_ndim_nobs_mat, /*keep_kern_common_rdot=*/false);
+            build_post_cross_cov_batch(kern_fun, post_precompute, X_new_ndim_nobs_mat, /*keep_cross_factors=*/false);
     arma::mat B_nrow_nobs_mat = std::move(post_cross_cov.K_nrow_npost_mat);
     solve_chol_forward_mat_inplace(L_factor, B_nrow_nobs_mat);
     B_nrow_nobs_mat *= hp_sig2_k;
@@ -194,14 +204,10 @@ inline void condition_precompute_inplace(
             ydot_obs_sq_norm_vec,
             Ydot_nfeature_nobs_mat,
             ydot_obs_sq_norm_vec,
-            nullptr,
-            nullptr);
-    const arma::vec kern_diag_obs_vec = calc_kern_diag_post_val_vec(
-            kern_fun,
-            post_precompute,
-            Ydot_nfeature_nobs_mat,
-            ydot_obs_sq_norm_vec,
-            calc_hp_kern_extra_ptr(post_precompute.hp_kern_extra_vec));
+            /*kern_common_rdot_na_nc_mat_out=*/nullptr,
+            /*kern_common_rdot_mirror_na_nc_mat_out=*/nullptr);
+    const arma::vec kern_diag_obs_vec =
+            calc_kern_diag_post_val_vec(kern_fun, post_precompute, Ydot_nfeature_nobs_mat, ydot_obs_sq_norm_vec);
     K_nobs_nobs_mat.diag() = kern_diag_obs_vec;
 
     arma::mat C_nobs_nobs_mat = hp_sig2_k * K_nobs_nobs_mat - B_nrow_nobs_mat.t() * B_nrow_nobs_mat;
@@ -242,17 +248,25 @@ inline void condition_precompute_inplace(
             arma::join_horiz(post_precompute.Ydot_nfeature_ntrain_mat, Ydot_nfeature_nobs_mat);
     arma::vec ydot_train_sq_norm_vec = arma::join_cols(post_precompute.ydot_train_sq_norm_vec, ydot_obs_sq_norm_vec);
     // The fields fill_derived_fields sets.
-    arma::mat Ydot_ntrain_nfeature_mat = Ydot_nfeature_ntrain_mat.t();
+    KernMatRowLayout kern_mat_row_layout = post_precompute.kern_mat_row_layout;
+    kern_mat_row_layout.n_train += static_cast<int>(n_obs);
+    arma::mat Ydot_ntrain_nfeature_mat;
     MeanPostOperands mean_post_operands;
-    if (post_precompute.has_f_grad()) {
-        KernMatRowLayout kern_mat_row_layout = post_precompute.kern_mat_row_layout();
-        kern_mat_row_layout.n_train += static_cast<int>(n_obs);
-        mean_post_operands = build_mean_post_operands(
-                kern_fun,
-                kern_mat_row_layout,
-                Ydot_nfeature_ntrain_mat,
-                post_precompute.hp_gamma_vec,
-                lin_sol_sigma_residual_vec);
+    std::shared_ptr<const kernel::BoundSumOfProducts> bound_sum_ptr;
+    std::vector<SumFactorMeanOperands> sum_factor_mean_operands_vec;
+    if (const kernel::KernelSumOfProducts* kern_sum = kern_fun.sum_of_products()) {
+        bound_sum_ptr = std::make_shared<const kernel::BoundSumOfProducts>(
+                bind_post_sum_of_products(*kern_sum, post_precompute, Ydot_nfeature_ntrain_mat, kern_mat_row_layout));
+        sum_factor_mean_operands_vec = build_sum_factor_mean_operands_vec(*bound_sum_ptr, lin_sol_sigma_residual_vec);
+    } else {
+        Ydot_ntrain_nfeature_mat = Ydot_nfeature_ntrain_mat.t();
+        if (post_precompute.kern_mat_row_layout.has_f_grad())
+            mean_post_operands = build_mean_post_operands(
+                    kern_fun,
+                    kern_mat_row_layout,
+                    Ydot_ntrain_nfeature_mat,
+                    post_precompute.hp_gamma_vec,
+                    lin_sol_sigma_residual_vec);
     }
     // The noise record turns per point once an observation's noise differs from the training's single value.
     const bool has_sig2_f_val_vec =
@@ -261,7 +275,8 @@ inline void condition_precompute_inplace(
     if (has_sig2_f_val_vec) {
         arma::vec sig2_f_val_train_vec = post_model_info.sig2_f_val_vec;
         if (sig2_f_val_train_vec.is_empty())
-            sig2_f_val_train_vec = post_model_info.sig2_f_val * arma::ones<arma::vec>(post_precompute.n_train);
+            sig2_f_val_train_vec =
+                    post_model_info.sig2_f_val * arma::ones<arma::vec>(post_precompute.kern_mat_row_layout.n_train);
         sig2_f_val_vec = arma::join_cols(sig2_f_val_train_vec, noise_var_vec);
     }
 
@@ -273,7 +288,9 @@ inline void condition_precompute_inplace(
     post_precompute.ydot_train_sq_norm_vec = std::move(ydot_train_sq_norm_vec);
     post_precompute.Ydot_ntrain_nfeature_mat = std::move(Ydot_ntrain_nfeature_mat);
     post_precompute.mean_post_operands = std::move(mean_post_operands);
-    post_precompute.n_train += static_cast<int>(n_obs);
+    post_precompute.bound_sum_ptr = std::move(bound_sum_ptr);
+    post_precompute.sum_factor_mean_operands_vec = std::move(sum_factor_mean_operands_vec);
+    post_precompute.kern_mat_row_layout.n_train += static_cast<int>(n_obs);
     post_precompute.n_cond_obs += static_cast<int>(n_obs);
     if (has_sig2_f_val_vec) post_model_info.sig2_f_val_vec = std::move(sig2_f_val_vec);
     // The weights stay the build's, so the mean model variance, which assumes they were estimated from every

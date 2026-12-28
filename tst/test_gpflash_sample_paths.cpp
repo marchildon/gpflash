@@ -10,25 +10,30 @@
 //   5) symmetry              an odd model's paths are odd and an even model's even, exactly
 //   6) eval_vs_paired        every path at every point is each point on its own path; a seed gives the same paths
 //   7) blocks_match          many points, which go in blocks, give what the same points give a few at a time
-//   8) refusals              no paths for a kernel without a spectral draw; bad counts and path indices
+//   8) refusals              no paths for a kernel without a spectral draw, alone or in a sum; bad counts and indices
+//   9) nugget_noise          each row's nugget plus noise is Sigma's diagonal less the signal's
+//
+// 2), 3) and 4) also run on sums and products of kernels and on data with gradients, where the paths' gradients meet
+// the training gradients.
 #include <armadillo>
 #include <cmath>
 #include <cstdio>
 #include <random>
 #include <string>
+#include <vector>
 
+#include "GpFlashKernelReference.hpp"
+#include "GpFlashKernelSumTestSupport.hpp"
 #include "GpFlashTestSupport.hpp"
-#include "gpflash/core/RandomDraw.hpp"                 // draw_gamma_val, draw_std_normal_val
-#include "gpflash/kernels/radial/Matern32.hpp"         // the unfactored kernel values, the reference
-#include "gpflash/kernels/radial/Matern52.hpp"         // the same
-#include "gpflash/kernels/radial/RatQuad.hpp"          // the same
-#include "gpflash/kernels/radial/SqExp.hpp"            // the same
-#include "gpflash/posterior_build/PosteriorBuild.hpp"  // make_posterior
-#include "gpflash/posterior_eval/GpPosterior.hpp"      // GpPosterior
+#include "gpflash/core/RandomDraw.hpp"                      // draw_gamma_val, draw_std_normal_val
+#include "gpflash/posterior_build/PosteriorBuild.hpp"       // make_posterior
+#include "gpflash/posterior_eval/GpPosterior.hpp"           // GpPosterior
+#include "gpflash/posterior_eval/PosteriorSamplePaths.hpp"  // calc_row_nugget_noise_vec
 
 using gpflash::kernel::KernelId;
 using gpflash_test::draw_normal;
 using gpflash_test::format_err;
+using gpflash_test::ModelCase;
 using gpflash_test::report;
 
 namespace {
@@ -66,7 +71,7 @@ gpflash::GpPosterior make_test_posterior(
         const KernelId kernel_id, const TestModel test_model = TestModel::LinearMean, const double sig2_f_val = 0.01) {
     gpflash::TrainingData train_data = make_train_data(sig2_f_val, 11);
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = kernel_id;
+    model_opts.kernel_spec = kernel_id;
     if (test_model == TestModel::LinearMean) {
         model_opts.mean_model_degree_vec = {1};
     } else {
@@ -80,9 +85,47 @@ gpflash::GpPosterior make_test_posterior(
     return gpflash::make_posterior(train_data, make_hp_val(kernel_id), model_opts);
 }
 
-arma::mat make_points(const arma::uword n_point, const unsigned seed) {
+// Sums and products of kernels, and one kernel, with values alone and with gradients, with and without a symmetry.
+std::vector<ModelCase> make_path_model_cases() {
+    const gpflash_test::KernelSumCase product_case = gpflash_test::make_matern_plus_product_case();
+    const gpflash_test::KernelSumCase shared_input_case = gpflash_test::make_shared_input_case();
+    const std::vector<gpflash_test::SymmetryCase> symmetry_case_vec = gpflash_test::make_kernel_sum_symmetry_cases();
+    const std::vector<gpflash_test::DerCase> der_case_vec = gpflash_test::make_der_cases(product_case);
+    gpflash_test::KernelSumCase matern_case;
+    matern_case.label = "matern_5_2";
+    matern_case.kernel_spec = KernelId::Matern52;
+    matern_case.hp_val_struct.hp_gamma_vec = {0.6, 0.9, 0.8};
+    gpflash_test::KernelSumCase periodic_case;
+    periodic_case.label = "periodic";
+    periodic_case.kernel_spec = KernelId::Periodic;
+    periodic_case.hp_val_struct.hp_gamma_vec = {0.11, 0.13, 0.09};
+    periodic_case.hp_val_struct.hp_kern_extra_vec = {0.8, 0.6, 0.9};
+
+    std::vector<ModelCase> model_case_vec = {
+            {"", product_case, symmetry_case_vec[0], der_case_vec[0]},
+            {"", product_case, symmetry_case_vec[1], der_case_vec[2]},
+            {"", shared_input_case, symmetry_case_vec[0], der_case_vec[1]},
+            {"", shared_input_case, symmetry_case_vec[2], der_case_vec[0]},
+            {"", matern_case, symmetry_case_vec[0], der_case_vec[2]},
+            {"", matern_case, symmetry_case_vec[2], der_case_vec[1]},
+            {"", periodic_case, symmetry_case_vec[0], der_case_vec[0]},
+            {"", periodic_case, symmetry_case_vec[1], der_case_vec[1]}};
+    for (ModelCase& model_case : model_case_vec)
+        model_case.label =
+                model_case.sum_case.label + ", " + model_case.symmetry_case.label + ", " + model_case.der_case.label;
+    return model_case_vec;
+}
+
+gpflash::GpPosterior make_case_posterior(const ModelCase& model_case, const double sig2_f_val) {
+    return gpflash::make_posterior(
+            gpflash_test::make_kernel_sum_train_data(model_case.der_case, sig2_f_val),
+            gpflash_test::make_hp_val(model_case),
+            gpflash_test::make_model_opts(model_case));
+}
+
+arma::mat make_points(const arma::uword n_point, const unsigned seed, const int n_dim = kNdim) {
     std::mt19937_64 rng(seed);
-    arma::mat X_ndim_npoint_mat(kNdim, n_point);
+    arma::mat X_ndim_npoint_mat(n_dim, n_point);
     for (double& x_val : X_ndim_npoint_mat) x_val = draw_normal(rng);
     return X_ndim_npoint_mat;
 }
@@ -97,20 +140,14 @@ bool test_spectral_draws(const char* name) {
     constexpr int n_draw = 200000;
     const arma::vec r_sq_norm_vec = {0.25, 1.0, 4.0};
     const double hp_rho = gpflash_test::kRatQuadHpRho;
-    struct KernelCase {
-        KernelId kernel_id;
-        double (*calc_kern_val)(double, const double*);
-    };
-    const KernelCase kernel_cases[] = {
-            {KernelId::SqExp, &gpflash::kernel::SqExp::calc_kern_val_unfactored},
-            {KernelId::Matern52, &gpflash::kernel::Matern52::calc_kern_val_unfactored},
-            {KernelId::Matern32, &gpflash::kernel::Matern32::calc_kern_val_unfactored},
-            {KernelId::RatQuad, &gpflash::kernel::RatQuad::calc_kern_val_unfactored}};
+    // Periodic's features lie on circles, where it is the squared exponential.
+    const KernelId kernel_ids[] = {
+            KernelId::SqExp, KernelId::Matern52, KernelId::Matern32, KernelId::RatQuad, KernelId::Periodic};
     // The characteristic function along one axis: E[cos(omega_1 r)] with r = ||rdot_vec||, since the frequencies are
     // isotropic.
     double z_max = 0.0;
-    for (const KernelCase& kernel_case : kernel_cases) {
-        const gpflash::kernel::KernelBase& kern_fun = gpflash::kernel::kernel_by_id(kernel_case.kernel_id);
+    for (const KernelId kernel_id : kernel_ids) {
+        const gpflash::kernel::KernelBase& kern_fun = gpflash::kernel::kernel_by_id(kernel_id);
         std::mt19937_64 rng(7);
         arma::vec freq_vec(n_draw);
         for (double& freq_val : freq_vec)
@@ -118,8 +155,8 @@ bool test_spectral_draws(const char* name) {
         for (const double r_sq_norm : r_sq_norm_vec) {
             const arma::vec cos_vec = arma::cos(freq_vec * std::sqrt(r_sq_norm));
             const double std_err = arma::stddev(cos_vec) / std::sqrt(static_cast<double>(n_draw));
-            z_max = std::max(
-                    z_max, std::abs(arma::mean(cos_vec) - kernel_case.calc_kern_val(r_sq_norm, &hp_rho)) / std_err);
+            const double kern_val_ref = gpflash_test::calc_kern_val_ref(kernel_id, r_sq_norm, &hp_rho);
+            z_max = std::max(z_max, std::abs(arma::mean(cos_vec) - kern_val_ref) / std_err);
         }
     }
     // The gamma draws: mean shape, variance shape, below and above the shape-1 branch.
@@ -141,17 +178,17 @@ bool test_spectral_draws(const char* name) {
     return report(name, z_max < kZMax && gamma_z_max < kZMax, detail);
 }
 
-bool test_paths_converge(const char* name) {
-    const gpflash::GpPosterior posterior = make_test_posterior(KernelId::Matern52);
-    const arma::mat X_ndim_npost_mat = make_points(4, 21);
-    const int n_path = 4000, n_fourier_term = 2048;
+bool test_paths_converge(const char* name, const gpflash::GpPosterior& posterior) {
+    const int n_dim = posterior.n_dim();
+    const arma::mat X_ndim_npost_mat = make_points(4, 21, n_dim);
+    const int n_path = 2000, n_fourier_term = 1024;
     const arma::mat path_val_npost_npath_mat =
             posterior.make_sample_paths(n_path, 5, make_sample_path_opts(n_fourier_term)).eval(X_ndim_npost_mat);
     gpflash::JointPosteriorOptions joint_post_opts;
     joint_post_opts.keep_grad_data = false;
     joint_post_opts.add_cov_nugget = false;
     const gpflash::JointPosteriorEval joint_post_eval =
-            posterior.eval_joint_post(arma::cube(X_ndim_npost_mat.memptr(), kNdim, 4, 1), joint_post_opts);
+            posterior.eval_joint_post(arma::cube(X_ndim_npost_mat.memptr(), n_dim, 4, 1), joint_post_opts);
     const arma::vec mean_vec = joint_post_eval.result().mean_ngrouppoint_ngroup_mat.col(0);
     const arma::mat cov_mat = joint_post_eval.result().cov_ngrouppoint_ngrouppoint_ngroup_cube.slice(0);
 
@@ -202,12 +239,93 @@ bool test_paths_meet_the_data(const char* name) {
     return report(name, z_max < kZMaxOfMany && far_spread > 0.5 * std::sqrt(posterior.hp_sig2_k()), detail);
 }
 
-bool test_gradient_vs_fd(const char* name, const KernelId kernel_id, const TestModel test_model) {
-    const gpflash::GpPosterior posterior = make_test_posterior(kernel_id, test_model);
+// Without noise, every path passes through the training values and gradients, within the nugget's spread of each row
+// about the posterior mean's.
+bool test_paths_meet_the_gradients(const char* name) {
+    constexpr int kNPath = 50;
+    double z_max = 0.0, sd_max = 0.0;
+    for (const ModelCase& model_case : make_path_model_cases()) {
+        if (model_case.der_case.n_der == 0) continue;
+        const gpflash::TrainingData train_data = gpflash_test::make_kernel_sum_train_data(model_case.der_case, 0.0);
+        const gpflash::ModelOptions model_opts = gpflash_test::make_model_opts(model_case);
+        const gpflash::cache::PosteriorContents post_contents = gpflash::detail::build_posterior_precompute(
+                *gpflash::kernel::make_model_kernel(model_opts.kernel_spec, gpflash_test::kKernSumNdim),
+                train_data,
+                gpflash_test::make_hp_val(model_case),
+                model_opts);
+        const gpflash::GpPosterior posterior(post_contents);
+        const arma::vec sd_nrow_vec = arma::sqrt(gpflash::detail::calc_row_nugget_noise_vec(
+                *gpflash::kernel::make_model_kernel(model_opts.kernel_spec, gpflash_test::kKernSumNdim),
+                post_contents.post_precompute,
+                post_contents.post_model_info));
+        const gpflash::KernMatRowLayout& layout = post_contents.post_precompute.kern_mat_row_layout;
+        const gpflash::PosteriorSamplePaths sample_paths =
+                posterior.make_sample_paths(kNPath, 3, make_sample_path_opts(256));
+        const arma::mat X_wder_mat = train_data.X_ndim_ntrain_mat.head_cols(layout.n_train_w_der);
+        gpflash::PosteriorOptions post_opts;
+        post_opts.return_mean_grad = true;
+        const gpflash::PosteriorResult mean_result = posterior.eval(X_wder_mat, post_opts);
+        for (arma::uword i_path = 0; i_path < kNPath; ++i_path) {
+            const gpflash::SamplePathResult path_result = sample_paths.eval_paired(
+                    X_wder_mat, arma::uvec(X_wder_mat.n_cols).fill(i_path), /*return_grad=*/true);
+            for (int i_train = 0; i_train < layout.n_train_w_der; ++i_train) {
+                const int idx_val_row = layout.idx_val_row(i_train);
+                z_max = std::max(
+                        z_max,
+                        std::abs(path_result.path_val_vec(i_train) - mean_result.mean_post_vec(i_train))
+                                / sd_nrow_vec(idx_val_row));
+                for (int i_der = 0; i_der < layout.n_der; ++i_der)
+                    z_max = std::max(
+                            z_max,
+                            std::abs(
+                                    path_result.d_path_val_d_x_post_ndim_npost_mat(i_der, i_train)
+                                    - mean_result.d_mean_post_d_x_post_ndim_npost_mat(i_der, i_train))
+                                    / sd_nrow_vec(idx_val_row + 1 + i_der));
+            }
+        }
+        sd_max = std::max(sd_max, sd_nrow_vec.max());
+    }
+    char detail[gpflash_test::kDetailLen];
+    std::snprintf(detail, sizeof(detail), "max |path - mean| %.2f nugget sd (at most %.1e)", z_max, sd_max);
+    return report(name, z_max < kZMaxOfMany, detail);
+}
+
+// One Matern 5/2 kernel, whose derivative rows have the prior variance (5/3) sigma_k^2 hp_gamma^2.
+bool test_nugget_noise(const char* name) {
+    const gpflash_test::DerCase der_case = {"", 5, 2};
+    const arma::vec hp_gamma_vec = {0.6, 0.9, 0.8};
+    double err = 0.0;
+    for (const double sig2_f_val : {0.0, 0.05}) {
+        gpflash::HpVal hp_val_struct;
+        hp_val_struct.hp_gamma_vec = hp_gamma_vec;
+        hp_val_struct.hp_sig2_k = 1.4;
+        gpflash::ModelOptions model_opts;
+        model_opts.kernel_spec = KernelId::Matern52;
+        const gpflash::kernel::KernelBase& kern_fun = gpflash::kernel::kernel_by_id(KernelId::Matern52);
+        const gpflash::cache::PosteriorContents post_contents = gpflash::detail::build_posterior_precompute(
+                kern_fun, gpflash_test::make_kernel_sum_train_data(der_case, sig2_f_val), hp_val_struct, model_opts);
+        const gpflash::detail::PosteriorPrecompute& precompute = post_contents.post_precompute;
+        const gpflash::KernMatRowLayout& layout = precompute.kern_mat_row_layout;
+        const arma::vec nugget_noise_vec =
+                gpflash::detail::calc_row_nugget_noise_vec(kern_fun, precompute, post_contents.post_model_info);
+        const arma::vec sigma_diag_vec = gpflash::detail::calc_sigma_diag_vec(precompute);
+        for (int i_train = 0; i_train < layout.n_train_w_der; ++i_train)
+            for (int i_der = 0; i_der < layout.n_der; ++i_der) {
+                const int i_row = layout.idx_val_row(i_train) + 1 + i_der;
+                const double signal_var = 5.0 / 3.0 * precompute.hp_sig2_k * std::pow(hp_gamma_vec(i_der), 2);
+                err = std::max(
+                        err,
+                        std::abs(nugget_noise_vec(i_row) + signal_var - sigma_diag_vec(i_row)) / sigma_diag_vec(i_row));
+            }
+    }
+    return report(name, err < gpflash_test::kTolExact, format_err(err).c_str());
+}
+
+bool test_gradient_vs_fd(const char* name, const gpflash::GpPosterior& posterior) {
     const int n_path = 3;
     const gpflash::PosteriorSamplePaths sample_paths =
             posterior.make_sample_paths(n_path, 9, make_sample_path_opts(256));
-    const arma::mat X_ndim_npost_mat = make_points(n_path, 31);
+    const arma::mat X_ndim_npost_mat = make_points(n_path, 31, posterior.n_dim());
     const arma::uvec idx_path_vec = arma::regspace<arma::uvec>(0, n_path - 1);
     const arma::mat d_path_val_d_x_mat = sample_paths.eval_paired(X_ndim_npost_mat, idx_path_vec, /*return_grad=*/true)
                                                  .d_path_val_d_x_post_ndim_npost_mat;
@@ -355,12 +473,16 @@ bool test_refusals(const char* name) {
     const gpflash::PosteriorSamplePaths sample_paths = posterior.make_sample_paths(2, 0, make_sample_path_opts(16));
     const arma::mat X_ndim_npost_mat = make_points(3, 61);
     gpflash::ModelOptions linear_model_opts;
-    linear_model_opts.kernel_id = KernelId::Linear;
+    linear_model_opts.kernel_spec = KernelId::Linear;
     gpflash::HpVal linear_hp_val = make_hp_val(KernelId::Linear);
     linear_hp_val.hp_kern_extra_vec =
             arma::vec(gpflash::kernel::kernel_by_id(KernelId::Linear).n_hp_kern_extra(kNdim), arma::fill::ones);
     const gpflash::GpPosterior linear_posterior =
             gpflash::make_posterior(make_train_data(0.01, 11), linear_hp_val, linear_model_opts);
+    ModelCase linear_sum_case;
+    linear_sum_case.sum_case = gpflash_test::make_inner_product_case();
+    linear_sum_case.der_case = {"", 0, 0};
+    const gpflash::GpPosterior linear_sum_posterior = make_case_posterior(linear_sum_case, 0.01);
     const bool pass = gpflash_test::rejects([&] { posterior.make_sample_paths(0); })
             && gpflash_test::rejects([&] { posterior.make_sample_paths(2, 0, make_sample_path_opts(0)); })
             && gpflash_test::rejects([&] {
@@ -370,7 +492,8 @@ bool test_refusals(const char* name) {
                           sample_paths.eval_paired(X_ndim_npost_mat, arma::uvec{0, 1}, false);
                       })
             && gpflash_test::rejects([&] { sample_paths.eval(arma::mat(kNdim + 1, 2, arma::fill::zeros)); })
-            && is_not_implemented([&] { linear_posterior.make_sample_paths(2); });
+            && is_not_implemented([&] { linear_posterior.make_sample_paths(2); })
+            && is_not_implemented([&] { linear_sum_posterior.make_sample_paths(2); });
     return report(name, pass);
 }
 
@@ -380,12 +503,22 @@ int main() {
     std::printf("== GpFlash sample paths ==\n");
     bool ok = true;
     ok &= test_spectral_draws("spectral_draws");
-    ok &= test_paths_converge("paths_converge");
+    ok &= test_paths_converge("paths_converge: matern_5_2", make_test_posterior(KernelId::Matern52));
     ok &= test_paths_meet_the_data("paths_meet_the_data");
-    ok &= test_gradient_vs_fd("gradient_vs_fd: sq_exp", KernelId::SqExp, TestModel::LinearMean);
-    ok &= test_gradient_vs_fd("gradient_vs_fd: matern_5_2", KernelId::Matern52, TestModel::LinearMean);
-    ok &= test_gradient_vs_fd("gradient_vs_fd: rat_quad", KernelId::RatQuad, TestModel::LinearMean);
-    ok &= test_gradient_vs_fd("gradient_vs_fd: matern_5_2 odd", KernelId::Matern52, TestModel::Odd);
+    ok &= test_gradient_vs_fd("gradient_vs_fd: sq_exp", make_test_posterior(KernelId::SqExp, TestModel::LinearMean));
+    ok &= test_gradient_vs_fd(
+            "gradient_vs_fd: matern_5_2", make_test_posterior(KernelId::Matern52, TestModel::LinearMean));
+    ok &= test_gradient_vs_fd(
+            "gradient_vs_fd: rat_quad", make_test_posterior(KernelId::RatQuad, TestModel::LinearMean));
+    ok &= test_gradient_vs_fd(
+            "gradient_vs_fd: matern_5_2 odd", make_test_posterior(KernelId::Matern52, TestModel::Odd));
+    for (const ModelCase& model_case : make_path_model_cases()) {
+        const gpflash::GpPosterior posterior = make_case_posterior(model_case, 0.05);
+        ok &= test_paths_converge(("paths_converge: " + model_case.label).c_str(), posterior);
+        ok &= test_gradient_vs_fd(("gradient_vs_fd: " + model_case.label).c_str(), posterior);
+    }
+    ok &= test_paths_meet_the_gradients("paths_meet_the_gradients");
+    ok &= test_nugget_noise("nugget_noise");
     ok &= test_symmetry("symmetry: odd", TestModel::Odd);
     ok &= test_symmetry("symmetry: even", TestModel::Even);
     ok &= test_eval_vs_paired("eval_vs_paired");

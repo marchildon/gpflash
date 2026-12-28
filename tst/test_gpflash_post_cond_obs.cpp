@@ -36,7 +36,6 @@
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/posterior_build/PosteriorBuild.hpp"  // make_posterior, load_posterior_verified
 #include "gpflash/posterior_eval/GpPosterior.hpp"      // GpPosterior, load_posterior
-#include "gpflash/training/EvalMllDispatch.hpp"        // eval_mll
 
 using gpflash::kernel::KernelId;
 using gpflash_test::format_err;
@@ -71,7 +70,7 @@ gpflash::TrainingData make_data(std::mt19937_64& rng, const int n_point, const M
     train_data.f_val_train_vec = arma::sin(3.0 * train_data.X_ndim_ntrain_mat.row(0).t())
             + arma::square(train_data.X_ndim_ntrain_mat.row(1).t());
     if (model_case.has_noise_per_point)
-        train_data.sig2_f_val_vec = gpflash_test::draw_uniform_mat(rng, n_point, 1, 0.005, 0.02);
+        train_data.sig2_f_val = gpflash_test::draw_uniform_mat(rng, n_point, 1, 0.005, 0.02);
     else
         train_data.sig2_f_val = 0.01;
     return train_data;
@@ -83,8 +82,8 @@ gpflash::TrainingData join_data(const gpflash::TrainingData& train_data, const g
     joined_data.X_ndim_ntrain_mat = arma::join_horiz(train_data.X_ndim_ntrain_mat, obs_data.X_ndim_ntrain_mat);
     joined_data.f_val_train_vec = arma::join_cols(train_data.f_val_train_vec, obs_data.f_val_train_vec);
     joined_data.sig2_f_val = train_data.sig2_f_val;
-    if (!train_data.sig2_f_val_vec.is_empty())
-        joined_data.sig2_f_val_vec = arma::join_cols(train_data.sig2_f_val_vec, obs_data.sig2_f_val_vec);
+    if (train_data.sig2_f_val.has_sig2_vec())
+        joined_data.sig2_f_val = arma::join_cols(train_data.sig2_f_val.sig2_vec(), obs_data.sig2_f_val.sig2_vec());
     return joined_data;
 }
 
@@ -101,7 +100,7 @@ gpflash::HpVal make_hp_val(const ModelCase& model_case) {
 // the symmetry's parity, so there are weights for the conditioning to hold.
 gpflash::ModelOptions make_model_opts(const ModelCase& model_case, const double cond_max = kCondMax) {
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = model_case.kernel_id;
+    model_opts.kernel_spec = model_case.kernel_id;
     model_opts.cond_max = cond_max;
     model_opts.kmat_eig_max_ub_method = gpflash::EigMaxUbMethod::Trace;
     model_opts.mean_model_degree_vec = {1};
@@ -142,7 +141,7 @@ bool test_margin_widens_eta(const char* name) {
     const gpflash::TrainingData train_data = make_data(rng, kNtrain, kModelCases[0]);
     const gpflash::HpVal hp_val_struct = make_hp_val(kModelCases[0]);
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = KernelId::SqExp;
+    model_opts.kernel_spec = KernelId::SqExp;
     const double kmat_eta_val =
             gpflash::make_posterior(train_data, hp_val_struct, model_opts).post_model_info().kmat_eta;
     const double kmat_eta_margin_val =
@@ -174,7 +173,7 @@ bool test_margin_keeps_cond_max(const char* name, const int n_train) {
     hp_val_struct.hp_gamma_vec = {1.3, 0.9};
     hp_val_struct.hp_sig2_k = 1.0;
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = KernelId::SqExp;
+    model_opts.kernel_spec = KernelId::SqExp;
     model_opts.cond_max = kCondMax;
     const double kmat_eta_val =
             gpflash::make_posterior(train_data, hp_val_struct, model_opts).post_model_info().kmat_eta;
@@ -201,7 +200,6 @@ gpflash::TrainingData make_obs_data(
     gpflash::TrainingData obs_data = make_data(rng, n_obs, model_case);
     obs_data.X_ndim_ntrain_mat.col(0) = train_data.X_ndim_ntrain_mat.col(2);
     obs_data.f_val_train_vec(0) = train_data.f_val_train_vec(2) + 0.05;
-    obs_data.sig2_f_val = train_data.sig2_f_val;
     return obs_data;
 }
 
@@ -251,8 +249,8 @@ bool test_matches_rebuild(const char* name, const ModelCase& model_case) {
     rest_obs_data.X_ndim_ntrain_mat = obs_data.X_ndim_ntrain_mat.cols(1, kNobs - 1);
     rest_obs_data.f_val_train_vec = obs_data.f_val_train_vec.subvec(1, kNobs - 1);
     if (model_case.has_noise_per_point) {
-        first_obs_data.sig2_f_val_vec = obs_data.sig2_f_val_vec.subvec(0, 0);
-        rest_obs_data.sig2_f_val_vec = obs_data.sig2_f_val_vec.subvec(1, kNobs - 1);
+        first_obs_data.sig2_f_val = obs_data.sig2_f_val.sig2_vec().subvec(0, 0);
+        rest_obs_data.sig2_f_val = obs_data.sig2_f_val.sig2_vec().subvec(1, kNobs - 1);
     }
     posterior.condition_on_observations_inplace(first_obs_data);
     posterior.condition_on_observations_inplace(rest_obs_data);
@@ -298,8 +296,8 @@ void condition_one_at_a_time(gpflash::GpPosterior& posterior, const gpflash::Tra
         gpflash::TrainingData one_obs_data = obs_data;
         one_obs_data.X_ndim_ntrain_mat = obs_data.X_ndim_ntrain_mat.col(i_obs);
         one_obs_data.f_val_train_vec = obs_data.f_val_train_vec.subvec(i_obs, i_obs);
-        if (!obs_data.sig2_f_val_vec.is_empty())
-            one_obs_data.sig2_f_val_vec = obs_data.sig2_f_val_vec.subvec(i_obs, i_obs);
+        if (obs_data.sig2_f_val.has_sig2_vec())
+            one_obs_data.sig2_f_val = obs_data.sig2_f_val.sig2_vec().subvec(i_obs, i_obs);
         posterior.condition_on_observations_inplace(one_obs_data);
     }
 }
@@ -327,7 +325,6 @@ bool test_one_point_posterior(const char* name) {
     std::mt19937_64 rng(27);
     const gpflash::TrainingData train_data = make_data(rng, 1, model_case);
     gpflash::TrainingData obs_data = make_data(rng, kNobs, model_case);
-    obs_data.sig2_f_val = train_data.sig2_f_val;
     const gpflash::HpVal hp_val_struct = make_hp_val(model_case);
     // A constant mean alone: one point determines one weight.
     gpflash::ModelOptions model_opts = make_model_opts(model_case);
@@ -348,7 +345,6 @@ bool test_noise_record_changes_form(const char* name) {
     const ModelCase& model_case = kModelCases[2];
     std::mt19937_64 rng(28);
     gpflash::TrainingData train_data = make_data(rng, kNtrain, model_case);
-    train_data.sig2_f_val_vec.reset();
     train_data.sig2_f_val = 0.01;
     gpflash::TrainingData obs_data = make_data(rng, kNobs, model_case);
     const gpflash::HpVal hp_val_struct = make_hp_val(model_case);
@@ -359,14 +355,13 @@ bool test_noise_record_changes_form(const char* name) {
     posterior.condition_on_observations_inplace(obs_data);
 
     gpflash::TrainingData joined_data = join_data(train_data, obs_data);
-    joined_data.sig2_f_val = 0.0;
-    joined_data.sig2_f_val_vec =
-            arma::join_cols(arma::vec(train_data.sig2_f_val * arma::ones<arma::vec>(kNtrain)), obs_data.sig2_f_val_vec);
+    joined_data.sig2_f_val = arma::join_cols(
+            arma::vec(train_data.sig2_f_val.sig2() * arma::ones<arma::vec>(kNtrain)), obs_data.sig2_f_val.sig2_vec());
     const double post_err =
             calc_fixed_weights_err(posterior, joined_data, hp_val_struct, model_opts, base_beta_vec, rng);
     const arma::vec& sig2_f_val_vec = posterior.post_model_info().sig2_f_val_vec;
     const bool is_recorded =
-            sig2_f_val_vec.n_elem == kNtrain + kNobs && arma::all(sig2_f_val_vec == joined_data.sig2_f_val_vec);
+            sig2_f_val_vec.n_elem == kNtrain + kNobs && arma::all(sig2_f_val_vec == joined_data.sig2_f_val.sig2_vec());
     const std::string detail = "rel err " + format_err(post_err);
     return report(name, post_err < kTolRebuild && is_recorded, detail.c_str());
 }
@@ -450,7 +445,7 @@ bool test_failed_conditioning_keeps(const char* name) {
     gpflash::HpVal hp_val_struct = make_hp_val(kModelCases[0]);
     hp_val_struct.hp_sig2_k = 1.0;
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = KernelId::SqExp;
+    model_opts.kernel_spec = KernelId::SqExp;
     gpflash::GpPosterior posterior = gpflash::make_posterior(train_data, hp_val_struct, model_opts);
     std::mt19937_64 rng(30);
     const arma::mat X_post_mat = gpflash_test::draw_uniform_mat(rng, kNdim, 4, -1.2, 1.2);
@@ -522,20 +517,20 @@ bool test_refusals(const char* name) {
     const gpflash::GpPosterior posterior = gpflash::make_posterior(train_data, hp_val_struct, model_opts);
 
     gpflash::TrainingData grad_data = train_data;
-    grad_data.f_grad_train_ndimwder_ntrainwder_mat = arma::mat(kNdim, kNtrain, arma::fill::ones);
+    grad_data.f_grad_train_nder_ntrainwder_mat = arma::mat(kNdim, kNtrain, arma::fill::ones);
     grad_data.sig2_f_grad = 0.01;
     gpflash::ModelOptions sq_exp_opts;
-    sq_exp_opts.kernel_id = KernelId::SqExp;
+    sq_exp_opts.kernel_spec = KernelId::SqExp;
     const gpflash::GpPosterior grad_posterior = gpflash::make_posterior(grad_data, hp_val_struct, sq_exp_opts);
     gpflash::TrainingData grad_obs_data = obs_data;
-    grad_obs_data.f_grad_train_ndimwder_ntrainwder_mat = arma::mat(kNdim, kNobs, arma::fill::ones);
+    grad_obs_data.f_grad_train_nder_ntrainwder_mat = arma::mat(kNdim, kNobs, arma::fill::ones);
     // Fields that describe gradients the observations do not have.
     gpflash::TrainingData grad_noise_obs_data = obs_data;
     grad_noise_obs_data.sig2_f_grad = 0.01;
     gpflash::TrainingData grad_count_obs_data = obs_data;
-    grad_count_obs_data.n_dim_w_der = 1;
+    grad_count_obs_data.n_der = 1;
     gpflash::TrainingData estimated_noise_data = obs_data;
-    estimated_noise_data.sig2_f_val = -1.0;
+    estimated_noise_data.sig2_f_val = gpflash::NoiseSpec::estimated();
     gpflash::TrainingData wrong_dim_data = obs_data;
     wrong_dim_data.X_ndim_ntrain_mat = arma::mat(kNdim + 1, kNobs, arma::fill::zeros);
     gpflash::TrainingData no_obs_data = obs_data;
@@ -543,9 +538,8 @@ bool test_refusals(const char* name) {
     no_obs_data.f_val_train_vec.reset();
     gpflash::TrainingData non_finite_data = obs_data;
     non_finite_data.f_val_train_vec(1) = std::numeric_limits<double>::quiet_NaN();
-    // A noise vector beside a nonzero sig2_f_val, which the training data's rule refuses.
-    gpflash::TrainingData two_noise_forms_data = obs_data;
-    two_noise_forms_data.sig2_f_val_vec = arma::vec(obs_data.sig2_f_val * arma::ones<arma::vec>(kNobs));
+    gpflash::TrainingData negative_noise_data = obs_data;
+    negative_noise_data.sig2_f_val = -0.01;
 
     bool pass = gpflash_test::rejects(
                         [&] { gpflash::make_posterior(train_data, hp_val_struct, model_opts, make_build_opts(-1)); })
@@ -556,7 +550,7 @@ bool test_refusals(const char* name) {
             && gpflash_test::rejects([&] { posterior.condition_on_observations(no_obs_data); })
             && gpflash_test::rejects([&] { posterior.condition_on_observations(non_finite_data); })
             && gpflash_test::rejects([&] { posterior.condition_on_observations(estimated_noise_data); })
-            && gpflash_test::rejects([&] { posterior.condition_on_observations(two_noise_forms_data); })
+            && gpflash_test::rejects([&] { posterior.condition_on_observations(negative_noise_data); })
             && gpflash_test::rejects([&] { posterior.condition_on_observations(wrong_dim_data); });
 #if GPFLASH_HAVE_POSTERIOR_CACHE
     const std::string path = "test_post_cond_obs_mean_only.h5";

@@ -93,7 +93,7 @@ inline void fill_kmat_with_f_grad_lower_tri(
     const int n_train = static_cast<int>(Ydot_nfeature_ntrain_mat.n_cols);
     const int n_row = static_cast<int>(K_mat_lower.n_rows);
     const std::ptrdiff_t n_scratch =
-            static_cast<std::ptrdiff_t>(n_train) * (kern_mat_row_layout.n_dim_w_der + 3);  // the kernel's contract
+            static_cast<std::ptrdiff_t>(n_train) * (kern_mat_row_layout.n_der + 3);  // the kernel's contract
     const arma::mat Ydot_ntrain_nfeature_mat = Ydot_nfeature_ntrain_mat.t();
 
     const int n_thread = (n_row >= PERF_OMP_MIN_N_POINT) ? GPFLASH_OMP_MAX_THREADS() : 1;

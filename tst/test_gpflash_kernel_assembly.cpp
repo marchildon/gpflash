@@ -189,7 +189,7 @@ bool test_sq_dist_clamp(const char* name) {
         gpflash::kernel::kernel_by_id(kernel_id).calc_kern_val_inplace(&kern_val, 1, nullptr);
         val_ok = val_ok && kern_val == 0.0;
     }
-    const double hp_rho_lb = gpflash::OptzOptions().hp_kern_extra_lb_vec(0);
+    const double hp_rho_lb = gpflash::OptzOptions().hp_kern_extra.lb_vec(0);
     double rat_quad_val = SQ_DIST_MAX;
     gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::RatQuad)
             .calc_kern_val_inplace(&rat_quad_val, 1, &hp_rho_lb);

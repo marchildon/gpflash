@@ -12,7 +12,7 @@
 // whose points are raw, so neither kernel here fits it: Quadratic's k(x, x) varies with the point, and
 // Periodic is evaluated on mapped features. The gradients are the reason the file exists:
 //
-//   - Quadratic reaches calc_d_kern_diag_val_d_x_post_vec with a dk/d(inner_prod) that varies with the query
+//   - Quadratic reaches calc_d_kern_diag_val_d_x_post_mat with a dk/d(inner_prod) that varies with the query
 //     point, which Linear's constant 1 cannot exercise (test_gpflash_linear.cpp covers Linear);
 //   - Periodic folds its feature-space sums back onto a raw query point, the one gradient in the package
 //     whose inputs and outputs live in different coordinate systems. A mistake there leaves the kernel
@@ -24,8 +24,7 @@
 #include <random>
 
 #include "GpFlashTestSupport.hpp"
-#include "gpflash/core/Platform.hpp"           // PERF_OMP_MIN_N_POST_ELEM
-#include "gpflash/kernels/KernelDispatch.hpp"  // kernel_by_id
+#include "gpflash/core/Platform.hpp"  // PERF_OMP_MIN_N_POST_ELEM
 #include "gpflash/posterior_build/PosteriorBuild.hpp"
 #include "gpflash/posterior_eval/GpPosterior.hpp"  // GpPosterior
 
@@ -73,7 +72,7 @@ PostCase make_post_case(
     }
     test_case.hp_val_struct.hp_sig2_k = 1.9;
 
-    test_case.model_opts.kernel_id = kernel_id;
+    test_case.model_opts.kernel_spec = kernel_id;
     test_case.model_opts.cond_max = 1.0e6;
     // Away from the training points, so the posterior gradients are not near zero where a relative check is
     // meaningless.
@@ -102,7 +101,7 @@ bool test_quadratic_vs_dense(const char* name) {
     const arma::mat K_full_mat = arma::square(gram_mat + 1.0);
 
     arma::mat K_corr_mat_lower = arma::trimatl(K_full_mat);
-    K_corr_mat_lower.diag() += test_case.train_data.sig2_f_val / hp_sig2_k;
+    K_corr_mat_lower.diag() += test_case.train_data.sig2_f_val.sig2() / hp_sig2_k;
     const arma::vec precon_scale_vec = gpflash::detail::calc_precon_scale_vec(K_corr_mat_lower, "test");
     gpflash::detail::scale_to_unit_diag_inplace(K_corr_mat_lower, 1.0 / precon_scale_vec);
     gpflash::detail::EtaTerms kmat_eta_terms;
@@ -110,7 +109,7 @@ bool test_quadratic_vs_dense(const char* name) {
     const double eta = gpflash::detail::calc_eta(kmat_eta_terms.eig_max_ub_M_precon, test_case.model_opts.cond_max);
 
     arma::mat Sigma_mat = hp_sig2_k * K_full_mat;
-    Sigma_mat.diag() += hp_sig2_k * eta * arma::square(precon_scale_vec) + test_case.train_data.sig2_f_val;
+    Sigma_mat.diag() += hp_sig2_k * eta * arma::square(precon_scale_vec) + test_case.train_data.sig2_f_val.sig2();
     const arma::mat Sigma_inv_mat = arma::inv_sympd(Sigma_mat);
     // The reference is the inaccurate side: it inverts Sigma in absolute coordinates while the library
     // factorizes the preconditioned matrix, so the tolerance follows the reference's own conditioning.

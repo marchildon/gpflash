@@ -3,6 +3,134 @@
 Every release of GpFlash and what it changed. Version numbers follow
 [semantic versioning](https://semver.org); before 1.0, a minor release may change the interface.
 
+## 0.8.0 (2026-12-27)
+
+### Added
+
+- **Sums and products of kernels, each on its own inputs:** with `+` and `*`, `ModelOptions::kernel_spec` is a weighted
+  sum of products of the built-in kernels, each on all of the inputs or on some, such as
+  `KernelSpec("matern_5_2", dims=[0, 1]) + KernelSpec("sq_exp") * KernelSpec("periodic", dims=[0])` in Python. The fit
+  searches the weights with the other hyperparameters. It works with gradients in any of the inputs, symmetry models,
+  every posterior query, and the cache. In Python, `GpFlashRegressor` and `GpFlashBoTorchModel` take one
+  too, the latter with the default priors `make_botorch_default_optz_opts(n_dim, kernel_spec)` puts on it.
+  `GpFlashFittedSingleTaskGP` still takes one kernel.
+- **Gradient data in BoTorch:** `GpFlashBoTorchModel`'s `train_Y_grad` and `train_Y_grad_var` make it
+  gradient-enhanced, for all of the gradients or some.
+- **Derivatives at any points, in any inputs:** `TrainingData::idx_train_w_der_vec` and `idx_dim_w_der_vec` list the
+  points and the inputs that have them, also as arguments in Python and of `GpFlashBoTorchModel`, so the data no longer
+  have to be reordered to put those first. Queries and results stay in the data's own order. The counts
+  `n_train_w_der` and `n_der` still work, for the first ones.
+- **Sample paths for more models:** gradient-enhanced models, sums and products of kernels, and the periodic kernel.
+- **The variance of a new measurement:** `include_noise` in `PosteriorOptions`, `JointPosteriorOptions` and
+  `PosteriorSampleOptions`, and in Python's `predict`, `sample_post` and `gpflash.torch`, adds the noise variance to the
+  target function's. Off by default.
+- **Several optimizations of a multistart fit at once:** `OptzOptions::n_ind_optz_at_once`, also a parameter of
+  `GpFlashRegressor`, runs that many on one thread each. Off by default (1), as each further one takes an `n_row` by
+  `n_row` matrix of memory. 24 optimizations on 192 cores took a quarter of the time at 1000 points, with the
+  threads bound, and 8 on 8 cores a quarter at 300 points.
+- **C++: one header, `gpflash/GpFlash.hpp`,** has the whole interface.
+- **[`NOTATION.md`](NOTATION.md)** explains the symbols in the code, with their equations in the GpFlash paper.
+- **Python: `GaussianProcess(kernel_spec="sq_exp")`** picks the kernel without an `OptzOptions`.
+- **Products of the inputs in the mean model:** each column of `ModelOptions::mean_model_power_ndim_nterm_mat` adds a
+  basis function, the product of every input to the power in its row, beside the constant and the powers of
+  `mean_model_degree_vec`. They work with gradients, symmetry models and every query.
+- **More options for each hyperparameter:** priors on the kernel's extras and on the noise of the gradients, an
+  `init_val_vec` for `hp_gamma`, and one `init_val_vec` entry per component of the extras.
+- **A prior in one call:** `HpPrior::log_normal(ln_mean, ln_stddev)`, `gamma(concentration, rate)`,
+  `half_cauchy(scale)` and `normal(mean, stddev)`, also in Python, where `repr` shows the prior.
+- **Mean model weights that are given:** `ModelOptions::hp_beta_fixed_vec` holds the weights at known values instead of
+  solving them.
+
+### Changed
+
+- **Faster sample paths.** Their cosines and sines are taken as whole arrays, and the gradients on several threads:
+  `eval` at 1000 points of a 500-point model is 2.5 times as fast on one thread and 4 times on 8.
+- **Faster gradient-enhanced fits of kernel sums.** A term of one kernel costs only the inputs it reads: the likelihood
+  with its gradient takes 40% less time for ten one-input kernels at 100 points, on one thread.
+- **Cache format 1.4** records these. Files of formats 1.0 to 1.3 load as before.
+- **`ModelOptions::kernel_spec` replaces `ModelOptions::kernel_id`.** It takes a `KernelId`, as before, in Python also a
+  name, or a sum of products. `kernel_spec()` replaces `kernel_id()` on `GpPosterior` and Python's `GaussianProcess`,
+  `PosteriorModelInfo::kernel_spec` replaces `PosteriorModelInfo::kernel_id`, and `peek_kernel_spec` replaces
+  `peek_kernel_id`. A `KernelSpec` of one kernel compares equal to its `KernelId`.
+- **`OptzOptions::use_multistart` is removed:** `n_ind_optz`, now 1 by default, is the number of optimizations, and
+  above 1 the fit is a multistart one. Before, `n_ind_optz` did nothing unless `use_multistart` was set.
+- **`OptzOptions` groups its fields.** Each block of hyperparameters has one `HpBlockOptions`, with the fields
+  `fixed_val_vec`, `lb_vec`, `ub_vec`, `init_val_vec` and `prior`, and `local_optz` has the solver's:
+
+  | Before | Now |
+  |---|---|
+  | `hp_gamma_lb_vec`, `hp_gamma_ub_vec`, `hp_gamma_fixed_vec` | `hp_gamma.lb_vec`, `hp_gamma.ub_vec`, `hp_gamma.fixed_val_vec` |
+  | `hp_kern_extra_lb_vec`, `_ub_vec`, `_init`, `_fixed_vec` | `hp_kern_extra.lb_vec`, `.ub_vec`, `.init_val_vec`, `.fixed_val_vec` |
+  | `hp_sig2_k_lb`, `_ub`, `_init`, `_fixed`, `_prior` | `hp_sig2_k.lb_vec`, `.ub_vec`, `.init_val_vec`, `.fixed_val_vec`, `.prior` |
+  | `hp_sig2_f_val_lb`, `_ub`, `_init`, `_prior` | `hp_sig2_f_val.lb_vec`, `.ub_vec`, `.init_val_vec`, `.prior` |
+  | `hp_sig2_f_grad_lb`, `_ub`, `_init` | `hp_sig2_f_grad.lb_vec`, `.ub_vec`, `.init_val_vec` |
+  | `hp_gamma_prior` | `length_scale_prior`, since it is on `1 / hp_gamma` |
+  | `numerical_optz_algorithm` | `local_optz.algorithm` |
+  | `rel_step_tol`, `rel_obj_tol`, `max_evals` | `local_optz.rel_step_tol`, `.rel_obj_tol`, `.max_evals` |
+
+  Python takes a number or an array for each, and writing to one entry of the array read back raises.
+- **`idx_fixed_vec` says which components of a block to fix,** in place of negative entries in `fixed_val_vec`, which
+  are now refused: `hp_gamma_fixed_vec = {2.0, -1.0}` becomes `hp_gamma.fixed_val_vec = {2.0}` with
+  `hp_gamma.idx_fixed_vec = {0}`. Without `idx_fixed_vec`, `fixed_val_vec` holds the whole block.
+- **One noise field for the values and one for the gradients.** `TrainingData::sig2_f_val` and `sig2_f_grad` each take a
+  known variance, a vector of them, or a request to estimate one:
+
+  | Before | Now |
+  |---|---|
+  | `sig2_f_val = 0.0` or `1e-4` | the same |
+  | `sig2_f_val_vec = sig2_vec` | `sig2_f_val = sig2_vec` |
+  | `sig2_f_val = -1.0` | `sig2_f_val = NoiseSpec::estimated()`, in Python `"estimate"` |
+
+  `sig2_f_grad` and `sig2_f_grad_vec` change alike. A negative variance is refused, in `GaussianProcess` and
+  `GpFlashRegressor` too, whose `sig2_f_val` is now `"estimate"` by default.
+- **`n_der` replaces `n_dim_w_der`,** the number of inputs with derivatives, in `TrainingData`, `CacheInfo` and the Python
+  arguments, and `TrainingData::f_grad_train_nder_ntrainwder_mat` replaces `f_grad_train_ndimwder_ntrainwder_mat`.
+- **`MllResult::hp_sig2_k` is always the signal variance the MLL is at.** Before, it was 0 unless `eval_mll` solved for
+  it, which `hp_sig2_k_from_closed_form` still says.
+- **`eval_mll`'s argument `is_hp_sig2_k_fixed` replaces `hold_hp_sig2_k`,** the name `MllOptzResult` uses.
+- **C++: `training/EvalMll.hpp` has the public `eval_mll`,** and replaces `training/EvalMllDispatch.hpp`.
+- **Python: `GaussianProcess.make_sample_paths` returns the C++ interface's `PosteriorSamplePaths`.** The classes
+  `SamplePaths` and `SamplePathPrediction` are removed, and with them `.sample_paths()`, which `gpflash.torch` no longer
+  needs. The gradient is `d_path_val_d_x_post_npost_ndim_mat`, empty rather than `None` where it was not asked for.
+- **Python: points are rows everywhere.** The C++ interface in Python took them as columns. Its matrices and cubes now
+  have the reverse of C++'s axes, still without a copy, and names that say so, such as:
+
+  | Before | Now |
+  |---|---|
+  | `TrainingData.X_ndim_ntrain_mat`, `(n_dim, n_train)` | `X_ntrain_ndim_mat`, `(n_train, n_dim)` |
+  | `TrainingData.f_grad_train_ndimwder_ntrainwder_mat` | `f_grad_train_ntrainwder_nder_mat` |
+  | `PosteriorResult.d_mean_post_d_x_post_ndim_npost_mat` | `d_mean_post_d_x_post_npost_ndim_mat` |
+  | `eval_joint_post(X_ndim_njoint_ngroup_cube)` | `eval_joint_post(X_ngroup_njoint_ndim_cube)` |
+  | `JointPosteriorResult.cov_shared_joint_nshared_njoint_ngroup_cube` | `cov_joint_shared_ngroup_njoint_nshared_cube` |
+
+  `calc_sample_post_cube` gives `(n_group, n_joint, n_sample)`. The wrong order is refused unless the array is square.
+- **Python: `GpPosterior.condition_on_observations` returns a new posterior,** as in C++, and
+  `condition_on_observations_inplace` changes the posterior itself. Before, the first changed it in place unless
+  `keep_base_posterior` was set.
+- **Python: `print_multistart_report` and `print_cache_info` are removed.** Print `to_multistart_report_string(result)`
+  and `CacheInfo.to_summary_string()`.
+- **`OptzOptions::x_scale_vec` with an `x_spread_method` is refused.** Before, the method was ignored.
+- **Python: `GaussianProcess.kernel_name()`** is new, and `repr` shows the kernel by that name rather than by its
+  `KernelId`.
+- **C++: `KernelId` and `KernelSpec` are in the namespace `gpflash`,** beside `ModelOptions`. `gpflash::kernel::KernelId`
+  still works.
+- **C++: `cache::calc_input_hash` is removed.** `cache::calc_posterior_input_hash` gives the whole hash. The hashes in
+  existing cache files still match.
+- **`HpVal`, `MllHpGrad`, `HpAtBound` and `OptzOptions` have new fields** for the weights, so C++ code that sets their
+  fields by position must be updated.
+- **Custom kernels write their formulas alone.** A radial or an inner-product kernel is a small struct of formulas, its
+  profile, given to `ProfileLoops<KernelRadial, Profile>`, `KernelRadialWithExtras<Profile>` or
+  `KernelInnerProduct<Profile>`, which hold the loops. `kernels/radial/Matern52.hpp` is an example.
+- **Custom kernels have no `_mirrored` form of the `KernelBase::add_hp_..._contribution` methods.** Each takes a
+  `mirror_sign_ptr` instead, null for no mirror. `calc_kmat_column_inplace` is no longer virtual, and
+  `calc_d_kern_diag_val_d_x_post_mat` also serves one query, in place of `calc_d_kern_diag_val_d_x_post_vec`.
+
+### Fixed
+
+- **A fit keeps the best hyperparameters it has found when the solver breaks down numerically,** which is rare. It
+  searches on from them, within `max_evals`, and returns the best point if that does not help. Before, the optimization
+  failed, and with it a fit of one optimization. One that never improves on its start still fails.
+
 ## 0.7.0 (2026-12-23)
 
 ### Added

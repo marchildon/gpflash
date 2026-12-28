@@ -2,13 +2,16 @@
 // start that raises, and the MultistartResult postcondition, which GPFLASH_CHECK compiles out of a release build so
 // this is the only thing that drives its reject paths. Driven with synthetic objectives over a real region, so no
 // case depends on optimizer numerics.
+#include <algorithm>
 #include <armadillo>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <random>
 #include <string>
+#include <vector>
 
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/core/Errors.hpp"                               // the three error types a start may raise
@@ -16,7 +19,7 @@
 #include "gpflash/optimization/multistart/LatinHypercube.hpp"    // calc_latin_hypercube_unit_cube_mat
 #include "gpflash/optimization/multistart/MultistartResult.hpp"  // MultistartResult, check_multistart_result
 #include "gpflash/optimization/multistart/RunMultistart.hpp"     // run_multistart, fill_ind_optz_column_inplace
-#include "gpflash/optimization/search_space/HpOptzLayout.hpp"    // build_hp_optz_layout
+#include "gpflash/optimization/search_space/HpOptzLayout.hpp"    // HpOptzLayout
 #include "gpflash/optimization/search_space/OptzRegion.hpp"      // build_optz_region
 
 using gpflash_test::accepts;
@@ -124,14 +127,13 @@ static bool test_failed_start_policy(const char* name) {
     train_data.sig2_f_val = 1e-3;
 
     gpflash::OptzOptions optz_opts;
-    optz_opts.use_multistart = true;
     optz_opts.n_ind_optz = 3;
     const gpflash::ParallelContext parallel_context;  // serial: this target is built without MPI
     const gpflash::HpOptzLayout hp_optz_layout = gpflash_test::build_hp_optz_layout(
             n_dim, 0, gpflash::NoiseRequest::Fixed, /*is_hp_sig2_k_fixed=*/false, "test");
     const double f_val_train_residual_var = arma::var(train_data.f_val_train_vec);  // the constant mean model's
     const arma::vec x_center_vec = arma::zeros<arma::vec>(train_data.X_ndim_ntrain_mat.n_rows);
-    const gpflash::OptzRegion optz_region = gpflash::detail::build_optz_region(
+    const gpflash::OptzRegion optz_region = gpflash_test::build_optz_region(
             train_data,
             x_center_vec,
             f_val_train_residual_var,
@@ -177,7 +179,7 @@ static bool test_failed_start_policy(const char* name) {
     int n_mll_grad_eval = 0;
     try {
         const gpflash::MultistartResult multistart_result = gpflash::detail::run_multistart(
-                optz_region, hp_optz_layout, failing_after_value_only_objective, optz_opts, parallel_context, "test");
+                optz_region, hp_optz_layout, {failing_after_value_only_objective}, optz_opts, parallel_context, "test");
         numerical_recorded = multistart_result.calc_n_failed_start() == 1
                 && multistart_result.stop_reason(0) == gpflash::OptzStopReason::Failed
                 && multistart_result.idx_best() != 0;
@@ -199,7 +201,7 @@ static bool test_failed_start_policy(const char* name) {
         gpflash::detail::run_multistart(
                 optz_region,
                 hp_optz_layout,
-                make_objective([] { return gpflash::ErrorNotImplemented("seeded"); }),
+                {make_objective([] { return gpflash::ErrorNotImplemented("seeded"); })},
                 optz_opts,
                 parallel_context,
                 "test");
@@ -212,7 +214,7 @@ static bool test_failed_start_policy(const char* name) {
         gpflash::detail::run_multistart(
                 optz_region,
                 hp_optz_layout,
-                make_objective([] { return gpflash::ErrorInvalidInput("seeded"); }),
+                {make_objective([] { return gpflash::ErrorInvalidInput("seeded"); })},
                 optz_opts,
                 parallel_context,
                 "test");
@@ -227,7 +229,7 @@ static bool test_failed_start_policy(const char* name) {
         gpflash::detail::run_multistart(
                 optz_region,
                 hp_optz_layout,
-                [](const arma::vec&, arma::vec*) -> double { throw gpflash::ErrorNumericalFailure("every start"); },
+                {[](const arma::vec&, arma::vec*) -> double { throw gpflash::ErrorNumericalFailure("every start"); }},
                 optz_opts,
                 parallel_context,
                 "test");
@@ -255,6 +257,119 @@ static bool test_failed_start_policy(const char* name) {
             numerical_recorded && failed_start_counts_agree && not_implemented_propagated && invalid_input_propagated
                     && all_failed_raised,
             detail);
+}
+
+// Several optimizations at once: the record of one after another bit for bit, one thread per objective and one
+// optimization per objective at a time, and the same error whichever optimization ends first.
+static bool test_ind_optz_at_once(const char* name) {
+    const int n_dim = 3;
+    const int n_train = 12;
+    const int n_at_once = 4;
+    std::mt19937_64 rng(23);
+    gpflash::TrainingData train_data;
+    train_data.X_ndim_ntrain_mat = draw_uniform_mat(rng, n_dim, n_train);
+    train_data.f_val_train_vec = draw_uniform_vec(rng, n_train);
+    train_data.sig2_f_val = 1e-3;
+
+    gpflash::OptzOptions optz_opts;
+    optz_opts.n_ind_optz = 11;
+    optz_opts.n_ind_optz_at_once = n_at_once;
+    const gpflash::ParallelContext parallel_context;
+    const gpflash::HpOptzLayout hp_optz_layout = gpflash_test::build_hp_optz_layout(
+            n_dim, 0, gpflash::NoiseRequest::Fixed, /*is_hp_sig2_k_fixed=*/false, "test");
+    const gpflash::OptzRegion optz_region = gpflash_test::build_optz_region(
+            train_data,
+            arma::zeros<arma::vec>(n_dim),
+            arma::var(train_data.f_val_train_vec),
+            optz_opts,
+            gpflash::OptzSeeding(),
+            hp_optz_layout,
+            "test");
+
+    // Unequally curved, and failing where the first component starts high, so some optimizations fail and the others
+    // take different paths.
+    const auto calc_quadratic = [](const arma::vec& ln_hp_vec, arma::vec* grad_vec_out) -> double {
+        const arma::vec offset_vec = ln_hp_vec - 0.3;
+        const arma::vec curvature_vec = arma::regspace<arma::vec>(1.0, static_cast<double>(ln_hp_vec.n_elem));
+        if (ln_hp_vec(0) > 4.0) throw gpflash::ErrorNumericalFailure("seeded " + std::to_string(ln_hp_vec(0)));
+        if (grad_vec_out) *grad_vec_out = 2.0 * (curvature_vec % offset_vec);
+        return arma::dot(curvature_vec, arma::square(offset_vec));
+    };
+    std::atomic<bool> has_overlap{false};
+    std::atomic<int> n_thread_seen{1};
+    std::vector<std::atomic<int>> n_inside_vec(n_at_once);
+    std::vector<gpflash::detail::ObjectiveFun> objective_fun_vec;
+    for (int i_objective = 0; i_objective < n_at_once; ++i_objective) {
+        n_inside_vec[i_objective] = 0;
+        objective_fun_vec.push_back([&, i_objective](const arma::vec& ln_hp_vec, arma::vec* grad_vec_out) -> double {
+            if (++n_inside_vec[i_objective] != 1) has_overlap = true;
+#if defined(_OPENMP)
+            if (omp_get_num_threads() > 1) n_thread_seen = omp_get_num_threads();
+            if (omp_get_max_threads() != 1) has_overlap = true;
+#endif
+            struct Leave {
+                std::atomic<int>& n_inside;
+                ~Leave() { --n_inside; }
+            } leave{n_inside_vec[i_objective]};
+            return calc_quadratic(ln_hp_vec, grad_vec_out);
+        });
+    }
+
+    const gpflash::MultistartResult one_by_one = gpflash::detail::run_multistart(
+            optz_region, hp_optz_layout, {calc_quadratic}, optz_opts, parallel_context, "test");
+    const gpflash::MultistartResult at_once = gpflash::detail::run_multistart(
+            optz_region, hp_optz_layout, objective_fun_vec, optz_opts, parallel_context, "test");
+    const int n_failed = one_by_one.calc_n_failed_start();
+    // Failed starts are at +inf in both, which approx_equal's difference cannot compare.
+    const bool same_record = arma::all(arma::vectorise(one_by_one.ln_hp_mat == at_once.ln_hp_mat))
+            && arma::all(arma::vectorise(one_by_one.ln_hp_init_mat == at_once.ln_hp_init_mat))
+            && arma::all(arma::vectorise(one_by_one.start_field_mat == at_once.start_field_mat));
+
+    // A defect at two of the starts: the first one's is thrown, with its type.
+    std::string defect_message;
+    try {
+        std::vector<gpflash::detail::ObjectiveFun> defective_fun_vec(
+                n_at_once, [&](const arma::vec& ln_hp_vec, arma::vec* grad_vec_out) -> double {
+                    for (const arma::uword i_start : {2u, 5u})
+                        if (arma::approx_equal(ln_hp_vec, one_by_one.ln_hp_init_mat.col(i_start), "absdiff", 0.0))
+                            throw gpflash::ErrorNotImplemented("start " + std::to_string(i_start));
+                    return calc_quadratic(ln_hp_vec, grad_vec_out);
+                });
+        gpflash::detail::run_multistart(
+                optz_region, hp_optz_layout, defective_fun_vec, optz_opts, parallel_context, "test");
+    } catch (const gpflash::ErrorNotImplemented& caught) {
+        defect_message = caught.what();
+    } catch (...) {
+    }
+    const bool defect_ok = defect_message == "start 2";
+
+    // How many run at once: at most as asked, as there are, and as the threads allow.
+    bool count_ok = gpflash::detail::calc_n_ind_optz_at_once(gpflash::OptzOptions(), parallel_context) == 1;
+#if defined(_OPENMP)
+    const int n_thread = omp_get_max_threads();
+    count_ok = count_ok
+            && gpflash::detail::calc_n_ind_optz_at_once(optz_opts, parallel_context) == std::min(n_at_once, n_thread);
+    gpflash::OptzOptions many_opts = optz_opts;
+    many_opts.n_ind_optz_at_once = 1000;
+    count_ok = count_ok
+            && gpflash::detail::calc_n_ind_optz_at_once(many_opts, parallel_context)
+                    == std::min(many_opts.n_ind_optz, n_thread);
+    // The count set for the optimizations' threads does not reach the caller's.
+    count_ok = count_ok && n_thread_seen <= n_at_once;
+#endif
+
+    char detail[kDetailLen];
+    std::snprintf(
+            detail,
+            sizeof(detail),
+            "same_record=%d n_failed=%d overlap=%d defect=%d count=%d n_thread=%d",
+            static_cast<int>(same_record),
+            n_failed,
+            static_cast<int>(has_overlap.load()),
+            static_cast<int>(defect_ok),
+            static_cast<int>(count_ok),
+            n_thread_seen.load());
+    return report(name, same_record && n_failed > 0 && n_failed < 11 && !has_overlap && defect_ok && count_ok, detail);
 }
 
 // The record's postcondition, over a record built the way run_multistart fills it.
@@ -366,6 +481,7 @@ int main() {
     ok &= test_latin_hypercube("latin_hypercube");
     ok &= test_bounded_index("bounded_index");
     ok &= test_failed_start_policy("failed_start_policy");
+    ok &= test_ind_optz_at_once("ind_optz_at_once");
     ok &= test_multistart_result_checks("multistart_result_checks");
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
 

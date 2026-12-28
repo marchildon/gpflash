@@ -1,7 +1,7 @@
-// What each kernel computes for itself: its values against its own unfactorized forms, and its analytic
-// derivatives against central finite differences.
+// What each kernel computes for itself: its values against their closed forms, and its analytic derivatives
+// against central finite differences.
 //
-//   1) factorization                     kern_val and kern_common_rdot match the unfactorized forms
+//   1) closed_form                       kern_val matches the closed form in GpFlashKernelReference.hpp
 //   2) coincident_points                 duplicate points give kern_val = 1 and no NaN, and a negative polarized
 //                                        distance clamps to zero
 //   3) kern_common_rdot_is_derivative    the shared factor is 2 d(kern_val)/d(rdot_sq_norm)
@@ -14,15 +14,12 @@
 #include <cstdio>
 #include <vector>
 
+#include "GpFlashKernelReference.hpp"
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/assembly/KernelMatrix.hpp"
 #include "gpflash/kernels/HpGradInputs.hpp"
 #include "gpflash/kernels/KernelDispatch.hpp"  // kernel_by_id
 #include "gpflash/kernels/radial/KernelRadial.hpp"
-#include "gpflash/kernels/radial/Matern32.hpp"
-#include "gpflash/kernels/radial/Matern52.hpp"
-#include "gpflash/kernels/radial/RatQuad.hpp"
-#include "gpflash/kernels/radial/SqExp.hpp"
 
 using gpflash_test::kDetailLen;
 using gpflash_test::kFdScaleFloor;
@@ -36,48 +33,26 @@ using gpflash_test::report;
 
 namespace {
 
-// Asserts the factorized value loop agrees with the kernel's own unfactorized forms.
-//
-// Every other reference in the package calls the factorized path, so an error in it would agree with itself
-// everywhere. Each kernel states its unfactorized definition beside itself, as a test-only static rather than an
-// interface method, which is why these arrive as function pointers. No per-kernel math lives here.
-using KernValRefFn = double (*)(double, const double*);
-
-bool test_factorization(
-        const gpflash::kernel::KernelBase& kern_fun,
-        const KernValRefFn calc_kern_val_ref,
-        const KernValRefFn calc_kern_common_rdot_ref,
-        const char* name,
-        const double hp_kern_extra_val) {
+// Asserts the kernel's value loop agrees with its closed form. The derivative factor is differenced from that loop
+// below.
+bool test_closed_form(const gpflash::kernel::KernelBase& kern_fun, const char* name, const double hp_kern_extra_val) {
     const double* hp_kern_extra_ptr = (kern_fun.n_hp_kern_extra(1) > 0) ? &hp_kern_extra_val : nullptr;
     // Separations spanning the range assembly produces, including exactly zero.
     const std::vector<double> rdot_norm_vec = {0.0, 1.0e-4, 0.22, 0.71, 1.0, 1.92, 3.46, 7.75};
 
-    double worst_kern_val = 0.0, worst_kern_common_rdot = 0.0;
+    double worst = 0.0;
     for (const double rdot_norm : rdot_norm_vec) {
         const double rdot_sq_norm = rdot_norm * rdot_norm;
-        double kern_val = 0.0, kern_common_rdot = 0.0;
-        kern_val = rdot_sq_norm;
-        kern_fun.calc_kern_val_and_common_rdot_inplace(&kern_val, 1, hp_kern_extra_ptr, &kern_common_rdot);
-        const double kern_val_ref = calc_kern_val_ref(rdot_sq_norm, hp_kern_extra_ptr);
-        const double kern_common_rdot_ref = calc_kern_common_rdot_ref(rdot_sq_norm, hp_kern_extra_ptr);
-
-        worst_kern_val = std::max(
-                worst_kern_val, std::fabs(kern_val - kern_val_ref) / std::max(std::fabs(kern_val_ref), kFdScaleFloor));
-        worst_kern_common_rdot = std::max(
-                worst_kern_common_rdot,
-                std::fabs(kern_common_rdot - kern_common_rdot_ref)
-                        / std::max(std::fabs(kern_common_rdot_ref), kFdScaleFloor));
+        double kern_val = rdot_sq_norm, kern_common_rdot_unused = 0.0;
+        kern_fun.calc_kern_val_and_common_rdot_inplace(&kern_val, 1, hp_kern_extra_ptr, &kern_common_rdot_unused);
+        const double kern_val_ref =
+                gpflash_test::calc_kern_val_ref(kern_fun.kernel_id(), rdot_sq_norm, hp_kern_extra_ptr);
+        worst = std::max(worst, std::fabs(kern_val - kern_val_ref) / std::max(std::fabs(kern_val_ref), kFdScaleFloor));
     }
     char detail[kDetailLen];
-    std::snprintf(
-            detail,
-            sizeof(detail),
-            "worst rel: kern_val %.2e  kern_common_rdot %.2e",
-            worst_kern_val,
-            worst_kern_common_rdot);
+    std::snprintf(detail, sizeof(detail), "worst rel %.2e", worst);
 
-    return report(name, worst_kern_val < kTolExact && worst_kern_common_rdot < kTolExact, detail);
+    return report(name, worst < kTolExact, detail);
 }
 
 // Asserts duplicate training points give k = 1 with no NaN anywhere in K, and that a polarized distance just
@@ -166,8 +141,8 @@ bool test_kern_common_rdot_is_derivative(
             return report(name, false, "kern_val or kern_common_rdot at zero distance is not the expected value");
     }
 
-    // Away from zero, differenced in rdot_sq_norm directly. Each sample is far enough from 0 that fd_step is
-    // small against it, which the central form needs.
+    // Away from zero, differenced in rdot_sq_norm directly, by a step relative to it: at a small hp_rho the value is so
+    // flat at the larger distances that a fixed step would leave only rounding.
     const double rdot_sq_norm_list[] = {0.05, 0.5, 1.0, 3.7, 12.0};
     double worst = 0.0;
     for (const double rdot_sq_norm : rdot_sq_norm_list) {
@@ -175,7 +150,7 @@ bool test_kern_common_rdot_is_derivative(
         kern_val = rdot_sq_norm;
         kern_fun.calc_kern_val_and_common_rdot_inplace(&kern_val, 1, hp_kern_extra_ptr, &kern_common_rdot_analytic);
 
-        const double fd_step = kFdStepKern;
+        const double fd_step = 2e-5 * rdot_sq_norm;
         double kern_val_plus = 0.0, kern_val_minus = 0.0, kern_common_rdot_unused = 0.0;
         kern_val_plus = rdot_sq_norm + fd_step;
         kern_fun.calc_kern_val_and_common_rdot_inplace(&kern_val_plus, 1, hp_kern_extra_ptr, &kern_common_rdot_unused);
@@ -250,6 +225,7 @@ bool test_hp_gamma_grad_vs_fd(
                 i_col + 1,
                 i_col + 1 + n_below,
                 A_vec.data(),
+                /*mirror_sign_ptr=*/nullptr,
                 d_sum_d_hp_gamma_vec.memptr(),
                 nullptr);
     }
@@ -314,7 +290,13 @@ bool test_rat_quad_shape_grad_vs_fd(const char* name, const double hp_rho, const
             A_vec[i_below] = kern_common_rdot;  // A_ij with Psi_ij set to 1
         }
         rat_quad.add_hp_kern_extra_grad_contribution(
-                hp_grad_inputs, i_col, i_col + 1, i_col + 1 + n_below, A_vec.data(), &grad_analytic);
+                hp_grad_inputs,
+                i_col,
+                i_col + 1,
+                i_col + 1 + n_below,
+                A_vec.data(),
+                /*mirror_sign_ptr=*/nullptr,
+                &grad_analytic);
     }
 
     const double grad_fd = (kern_sum(hp_rho + fd_step) - kern_sum(hp_rho - fd_step)) / (2.0 * fd_step);
@@ -329,35 +311,16 @@ bool test_rat_quad_shape_grad_vs_fd(const char* name, const double hp_rho, const
 int main() {
     std::printf("== GpFlash kernel values and derivatives ==\n");
     bool ok = true;
-    ok &= test_factorization(
-            gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::SqExp),
-            &gpflash::kernel::SqExp::calc_kern_val_unfactored,
-            &gpflash::kernel::SqExp::calc_kern_common_rdot_unfactored,
-            "factorization/SqExp",
-            0.0);
-    ok &= test_factorization(
-            gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::Matern52),
-            &gpflash::kernel::Matern52::calc_kern_val_unfactored,
-            &gpflash::kernel::Matern52::calc_kern_common_rdot_unfactored,
-            "factorization/Matern52",
-            0.0);
-    ok &= test_factorization(
-            gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::Matern32),
-            &gpflash::kernel::Matern32::calc_kern_val_unfactored,
-            &gpflash::kernel::Matern32::calc_kern_common_rdot_unfactored,
-            "factorization/Matern32",
-            0.0);
-    ok &= test_factorization(
+    ok &= test_closed_form(gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::SqExp), "closed_form/SqExp", 0.0);
+    ok &= test_closed_form(
+            gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::Matern52), "closed_form/Matern52", 0.0);
+    ok &= test_closed_form(
+            gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::Matern32), "closed_form/Matern32", 0.0);
+    ok &= test_closed_form(
+            gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::RatQuad), "closed_form/RatQuad", kRatQuadHpRho);
+    ok &= test_closed_form(
             gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::RatQuad),
-            &gpflash::kernel::RatQuad::calc_kern_val_unfactored,
-            &gpflash::kernel::RatQuad::calc_kern_common_rdot_unfactored,
-            "factorization/RatQuad",
-            kRatQuadHpRho);
-    ok &= test_factorization(
-            gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::RatQuad),
-            &gpflash::kernel::RatQuad::calc_kern_val_unfactored,
-            &gpflash::kernel::RatQuad::calc_kern_common_rdot_unfactored,
-            "factorization/RatQuad_near_zero",
+            "closed_form/RatQuad_near_zero",
             kRatQuadHpRhoNearZero);
     ok &= test_coincident_points(
             gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::Matern52), "coincident_points/Matern52", 0.0);
@@ -391,6 +354,11 @@ int main() {
             gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::RatQuad),
             "kern_common_rdot_is_derivative/RatQuad",
             kRatQuadHpRho,
+            -1.0);
+    ok &= test_kern_common_rdot_is_derivative(
+            gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::RatQuad),
+            "kern_common_rdot_is_derivative/RatQuad_near_zero",
+            kRatQuadHpRhoNearZero,
             -1.0);
     // Periodic's value is exp(-0.5 rdot_sq_norm) on its features; its amplitudes enter through the feature map.
     ok &= test_kern_common_rdot_is_derivative(

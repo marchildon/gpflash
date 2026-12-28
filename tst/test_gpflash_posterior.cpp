@@ -205,7 +205,7 @@ static PostCase make_post_case(
 
     // The reference reads cond_max back off the struct so it cannot drift.
     test_case.model_opts.cond_max = cond_max;
-    test_case.model_opts.kernel_id = kern_fun.kernel_id();
+    test_case.model_opts.kernel_spec = kern_fun.kernel_id();
     test_case.model_opts.has_mean_model_constant = mean_model_kind != MeanModelKind::Zero;
     // Degrees cycling from MEAN_MODEL_DEGREE_MAX down to 0 over the dimensions: every degree is present, and n_basis
     // stays below the smallest n_train at n_dim = 10.
@@ -441,7 +441,8 @@ static double calc_batch_vs_single_grad_err(
 // solve: a narrower block may take another BLAS path. Measured up to 4e-13 at n_train = 400.
 static double calc_blocks_vs_batch_err(const PostCase& test_case) {
     constexpr arma::uword kBlockQueries = 5;  // the 12 queries as 5, 5 and 2
-    const gpflash::kernel::KernelBase& kern_fun = gpflash::kernel::kernel_by_id(test_case.model_opts.kernel_id);
+    const gpflash::kernel::KernelBase& kern_fun =
+            gpflash::kernel::kernel_by_id(test_case.model_opts.kernel_spec.kernel_id());
     const gpflash::cache::PosteriorContents post_contents = gpflash::detail::build_posterior_precompute(
             kern_fun, test_case.train_data, test_case.hp_val_struct, test_case.model_opts);
     const gpflash::PosteriorResult whole_result = gpflash::detail::eval_precompute_batch(
@@ -465,7 +466,7 @@ static double calc_blocks_vs_batch_err(const PostCase& test_case) {
 // The largest variance over the training points, as a fraction of the noise variance. A training point is where
 // k(x', x') and sigma_k^2 ||L^-1 k_*||^2 come closest, so it is where the result is most constrained.
 static double calc_worst_train_point_var_ratio(const PostCase& test_case, const gpflash::GpPosterior& gp) {
-    const double noise_var = test_case.train_data.sig2_f_val;
+    const double noise_var = test_case.train_data.sig2_f_val.sig2();
     if (!(noise_var > 0.0)) return arma::datum::inf;  // every PostCase is a noisy fit, which the ratio below needs
 
     double worst_ratio = 0.0;
@@ -563,7 +564,7 @@ static bool test_far_query_is_prior(const char* name) {
           gpflash::kernel::KernelId::RatQuad}) {
         const gpflash::kernel::KernelBase& kern_fun = gpflash::kernel::kernel_by_id(kernel_id);
         gpflash::ModelOptions model_opts;
-        model_opts.kernel_id = kernel_id;
+        model_opts.kernel_spec = kernel_id;
         hp_val_struct.hp_kern_extra_vec = arma::vec(kern_fun.n_hp_kern_extra(n_dim)).fill(2.0);
         const gpflash::GpPosterior gp_posterior = gpflash::make_posterior(train_data, hp_val_struct, model_opts);
 

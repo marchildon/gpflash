@@ -11,15 +11,12 @@
  * This family runs no feature map: Y is X, n_feature is n_dim, Ydot is hp_gamma .* X. It inherits KernelBase's
  * feature-point defaults, which is why only X appears below.
  *
- * A derived kernel writes its value loops, its varying diagonal, and its identity:
+ * A kernel writes its formulas alone, entry by entry, as a profile, and a class with kernel_name and kernel_id;
+ * Quadratic.hpp is an example. With g = xdot_inner_prod, the profile has
  *
- *     is_kern_diag_unity                                             returns false: k(x, x) varies with the point
- *     calc_kern_val_inplace, calc_kern_val_and_common_rdot_inplace   k and c^(rdot) over a run
- *     calc_kern_diag_val, calc_kern_diag_val_vec                     k(x, x) at each point
- *     kernel_name, kernel_id
- *
- * The per-pair gradient factor c^(rdot) is dk/d(xdot_inner_prod), which the family reads back from the value-and-rdot
- * loop wherever it needs that derivative, so the derivative has one source.
+ *     Profile(hp_kern_extra_ptr)    reads the extras, if any, which the formulas may use
+ *     calc_k(g)                     k
+ *     calc_common_rdot(g)           c^(rdot) = dk/dg
  *
  * These are a subset of the non-stationary kernels: one that also needs the two self-norms, not their inner
  * product alone, needs a family of its own.
@@ -29,7 +26,7 @@
 #include <armadillo>  // arma::mat, arma::vec
 #include <cstddef>    // std::ptrdiff_t
 
-#include "gpflash/core/Platform.hpp"         // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD_REDUCTION
+#include "gpflash/core/Platform.hpp"         // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD(_REDUCTION), GPFLASH_SIMD_CLONES
 #include "gpflash/inputs/HpVal.hpp"          // calc_hp_kern_extra_ptr
 #include "gpflash/kernels/HpGradInputs.hpp"  // HpGradInputs
 #include "gpflash/kernels/KernelBase.hpp"    // KernelBase
@@ -37,9 +34,17 @@
 namespace gpflash {
 namespace kernel {
 
+// Added to xdot_inner_prod by an inhomogeneous kernel, k = (xdot_inner_prod + XDOT_INNER_PROD_OFFSET)^p. Fixed,
+// not fitted: (g + c)^p = c^p (g/c + 1)^p, which hp_sig2_k and hp_gamma absorb, so 1 loses no generality.
+constexpr double XDOT_INNER_PROD_OFFSET = 1.0;
+
+template <class Profile>
 class KernelInnerProduct : public KernelBase {
    public:
-    // ── The scalar every inner-product kernel reads ───────────────────────────
+    // k(x, x) = k(||xdot_vec||^2) varies with the point.
+    bool is_kern_diag_unity() const final { return false; }
+
+    // ── The kernel values ─────────────────────────────────────────────────────
     // A no-op: the kernel's input is the inner product itself.
     void calc_kern_input_inplace(
             double* /*kern_input_ptr*/,
@@ -47,20 +52,29 @@ class KernelInnerProduct : public KernelBase {
             const double* /*sq_norm_ptr*/,
             const double /*sq_norm_shared*/) const final {}
 
-    // One column of K: the inner products this kernel reads directly, then its value loop. The norm arguments a
-    // stationary kernel needs are unused.
-    void calc_kmat_column_inplace(
-            double* ydot_inner_prod_col_ptr,
-            const int n_below,
-            const double /*sq_norm_col*/,
-            const double* /*sq_norm_below_ptr*/,
+    void calc_kern_val_inplace(
+            double* xdot_inner_prod_ptr, const std::ptrdiff_t n_elem, const double* hp_kern_extra_ptr) const final {
+        fill_val_and_common_rdot</*kWithRdot=*/false>(xdot_inner_prod_ptr, n_elem, hp_kern_extra_ptr, nullptr);
+    }
+
+    void calc_kern_val_and_common_rdot_inplace(
+            double* xdot_inner_prod_ptr,
+            const std::ptrdiff_t n_elem,
             const double* hp_kern_extra_ptr,
-            double* kern_common_rdot_col_ptr_out) const final {
-        if (kern_common_rdot_col_ptr_out)
-            calc_kern_val_and_common_rdot_inplace(
-                    ydot_inner_prod_col_ptr, n_below, hp_kern_extra_ptr, kern_common_rdot_col_ptr_out);
-        else
-            calc_kern_val_inplace(ydot_inner_prod_col_ptr, n_below, hp_kern_extra_ptr);
+            double* kern_common_rdot_ptr_out) const final {
+        fill_val_and_common_rdot</*kWithRdot=*/true>(
+                xdot_inner_prod_ptr, n_elem, hp_kern_extra_ptr, kern_common_rdot_ptr_out);
+    }
+
+    double calc_kern_diag_val(const double xdot_sq_norm, const double* hp_kern_extra_ptr) const final {
+        return Profile(hp_kern_extra_ptr).calc_k(xdot_sq_norm);
+    }
+
+    arma::vec calc_kern_diag_val_vec(const arma::vec& xdot_sq_norm_vec, const double* hp_kern_extra_ptr) const final {
+        arma::vec kern_diag_val_vec = xdot_sq_norm_vec;
+        calc_kern_val_inplace(
+                kern_diag_val_vec.memptr(), static_cast<std::ptrdiff_t>(kern_diag_val_vec.n_elem), hp_kern_extra_ptr);
+        return kern_diag_val_vec;
     }
 
     // ── The MLL gradient ──────────────────────────────────────────────────────
@@ -76,8 +90,10 @@ class KernelInnerProduct : public KernelBase {
             const int idx_b_begin,
             const int idx_b_end,
             const double* GPFLASH_RESTRICT A_ptr,
+            const double* mirror_sign_ptr,
             double* GPFLASH_RESTRICT d_mll_d_hp_gamma_ptr,
             double* GPFLASH_RESTRICT d_mll_d_hp_kern_extra_ptr) const final {
+        if (mirror_sign_ptr) throw_not_symmetrizable("add_hp_grad_contribution");
         const int n_dim = static_cast<int>(hp_grad_inputs.X_ntrain_ndim_mat.n_cols);
         const int n_pair = idx_b_end - idx_b_begin;
 
@@ -95,7 +111,7 @@ class KernelInnerProduct : public KernelBase {
         // KernelBase default throws for a kernel that declares extras without defining it.
         if (d_mll_d_hp_kern_extra_ptr)
             add_hp_kern_extra_grad_contribution(
-                    hp_grad_inputs, idx_a, idx_b_begin, idx_b_end, A_ptr, d_mll_d_hp_kern_extra_ptr);
+                    hp_grad_inputs, idx_a, idx_b_begin, idx_b_end, A_ptr, mirror_sign_ptr, d_mll_d_hp_kern_extra_ptr);
     }
 
     // d(K_ii)/d(hp_gamma_l) = dk/d(xdot_inner_prod) 2 hp_gamma_l x_il^2, (n_train, n_dim), with dk/d(xdot_inner_prod)
@@ -118,18 +134,7 @@ class KernelInnerProduct : public KernelBase {
 
     // ── The prior variance term of the posterior variance gradient ────────────
     // d(k(x', x'))/d(x'_l) = dk/d(xdot_inner_prod) 2 hp_gamma_l xdot'_l, needed because k(x', x') moves with the
-    // query point, unlike a stationary kernel's constant diagonal.
-    arma::vec calc_d_kern_diag_val_d_x_post_vec(
-            const arma::vec& xdot_post_vec,
-            const arma::vec& hp_gamma_vec,
-            const double* hp_kern_extra_ptr) const final {
-        const double g_post = arma::dot(xdot_post_vec, xdot_post_vec);
-        const double d_kern_val_d_inner_prod = calc_d_kern_val_d_inner_prod_scalar(g_post, hp_kern_extra_ptr);
-
-        return (2.0 * d_kern_val_d_inner_prod) * (hp_gamma_vec % xdot_post_vec);
-    }
-
-    // The same for a batch of query points, (n_dim, n_post).
+    // query point, unlike a stationary kernel's constant diagonal. (n_dim, n_post).
     arma::mat calc_d_kern_diag_val_d_x_post_mat(
             const arma::mat& Xdot_ndim_npost_mat,
             const arma::vec& hp_gamma_vec,
@@ -160,31 +165,30 @@ class KernelInnerProduct : public KernelBase {
    protected:
     KernelInnerProduct() = default;
 
-    // Added to xdot_inner_prod by an inhomogeneous kernel, k = (xdot_inner_prod + XDOT_INNER_PROD_OFFSET)^p. Fixed,
-    // not fitted: (g + c)^p = c^p (g/c + 1)^p, which hp_sig2_k and hp_gamma absorb, so 1 loses no generality.
-    static constexpr double XDOT_INNER_PROD_OFFSET = 1.0;
-
-    // dk/d(xdot_inner_prod) over a run, read from the value-and-rdot loop's c^(rdot) output so the derivative has
-    // one source. The value the loop also writes is scratch here.
-    arma::vec calc_d_kern_val_d_inner_prod_vec(const arma::vec& g_vec, const double* hp_kern_extra_ptr) const {
-        arma::vec kern_val_scratch_vec = g_vec;
-        arma::vec d_kern_val_d_inner_prod_vec(g_vec.n_elem, arma::fill::none);
-        calc_kern_val_and_common_rdot_inplace(
-                kern_val_scratch_vec.memptr(),
-                static_cast<std::ptrdiff_t>(g_vec.n_elem),
-                hp_kern_extra_ptr,
-                d_kern_val_d_inner_prod_vec.memptr());
-
-        return d_kern_val_d_inner_prod_vec;
+   private:
+    // xdot_inner_prod_ptr memory: IN: xdot_inner_prod, OUT: kernel values
+    template <bool kWithRdot>
+    GPFLASH_SIMD_CLONES static void fill_val_and_common_rdot(
+            double* GPFLASH_RESTRICT xdot_inner_prod_ptr,
+            const std::ptrdiff_t n_elem,
+            const double* hp_kern_extra_ptr,
+            double* GPFLASH_RESTRICT kern_common_rdot_ptr_out) {
+        const Profile profile(hp_kern_extra_ptr);
+        GPFLASH_OMP_SIMD
+        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) {
+            const double xdot_inner_prod = xdot_inner_prod_ptr[i_elem];
+            xdot_inner_prod_ptr[i_elem] = profile.calc_k(xdot_inner_prod);
+            if (kWithRdot) kern_common_rdot_ptr_out[i_elem] = profile.calc_common_rdot(xdot_inner_prod);
+        }
     }
 
-    // The single-point counterpart, for the one-query prior variance gradient.
-    double calc_d_kern_val_d_inner_prod_scalar(const double g, const double* hp_kern_extra_ptr) const {
-        double kern_val_scratch = g;
-        double d_kern_val_d_inner_prod = 0.0;
-        calc_kern_val_and_common_rdot_inplace(&kern_val_scratch, 1, hp_kern_extra_ptr, &d_kern_val_d_inner_prod);
-
-        return d_kern_val_d_inner_prod;
+    // dk/d(xdot_inner_prod) at each entry of g_vec.
+    static arma::vec calc_d_kern_val_d_inner_prod_vec(const arma::vec& g_vec, const double* hp_kern_extra_ptr) {
+        const Profile profile(hp_kern_extra_ptr);
+        arma::vec d_kern_val_d_inner_prod_vec(g_vec.n_elem, arma::fill::none);
+        for (arma::uword i_elem = 0; i_elem < g_vec.n_elem; ++i_elem)
+            d_kern_val_d_inner_prod_vec(i_elem) = profile.calc_common_rdot(g_vec(i_elem));
+        return d_kern_val_d_inner_prod_vec;
     }
 };
 

@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <random>
 
+#include "GpFlashKernelReference.hpp"
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/posterior_build/PosteriorBuild.hpp"  // make_posterior
 #include "gpflash/posterior_eval/GpPosterior.hpp"      // GpPosterior
@@ -58,7 +59,7 @@ gpflash::HpVal make_hp_val() {
 
 gpflash::ModelOptions make_model_opts(const KernelId kernel_id, const bool has_mean_model) {
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = kernel_id;
+    model_opts.kernel_spec = kernel_id;
     model_opts.cond_max = kCondMaxLeaveOneOut;
     model_opts.has_mean_model_constant = has_mean_model;
     if (has_mean_model) model_opts.mean_model_degree_vec = {1};
@@ -207,23 +208,16 @@ bool test_prior_vs_kernel(const char* name) {
     std::mt19937_64 rng(52);
     arma::mat X_ndim_npost_mat(kNdim, 4);
     for (double& x_val : X_ndim_npost_mat) x_val = draw_normal(rng);
-    // sigma_k^2 exp(-||hp_gamma .* (x - y)||^2 / 2), and with an odd mirror in the first dimension, less its value at
-    // the mirrored first point.
+    // sigma_k^2 k(x, y), and with an odd mirror in the first dimension, sigma_k^2 (k(x, y) - k(x, y_mirror)).
     const auto calc_cov_ref_mat = [&](const double parity_sign) {
-        arma::mat cov_ref_mat(X_ndim_npost_mat.n_cols, X_ndim_npost_mat.n_cols);
-        for (arma::uword i_a = 0; i_a < cov_ref_mat.n_rows; ++i_a)
-            for (arma::uword i_b = 0; i_b < cov_ref_mat.n_cols; ++i_b) {
-                const arma::vec x_a_vec = X_ndim_npost_mat.col(i_a), x_b_vec = X_ndim_npost_mat.col(i_b);
-                arma::vec x_a_mirror_vec = x_a_vec;
-                x_a_mirror_vec(0) *= -1.0;
-                const double kern_val =
-                        std::exp(-0.5 * arma::accu(arma::square(hp_val_struct.hp_gamma_vec % (x_a_vec - x_b_vec))));
-                const double kern_mirror_val = std::exp(
-                        -0.5 * arma::accu(arma::square(hp_val_struct.hp_gamma_vec % (x_a_mirror_vec - x_b_vec))));
-                cov_ref_mat(i_a, i_b) = hp_val_struct.hp_sig2_k
-                        * (kern_val + (parity_sign == 0.0 ? 0.0 : parity_sign * kern_mirror_val));
-            }
-        return cov_ref_mat;
+        arma::mat X_mirror_ndim_npost_mat = X_ndim_npost_mat;
+        X_mirror_ndim_npost_mat.row(0) *= -1.0;
+        const arma::vec& hp_gamma_vec = hp_val_struct.hp_gamma_vec;
+        const arma::mat K_mat =
+                gpflash_test::calc_kmat_ref(KernelId::SqExp, X_ndim_npost_mat, X_ndim_npost_mat, hp_gamma_vec);
+        const arma::mat K_mirror_mat =
+                gpflash_test::calc_kmat_ref(KernelId::SqExp, X_ndim_npost_mat, X_mirror_ndim_npost_mat, hp_gamma_vec);
+        return arma::mat(hp_val_struct.hp_sig2_k * (K_mat + parity_sign * K_mirror_mat));
     };
     const gpflash::ModelOptions model_opts = make_model_opts(KernelId::SqExp, true);
     const gpflash::GpPosterior posterior = gpflash::make_posterior(train_data, hp_val_struct, model_opts);

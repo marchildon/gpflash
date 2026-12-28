@@ -9,6 +9,7 @@
 #include <random>
 #include <string>
 
+#include "GpFlashKernelReference.hpp"
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/kernels/KernelDispatch.hpp"         // kernel::KernelId::Periodic
 #include "gpflash/optimization/HpOptimizer.hpp"       // select_hp_with_max_mll
@@ -29,8 +30,7 @@ constexpr double kMllSlack = 1e-6;
 // takes a smaller step than kFdStepGrad to clear the truncation error.
 constexpr double kFdStepPeriodicFit = 1e-5;
 
-// Draw f_val_train ~ N(3, Sigma_mat) from a periodic GP:
-// K_ij = exp(-2 sum_d hp_amplitude_d^2 sin^2(pi hp_gamma_d r_d)).
+// Draw f_val_train ~ N(3, Sigma_mat) from a periodic GP.
 static arma::vec sample_gp_periodic(
         const arma::mat& X_ndim_ntrain_mat,
         const arma::vec& hp_gamma_vec,
@@ -39,30 +39,9 @@ static arma::vec sample_gp_periodic(
         double sig2_f_val,
         std::mt19937_64& rng) {
     const int n_train = static_cast<int>(X_ndim_ntrain_mat.n_cols);
-    const int n_dim = static_cast<int>(X_ndim_ntrain_mat.n_rows);
-    arma::mat K_mat(n_train, n_train);
-    double max_abs_row_sum = 0.0;
-    for (int i_row = 0; i_row < n_train; ++i_row) {
-        double row_sum = 0.0;
-        for (int i_col = 0; i_col < n_train; ++i_col) {
-            if (i_row == i_col) {
-                K_mat(i_row, i_row) = 1.0;
-                continue;
-            }
-            double kern_sum = 0.0;
-            for (int i_dim = 0; i_dim < n_dim; ++i_dim) {
-                const double sin_sum = std::sin(
-                        arma::datum::pi * hp_gamma_vec(i_dim)
-                        * (X_ndim_ntrain_mat(i_dim, i_row) - X_ndim_ntrain_mat(i_dim, i_col)));
-                kern_sum += hp_amplitude_vec(i_dim) * hp_amplitude_vec(i_dim) * sin_sum * sin_sum;
-            }
-            const double kern_val = std::exp(-2.0 * kern_sum);
-            K_mat(i_row, i_col) = kern_val;
-            row_sum += std::abs(kern_val);
-        }
-        max_abs_row_sum = std::max(max_abs_row_sum, row_sum);
-    }
-    const double eta = max_abs_row_sum / (ModelOptions{}.cond_max - 1.0);
+    const arma::mat K_mat = gpflash_test::calc_kmat_ref(
+            gpflash::kernel::KernelId::Periodic, X_ndim_ntrain_mat, X_ndim_ntrain_mat, hp_gamma_vec, hp_amplitude_vec);
+    const double eta = arma::sum(K_mat, 1).max() / (ModelOptions{}.cond_max - 1.0);
     arma::mat Sigma_mat = hp_sig2_k * K_mat;
     Sigma_mat.diag() += hp_sig2_k * eta + sig2_f_val;
     arma::mat L_Sigma_mat = arma::chol(Sigma_mat, "lower");
@@ -99,17 +78,15 @@ static bool run_periodic_case(
     train_data.f_val_train_vec = f_val_train_vec;
 
     OptzOptions optz_opts;
-    optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::Periodic;
-    optz_opts.use_multistart = true;
+    optz_opts.model_options.kernel_spec = gpflash::kernel::KernelId::Periodic;
     optz_opts.n_ind_optz = n_ind_optz;
     optz_opts.hypercube_sampling_seed = 5;
-    // Exercise the periodic path with both variances fitted (the most general case): a
-    // negative sig2_f_val is what asks for the noise to be estimated.
-    train_data.sig2_f_val = -1.0;
+    // The noise is estimated, so both variances are fitted.
+    train_data.sig2_f_val = gpflash::NoiseSpec::estimated();
     optz_opts.scale_variance_bounds_by_residual_var = false;
-    optz_opts.hp_sig2_k_init = hp_sig2_k_true;
-    // Non-unit, so the amplitude band's centre at log(hp_kern_extra_init) is not 0.
-    optz_opts.hp_kern_extra_init = 1.2;
+    optz_opts.hp_sig2_k.init_val_vec = hp_sig2_k_true;
+    // Non-unit, so the amplitude band's centre at log(hp_kern_extra.init_val_vec) is not 0.
+    optz_opts.hp_kern_extra.init_val_vec = 1.2;
 
     // (1) Objective-gradient check on the shared MllOptzObjective at the periodic layout: every gradient
     // (hp_gamma, the extras block, sigma_k^2, sigma_f^2) analytic, vs a full finite difference.
@@ -137,7 +114,7 @@ static bool run_periodic_case(
             std::abs(mll_true + objective_before_fit) / std::max(1.0, std::abs(objective_before_fit));
 
     OptzOptions optz_opts_from_truth = optz_opts;
-    optz_opts_from_truth.use_multistart = false;
+    optz_opts_from_truth.n_ind_optz = 1;
     optz_opts_from_truth.hp_val_init_struct =
             gpflash::detail::build_hp_val(hp_gamma_true_vec, hp_amplitude_true_vec, hp_sig2_k_true);
     optz_opts_from_truth.hp_val_init_struct.hp_sig2_f_val = sig2_f_true;
@@ -147,7 +124,7 @@ static bool run_periodic_case(
     // query points, applying the feature map itself, so this is the same call any other kernel makes.
     // A default ModelOptions would fall back to Matern52, so the periodic kernel is named explicitly.
     ModelOptions post_model_opts;
-    post_model_opts.kernel_id = gpflash::kernel::KernelId::Periodic;
+    post_model_opts.kernel_spec = gpflash::kernel::KernelId::Periodic;
     auto posterior = make_posterior(train_data, mll_optz_result.hp_val_struct, post_model_opts);
     const arma::vec x_post_vec = X_ndim_ntrain_mat.col(0);  // named, so the vector overload is unambiguous
     const double var_post = posterior.eval(x_post_vec).var_post_vec(0);
@@ -157,7 +134,8 @@ static bool run_periodic_case(
 
     // (6) The fit's region carries the kernel's seeding, against a reference from the data range. hp_gamma starts
     // at one period across each dimension's range and samples upward from there by one factor shared by every
-    // dimension; the amplitudes sample a band centred on hp_kern_extra_init, narrower than their constraint box.
+    // dimension; the amplitudes sample a band centred on hp_kern_extra.init_val_vec, narrower than their constraint
+    // box.
     const OptzRegion& optz_region = mll_optz_result.optz_region;
     const HpOptzLayout& hp_optz_layout = mll_optz_result.hp_optz_layout();
     const arma::uword n_dim_u = static_cast<arma::uword>(n_dim);
@@ -180,7 +158,8 @@ static bool run_periodic_case(
             - optz_region.constraint_lb_vec.subvec(idx_extra, idx_extra + n_dim_u - 1);
     const arma::vec extra_band_centre_vec = 0.5 * (extra_sample_lb_vec + extra_sample_ub_vec);
     const bool amplitude_seeded =
-            arma::norm(extra_band_centre_vec - std::log(optz_opts.hp_kern_extra_init), "inf") < gpflash_test::kTolExact
+            arma::norm(extra_band_centre_vec - std::log(optz_opts.hp_kern_extra.init_val_vec(0)), "inf")
+                    < gpflash_test::kTolExact
             && arma::all((extra_sample_ub_vec - extra_sample_lb_vec) > 0.0)
             && arma::all((extra_sample_ub_vec - extra_sample_lb_vec) < extra_constraint_width_vec);
     const bool seeding_ok = gamma_seeded && amplitude_seeded;
@@ -231,7 +210,7 @@ static bool run_exact_grad_periodic_case() {
 
     const auto calc_rel_err = [&]() {
         OptzOptions optz_opts;  // train_data.sig2_f_val is 0: noise-free
-        optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::Periodic;
+        optz_opts.model_options.kernel_spec = gpflash::kernel::KernelId::Periodic;
         optz_opts.model_options.cond_max = gpflash_test::kCondMaxFd;
 
         const detail::MllOptzObjective optz_objective(train_data, optz_opts, "test");

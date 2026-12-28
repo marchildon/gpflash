@@ -27,7 +27,7 @@
 #include "gpflash/kernels/KernelDispatch.hpp"  // kernel_by_id
 #include "gpflash/kernels/inner_product/KernelInnerProduct.hpp"
 #include "gpflash/kernels/radial/KernelRadial.hpp"
-#include "gpflash/preconditioning/ConditionedCholesky.hpp"  // build_eta_terms, fill_eta_bound_data
+#include "gpflash/preconditioning/ConditionedCholesky.hpp"  // build_eta_terms
 
 using gpflash_test::harvest_active_row_kern_common_rdot;
 using gpflash_test::kDetailLen;
@@ -76,7 +76,8 @@ bool test_eta_grad_vs_fd(const gpflash::kernel::KernelBase& kern_fun, const char
     const int idx_K_corr_max_abs_row_sum = kmat_eta_terms.idx_M_precon_max_abs_row_sum;
 
     // The active row's c^(rdot) values, gathered out of the buffer the way the MLL gradient loop gathers them.
-    const arma::vec active_row_kern_common_rdot_vec =
+    gpflash::detail::KernTermHpGrad kern_term_hp_grad;
+    kern_term_hp_grad.active_row_kern_common_rdot_vec =
             harvest_active_row_kern_common_rdot(base_case.second, idx_K_corr_max_abs_row_sum);
 
     const auto hp_grad_inputs = gpflash::kernel::make_hp_grad_inputs(
@@ -91,10 +92,9 @@ bool test_eta_grad_vs_fd(const gpflash::kernel::KernelBase& kern_fun, const char
                                                    kmat_eta_terms,
                                                    kern_fun.calc_d_kern_diag_d_hp_gamma_mat(hp_grad_inputs),
                                                    /*d_kern_diag_d_hp_kern_extra_nrow_nextra_mat=*/arma::mat{},
-                                                   active_row_kern_common_rdot_vec,
+                                                   kern_term_hp_grad,
                                                    /*trace_psi_w=*/1.0,
-                                                   gpflash::SymmetrySpec{},
-                                                   arma::vec{})
+                                                   gpflash::SymmetrySpec{})
                                                    .d_mll_d_hp_gamma_vec;
 
     double worst = 0.0;
@@ -174,18 +174,17 @@ bool test_precon_scale_grad(
 }
 
 // A kernel whose diagonal varies and that has an extra, but does not define the diagonal's derivative in it.
-class VaryingDiagWithExtra final : public gpflash::kernel::KernelInnerProduct {
+struct IdentityProfile {
+    explicit IdentityProfile(const double* /*hp_kern_extra_ptr*/) {}
+    static double calc_k(const double xdot_inner_prod) { return xdot_inner_prod; }
+    static double calc_common_rdot(const double /*xdot_inner_prod*/) { return 1.0; }
+};
+
+class VaryingDiagWithExtra final : public gpflash::kernel::KernelInnerProduct<IdentityProfile> {
    public:
     const char* kernel_name() const override { return "varying_diag_with_extra"; }
     gpflash::kernel::KernelId kernel_id() const override { return gpflash::kernel::KernelId::Linear; }
-    bool is_kern_diag_unity() const override { return false; }
     int n_hp_kern_extra(const int /*n_dim_input*/) const override { return 1; }
-    void calc_kern_val_inplace(double*, const std::ptrdiff_t, const double*) const override {}
-    void calc_kern_val_and_common_rdot_inplace(double*, const std::ptrdiff_t, const double*, double*) const override {}
-    double calc_kern_diag_val(const double xdot_sq_norm, const double*) const override { return xdot_sq_norm; }
-    arma::vec calc_kern_diag_val_vec(const arma::vec& xdot_sq_norm_vec, const double*) const override {
-        return xdot_sq_norm_vec;
-    }
 };
 
 // Test 3: an undefined derivative of a varying diagonal is refused rather than read as zero, and one of a constant

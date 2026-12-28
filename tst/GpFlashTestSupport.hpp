@@ -15,13 +15,14 @@
 #include "gpflash/inputs/EigMaxUbMethod.hpp"                   // EigMaxUbMethod, for the mean model nugget references
 #include "gpflash/inputs/TrainingData.hpp"                     // gpflash::TrainingData, for make_train_data
 #include "gpflash/linear_algebra/ReservedCholFactor.hpp"       // ReservedCholFactor, for to_mat_lower below
-#include "gpflash/optimization/search_space/HpOptzLayout.hpp"  // build_hp_optz_layout
+#include "gpflash/optimization/search_space/HpOptzLayout.hpp"  // HpOptzLayout
+#include "gpflash/optimization/search_space/OptzRegion.hpp"    // build_optz_region
 
 namespace gpflash_test {
 
-// A gradient-free TrainingData with one noise variance, the only fields most tests set.
+// A gradient-free TrainingData the only fields most tests set.
 inline gpflash::TrainingData make_train_data(
-        const arma::mat& X_ndim_ntrain_mat, const arma::vec& f_val_train_vec, const double sig2_f_val) {
+        const arma::mat& X_ndim_ntrain_mat, const arma::vec& f_val_train_vec, const gpflash::NoiseSpec& sig2_f_val) {
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = X_ndim_ntrain_mat;
     train_data.f_val_train_vec = f_val_train_vec;
@@ -350,6 +351,14 @@ inline arma::mat to_mat_lower(const gpflash::detail::ReservedCholFactor& chol_fa
                       : arma::mat(arma::trimatl(chol_factor.buffer_mat.submat(0, 0, n_row - 1, n_row - 1)));
 }
 
+// The hyperparameter counts of one kernel, which has no term weights.
+inline gpflash::KernHpCount make_kern_hp_count(const int n_hp_gamma, const int n_hp_kern_extra) {
+    gpflash::KernHpCount kern_hp_count;
+    kern_hp_count.n_hp_gamma = n_hp_gamma;
+    kern_hp_count.n_hp_kern_extra = n_hp_kern_extra;
+    return kern_hp_count;
+}
+
 // A layout that fixes no component of the vector blocks.
 inline gpflash::HpOptzLayout build_hp_optz_layout(
         const int n_dim,
@@ -358,15 +367,14 @@ inline gpflash::HpOptzLayout build_hp_optz_layout(
         const gpflash::NoiseRequest f_grad_noise_request,
         const bool is_hp_sig2_k_fixed,
         const char* caller) {
-    return gpflash::detail::build_hp_optz_layout(
-            n_dim,
-            n_hp_kern_extra,
-            f_val_noise_request,
-            f_grad_noise_request,
-            is_hp_sig2_k_fixed,
-            arma::vec(),
-            arma::vec(),
-            caller);
+    gpflash::HpOptzLayout hp_optz_layout;
+    hp_optz_layout.kern_hp_count = make_kern_hp_count(n_dim, n_hp_kern_extra);
+    hp_optz_layout.f_val_noise_request = f_val_noise_request;
+    hp_optz_layout.f_grad_noise_request = f_grad_noise_request;
+    hp_optz_layout.is_hp_sig2_k_fixed = is_hp_sig2_k_fixed;
+    gpflash::detail::check_hp_optz_layout(hp_optz_layout, caller);
+
+    return hp_optz_layout;
 }
 
 // The same for a gradient-free model.
@@ -378,6 +386,26 @@ inline gpflash::HpOptzLayout build_hp_optz_layout(
         const char* caller) {
     return build_hp_optz_layout(
             n_dim, n_hp_kern_extra, noise_request, gpflash::NoiseRequest::NoiseFree, is_hp_sig2_k_fixed, caller);
+}
+
+// build_optz_region for one kernel on every input, with one hp_gamma per input in order.
+inline gpflash::OptzRegion build_optz_region(
+        const gpflash::TrainingData& train_data,
+        const arma::vec& x_center_vec,
+        const double f_val_train_residual_var,
+        const gpflash::OptzOptions& optz_opts,
+        const gpflash::OptzSeeding& optz_seeding,
+        const gpflash::HpOptzLayout& hp_optz_layout,
+        const char* caller) {
+    return gpflash::detail::build_optz_region(
+            train_data,
+            x_center_vec,
+            f_val_train_residual_var,
+            optz_opts,
+            optz_seeding,
+            hp_optz_layout,
+            arma::regspace<arma::uvec>(0, train_data.X_ndim_ntrain_mat.n_rows - 1),
+            caller);
 }
 
 }  // namespace gpflash_test

@@ -21,7 +21,7 @@
 #include "gpflash/Version.hpp"
 #include "gpflash/core/Platform.hpp"
 #include "gpflash/optimization/HpOptimizer.hpp"
-#include "gpflash/training/EvalMllDispatch.hpp"
+#include "gpflash/training/EvalMll.hpp"
 
 using gpflash::kernel::KernelId;
 
@@ -72,7 +72,7 @@ Problem make_problem(const KernelName& kernel_name, const int n_train, const int
     Problem problem;
     problem.name = std::string(kernel_name.name) + (has_f_grad ? "/grad_enh" : "") + "/n" + std::to_string(n_train)
             + "/d" + std::to_string(n_dim);
-    problem.model_opts.kernel_id = kernel_name.kernel_id;
+    problem.model_opts.kernel_spec = kernel_name.kernel_id;
 
     gpflash::TrainingData& train_data = problem.train_data;
     train_data.X_ndim_ntrain_mat = make_uniform_points(n_dim, n_train, 7);
@@ -88,7 +88,7 @@ Problem make_problem(const KernelName& kernel_name, const int n_train, const int
         }
     train_data.sig2_f_val = 1e-4;
     if (has_f_grad) {
-        train_data.f_grad_train_ndimwder_ntrainwder_mat = f_grad_mat;
+        train_data.f_grad_train_nder_ntrainwder_mat = f_grad_mat;
         train_data.sig2_f_grad = 1e-3;
     }
 

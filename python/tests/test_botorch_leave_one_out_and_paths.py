@@ -51,7 +51,7 @@ def test_botorch_leave_one_out_is_dense_formula_on_gpflash_prior(model):
     # the fitted noise variance, against the standardized values, to rounding of order eps cond(Sigma) at the terms'
     # scale. GpFlash's own calc_leave_one_out adds its nugget to that Sigma (test_leave_one_out_and_sample_paths.py),
     # which BoTorch's likelihood does not, so the two differ by the nugget's effect.
-    prior_result = model.gp_posterior().eval_prior(model.train_inputs[0].numpy().T)
+    prior_result = model.gp_posterior().eval_prior(model.train_inputs[0].numpy())
     noise_var_val = model.hp_sig2_f_val.item()
     Sigma = prior_result.cov_prior_mat + noise_var_val * np.eye(N_TRAIN)
     residual_vec = model.train_targets.numpy() - prior_result.mean_prior_vec
@@ -103,7 +103,7 @@ def test_paths_are_gpflash_paths_in_original_units(model):
     assert path_val_mat.shape == (N_PATH, N_POINT)
     X_unit_mat = (X_post_mat - X_LOWER) / (X_UPPER - X_LOWER)
     Y_mean_val, Y_std_val = model.outcome_transform.means.item(), model.outcome_transform.stdvs.item()
-    ref_path_val_mat = Y_mean_val + Y_std_val * sample_paths.eval(X_unit_mat.numpy().T).T
+    ref_path_val_mat = Y_mean_val + Y_std_val * sample_paths.eval(X_unit_mat.numpy()).T
     scale_val = np.abs(ref_path_val_mat).max()
     np.testing.assert_allclose(path_val_mat.detach().numpy(), ref_path_val_mat, rtol=0.0, atol=1e-12 * scale_val)
 

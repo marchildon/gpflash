@@ -7,8 +7,9 @@
  */
 #pragma once
 
-#include <algorithm>  // std::min
+#include <algorithm>  // std::max, std::min
 #include <armadillo>  // arma::mat
+#include <cstddef>    // std::size_t
 #include <exception>  // std::exception_ptr
 #include <limits>     // std::numeric_limits, for a failed start's +inf
 #include <random>     // std::mt19937_64
@@ -50,6 +51,22 @@ inline std::vector<int> calc_ind_optz_idx_vec(
         ind_optz_idx_vec.push_back(i_ind_optz);
 
     return ind_optz_idx_vec;
+}
+
+// How many of this process's optimizations run at once: OptzOptions::n_ind_optz_at_once, but no more than it has, nor
+// than the threads it may use. 1 inside a caller's parallel region, whose threads are taken.
+inline int calc_n_ind_optz_at_once(const OptzOptions& optz_opts, const ParallelContext& parallel_context) {
+#if defined(_OPENMP)
+    if (omp_in_parallel()) return 1;
+    const int n_optz_process = calc_n_optz_process(optz_opts, parallel_context, optz_opts.n_ind_optz);
+    const int n_ind_optz_local =
+            static_cast<int>(calc_ind_optz_idx_vec(parallel_context, n_optz_process, optz_opts.n_ind_optz).size());
+    return std::max(1, std::min({optz_opts.n_ind_optz_at_once, n_ind_optz_local, omp_get_max_threads()}));
+#else
+    (void)optz_opts;
+    (void)parallel_context;
+    return 1;
+#endif
 }
 
 // ── Leaving the fit the same way on every process ────────────────────────────
@@ -222,16 +239,19 @@ inline void mark_ind_optz_outcome_failed_inplace(
 }
 
 // Keep-best multistart. Returns a complete record: the winner and totals are derived from its arrays.
+//
+// objective_fun_vec holds the same objective once per optimization to run at once (calc_n_ind_optz_at_once), since one
+// serves one thread at a time. With one, the optimizations run in order on the calling thread.
 inline MultistartResult run_multistart(
         const OptzRegion& optz_region,
         const HpOptzLayout& hp_optz_layout,
-        const ObjectiveFun& objective_fun,
+        const std::vector<ObjectiveFun>& objective_fun_vec,
         const OptzOptions& optz_opts,
         const ParallelContext& parallel_context,
         const char* caller) {
-    // Precondition: n_ind_optz >= 1.
+    // Preconditions: n_ind_optz >= 1, and at least one objective.
     const int n_hp_optz = hp_optz_layout.n_hp_optz();
-    const int n_ind_optz = optz_opts.use_multistart ? optz_opts.n_ind_optz : 1;
+    const int n_ind_optz = optz_opts.n_ind_optz;
 
     // The two counts size every collective below and the seed places the starts, so a process that differs on
     // any of them is not running the same search.
@@ -258,10 +278,14 @@ inline MultistartResult run_multistart(
     // start and the fit carries on, anything else is a defect and is rethrown after the gather. Every call that
     // can raise sits inside the try, since a process that unwound from this loop would leave the others in the
     // gather.
-    std::exception_ptr first_numerical_failure_ptr;
-    std::exception_ptr bug_ptr;
+    const std::vector<int> ind_optz_idx_vec = calc_ind_optz_idx_vec(parallel_context, n_optz_process, n_ind_optz);
+    const int n_ind_optz_local = static_cast<int>(ind_optz_idx_vec.size());
+    // By position in ind_optz_idx_vec, so which error is reported does not depend on which optimization ends first.
+    std::vector<std::exception_ptr> numerical_failure_ptr_vec(ind_optz_idx_vec.size());
+    std::vector<std::exception_ptr> defect_ptr_vec(ind_optz_idx_vec.size());
 
-    for (const int i_ind_optz : calc_ind_optz_idx_vec(parallel_context, n_optz_process, n_ind_optz)) {
+    const auto run_and_record_ind_optz = [&](const int i_local, const ObjectiveFun& objective_fun) {
+        const int i_ind_optz = ind_optz_idx_vec[static_cast<std::size_t>(i_local)];
         // Sized here, so a start point exists to record even if calc_ln_hp_init_vec is what raises.
         arma::vec ln_hp_init_vec(n_hp_optz, arma::fill::zeros);
         IndOptzOutcome ind_optz_outcome;
@@ -278,14 +302,58 @@ inline MultistartResult run_multistart(
             // The backend counts only its own evaluations; add the start candidates', as n_mll_eval does.
             ind_optz_outcome.local_optz_result.n_eval += n_start_candidate_eval;
             fill_ind_optz_column_inplace(multistart_result, i_ind_optz, ind_optz_outcome);
-            continue;
+            return;
         } catch (const ErrorNumericalFailure&) {
-            if (!first_numerical_failure_ptr) first_numerical_failure_ptr = std::current_exception();
+            numerical_failure_ptr_vec[static_cast<std::size_t>(i_local)] = std::current_exception();
         } catch (...) {
-            if (!bug_ptr) bug_ptr = std::current_exception();
+            defect_ptr_vec[static_cast<std::size_t>(i_local)] = std::current_exception();
         }
         mark_ind_optz_outcome_failed_inplace(ln_hp_init_vec, ind_optz_outcome);
         fill_ind_optz_column_inplace(multistart_result, i_ind_optz, ind_optz_outcome);
+    };
+
+#if defined(_OPENMP)
+    const int n_thread_ind_optz = std::min(static_cast<int>(objective_fun_vec.size()), n_ind_optz_local);
+#else
+    const int n_thread_ind_optz = 1;
+#endif
+    if (n_thread_ind_optz <= 1) {
+        for (int i_local = 0; i_local < n_ind_optz_local; ++i_local)
+            run_and_record_ind_optz(i_local, objective_fun_vec[0]);
+    }
+#if defined(_OPENMP)
+    else {
+        // One thread per optimization, rather than a team each: an OpenBLAS runs one multithreaded call at a time, so
+        // teams would wait for each other. Spread, where the threads are bound, to share the caches and the memory;
+        // proc_bind is from OpenMP 4.0, which MSVC does not have.
+#if _OPENMP >= 201307
+#pragma omp parallel num_threads(n_thread_ind_optz) proc_bind(spread)
+#else
+#pragma omp parallel num_threads(n_thread_ind_optz)
+#endif
+        {
+            // For a caller that allows nested regions. The count is this region's own, so nothing is restored.
+            omp_set_num_threads(1);
+            const ObjectiveFun& objective_fun = objective_fun_vec[static_cast<std::size_t>(omp_get_thread_num())];
+#pragma omp for schedule(dynamic, 1)
+            for (int i_local = 0; i_local < n_ind_optz_local; ++i_local) {
+                try {
+                    run_and_record_ind_optz(i_local, objective_fun);
+                } catch (...) {
+                    // Recording a failure failed, as when out of memory: nothing may leave the region.
+                    defect_ptr_vec[static_cast<std::size_t>(i_local)] = std::current_exception();
+                }
+            }
+        }
+    }
+#endif
+
+    std::exception_ptr first_numerical_failure_ptr;
+    std::exception_ptr defect_ptr;
+    for (int i_local = n_ind_optz_local - 1; i_local >= 0; --i_local) {
+        const std::size_t idx_local = static_cast<std::size_t>(i_local);
+        if (numerical_failure_ptr_vec[idx_local]) first_numerical_failure_ptr = numerical_failure_ptr_vec[idx_local];
+        if (defect_ptr_vec[idx_local]) defect_ptr = defect_ptr_vec[idx_local];
     }
 
     fill_all_ind_optz_inplace(multistart_result, parallel_context);
@@ -294,9 +362,9 @@ inline MultistartResult run_multistart(
     // so "every start failed" is the same verdict everywhere already; a defect is not, hence the agreement.
     FitErrorKind fit_error_kind = FitErrorKind::None;
     std::string fit_error_message;
-    if (bug_ptr) {
+    if (defect_ptr) {
         fit_error_kind = FitErrorKind::Defect;
-        fit_error_message = to_error_message(bug_ptr);
+        fit_error_message = to_error_message(defect_ptr);
     } else if (multistart_result.calc_n_failed_start() == n_ind_optz) {
         fit_error_kind = FitErrorKind::AllStartsFailed;
         fit_error_message = first_numerical_failure_ptr ? to_error_message(first_numerical_failure_ptr)
@@ -307,7 +375,7 @@ inline MultistartResult run_multistart(
     // The last collective is done, so a process may unwind from here. Each throws: the one that saw the failure
     // rethrows it with its type intact, the rest report the agreed message so none of them returns a result.
     if (fit_error_kind == FitErrorKind::Defect) {
-        if (bug_ptr) std::rethrow_exception(bug_ptr);
+        if (defect_ptr) std::rethrow_exception(defect_ptr);
         throw ErrorPeerFailure(
                 std::string(caller) + ": process " + std::to_string(i_failed_process) + " of "
                 + std::to_string(parallel_context.n_process()) + " in this fit failed: " + fit_error_message);

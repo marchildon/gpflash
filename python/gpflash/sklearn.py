@@ -36,13 +36,13 @@ class GpFlashRegressor(RegressorMixin, BaseEstimator):
 
     Parameters
     ----------
-    kernel : str or KernelId, default "matern_5_2"
-        The kernel, by name (gpflash.parse_kernel_id) or KernelId.
+    kernel : str, KernelId or KernelSpec, default "matern_5_2"
+        The kernel, by name or KernelId, or a gpflash.KernelSpec for one on some of the inputs or a sum of products.
     mean_model_degree : int, default 0
         The mean model: a constant, plus x_d^degree for each input dimension d when the degree is 1 or more.
-    sig2_f_val : float, default -1.0
-        The noise variance on the values, by its sign as in GaussianProcess.fit: negative to estimate it, 0 for
-        noise-free data, a positive value for a known noise variance.
+    sig2_f_val : float or "estimate", default "estimate"
+        The noise variance on the values: "estimate" for the fit to estimate it, 0 for noise-free data, a positive
+        value for a known noise variance.
     n_ind_optz : int, default 1
         The number of optimizations of the MLL, from different starts, the best kept: 1 for one optimization from the
         default start, more for a multistart fit.
@@ -54,6 +54,9 @@ class GpFlashRegressor(RegressorMixin, BaseEstimator):
         as if scaled; the model and every result stay in the inputs' units.
     x_scale_vec : array-like or None, default None
         The spread given, 1 entry or n_features, each > 0, in place of x_spread_method.
+    n_ind_optz_at_once : int, default 1
+        How many of the n_ind_optz optimizations run at once, on one thread each. More is often faster, but each
+        further one takes an n_samples by n_samples matrix of memory.
 
     The other options, such as priors, bounds and symmetry, are GaussianProcess's, through its OptzOptions; they are not
     parameters here, as an OptzOptions cannot be pickled, which joblib's parallel cross-validation needs.
@@ -75,12 +78,13 @@ class GpFlashRegressor(RegressorMixin, BaseEstimator):
 
     def __init__(
         self,
-        kernel: str | _core.KernelId = "matern_5_2",
+        kernel: str | _core.KernelId | _core.KernelSpec = "matern_5_2",
         mean_model_degree: int = 0,
-        sig2_f_val: float = -1.0,
+        sig2_f_val: float | str = "estimate",
         n_ind_optz: int = 1,
         x_spread_method: str | _core.XSpreadMethod = "none",
         x_scale_vec: ArrayLike | None = None,
+        n_ind_optz_at_once: int = 1,
     ) -> None:
         # scikit-learn's convention: store the parameters as given; fit checks them.
         self.kernel = kernel
@@ -89,21 +93,20 @@ class GpFlashRegressor(RegressorMixin, BaseEstimator):
         self.n_ind_optz = n_ind_optz
         self.x_spread_method = x_spread_method
         self.x_scale_vec = x_scale_vec
+        self.n_ind_optz_at_once = n_ind_optz_at_once
 
     def _make_optz_opts(self) -> _core.OptzOptions:
         optz_opts = _core.OptzOptions()
-        if isinstance(self.kernel, _core.KernelId):
-            optz_opts.model_options.kernel_id = self.kernel
-        elif isinstance(self.kernel, str):
-            optz_opts.model_options.kernel_id = _core.parse_kernel_id(self.kernel)
-        else:
-            raise TypeError(f"kernel must be a kernel name or a KernelId; got {type(self.kernel).__name__}.")
+        optz_opts.model_options.kernel_spec = self.kernel
         optz_opts.model_options.mean_model_degree_vec = [int(self.mean_model_degree)]
         n_ind_optz = int(self.n_ind_optz)
         if n_ind_optz < 1:
             raise ValueError(f"n_ind_optz must be at least 1; got {self.n_ind_optz}.")
-        optz_opts.use_multistart = n_ind_optz > 1
         optz_opts.n_ind_optz = n_ind_optz
+        n_ind_optz_at_once = int(self.n_ind_optz_at_once)
+        if n_ind_optz_at_once < 1:
+            raise ValueError(f"n_ind_optz_at_once must be at least 1; got {self.n_ind_optz_at_once}.")
+        optz_opts.n_ind_optz_at_once = n_ind_optz_at_once
         if isinstance(self.x_spread_method, _core.XSpreadMethod):
             optz_opts.x_spread_method = self.x_spread_method
         elif isinstance(self.x_spread_method, str) and self.x_spread_method in _X_SPREAD_METHOD_BY_NAME:
@@ -122,9 +125,7 @@ class GpFlashRegressor(RegressorMixin, BaseEstimator):
         X_train_mat, y_train_vec = validate_data(self, X, y, dtype=np.float64, y_numeric=True)
         self.X_train_ = X_train_mat
         self.y_train_ = np.asarray(y_train_vec, dtype=np.float64)
-        self.gp_ = GaussianProcess(self._make_optz_opts()).fit(
-            self.X_train_, self.y_train_, sig2_f_val=float(self.sig2_f_val)
-        )
+        self.gp_ = GaussianProcess(self._make_optz_opts()).fit(self.X_train_, self.y_train_, sig2_f_val=self.sig2_f_val)
         self.mll_ = self.gp_.mll()
         return self
 
@@ -138,7 +139,8 @@ class GpFlashRegressor(RegressorMixin, BaseEstimator):
     ) -> NDArray[np.float64] | tuple[NDArray[np.float64], ...]:
         """The posterior mean at the (n_samples, n_features) points X, (n_samples), and with return_std its standard
         deviation, (n_samples), or with return_cov its covariance, (n_samples, n_samples): of the target function,
-        without the noise, as GaussianProcessRegressor's with a noise variance given as alpha.
+        without the noise, as GaussianProcessRegressor's with a noise variance given as alpha. gp_.predict(X,
+        include_noise=True) gives the variance with it, as with a WhiteKernel.
 
         return_mean_grad and return_std_grad add the gradients of the mean and the standard deviation with respect to
         the points, each (n_samples, n_features), in that order after the mean and standard deviation: scikit-optimize's
@@ -188,9 +190,9 @@ class GpFlashRegressor(RegressorMixin, BaseEstimator):
         """The mean and the exact joint covariance, without the nugget that guarantees its factorization."""
         joint_post_opts = _core.JointPosteriorOptions()
         joint_post_opts.add_cov_nugget = False
-        joint_post_result = self.gp_.posterior().eval_joint_post(X_post_mat.T, joint_post_opts).result()
-        mean_post_vec = joint_post_result.mean_ngrouppoint_ngroup_mat[:, 0]
-        cov_post_mat = joint_post_result.cov_ngrouppoint_ngrouppoint_ngroup_cube[:, :, 0]
+        joint_post_result = self.gp_.posterior().eval_joint_post(X_post_mat, joint_post_opts).result()
+        mean_post_vec = joint_post_result.mean_ngroup_ngrouppoint_mat[0]
+        cov_post_mat = joint_post_result.cov_ngroup_ngrouppoint_ngrouppoint_cube[0]
         return mean_post_vec, cov_post_mat
 
     def sample_y(
@@ -218,6 +220,7 @@ class GpFlashRegressor(RegressorMixin, BaseEstimator):
             state["_hp_val_state"] = {
                 "hp_gamma_vec": np.asarray(hp_val_struct.hp_gamma_vec),
                 "hp_kern_extra_vec": np.asarray(hp_val_struct.hp_kern_extra_vec),
+                "hp_kern_weight_vec": np.asarray(hp_val_struct.hp_kern_weight_vec),
                 "hp_sig2_k": hp_val_struct.hp_sig2_k,
                 "hp_sig2_f_val": hp_val_struct.hp_sig2_f_val,
             }
@@ -232,5 +235,5 @@ class GpFlashRegressor(RegressorMixin, BaseEstimator):
         for name, value in hp_val_state.items():
             setattr(hp_val_struct, name, value)
         self.gp_ = GaussianProcess(self._make_optz_opts()).make_posterior(
-            self.X_train_, self.y_train_, hp_val_struct, sig2_f_val=float(self.sig2_f_val)
+            self.X_train_, self.y_train_, hp_val_struct, sig2_f_val=self.sig2_f_val
         )

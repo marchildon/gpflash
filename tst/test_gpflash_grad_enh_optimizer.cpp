@@ -25,7 +25,7 @@
 #include "gpflash/inputs/KernelId.hpp"                       // KernelId
 #include "gpflash/optimization/HpOptimizer.hpp"              // select_hp_with_max_mll, fit_and_make_posterior
 #include "gpflash/optimization/search_space/OptzRegion.hpp"  // calc_f_grad_mean_sq
-#include "gpflash/training/EvalMllDispatch.hpp"              // eval_mll
+#include "gpflash/training/EvalMll.hpp"                      // eval_mll
 
 using gpflash::kernel::KernelId;
 using gpflash_test::calc_max_err;
@@ -51,26 +51,25 @@ gpflash::TrainingData make_train_data(const int n_train, const double x_scale, c
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = x_scale * U_ndim_ntrain_mat;
     train_data.f_val_train_vec.set_size(n_train);
-    train_data.f_grad_train_ndimwder_ntrainwder_mat.set_size(2, n_train);
+    train_data.f_grad_train_nder_ntrainwder_mat.set_size(2, n_train);
     for (int i_train = 0; i_train < n_train; ++i_train) {
         const double u_0 = U_ndim_ntrain_mat(0, i_train);
         const double u_1 = U_ndim_ntrain_mat(1, i_train);
         train_data.f_val_train_vec(i_train) = std::sin(3.0 * u_0) + 0.5 * std::cos(2.0 * u_1) + u_0 * u_1;
-        train_data.f_grad_train_ndimwder_ntrainwder_mat(0, i_train) = (3.0 * std::cos(3.0 * u_0) + u_1) / x_scale;
-        train_data.f_grad_train_ndimwder_ntrainwder_mat(1, i_train) = (-std::sin(2.0 * u_1) + u_0) / x_scale;
+        train_data.f_grad_train_nder_ntrainwder_mat(0, i_train) = (3.0 * std::cos(3.0 * u_0) + u_1) / x_scale;
+        train_data.f_grad_train_nder_ntrainwder_mat(1, i_train) = (-std::sin(2.0 * u_1) + u_0) / x_scale;
     }
     train_data.f_val_train_vec += 0.01 * draw_normal_vec(rng, n_train);
-    for (double& f_grad_val : train_data.f_grad_train_ndimwder_ntrainwder_mat)
+    for (double& f_grad_val : train_data.f_grad_train_nder_ntrainwder_mat)
         f_grad_val += (f_grad_noise_std / x_scale) * draw_normal(rng);
     return train_data;
 }
 
 gpflash::OptzOptions make_optz_opts(const KernelId kernel_id) {
     gpflash::OptzOptions optz_opts;
-    optz_opts.model_options.kernel_id = kernel_id;
-    optz_opts.use_multistart = true;
+    optz_opts.model_options.kernel_spec = kernel_id;
     optz_opts.n_ind_optz = 3;
-    optz_opts.max_evals = 200;
+    optz_opts.local_optz.max_evals = 200;
     return optz_opts;
 }
 
@@ -86,14 +85,14 @@ bool test_mean_sq() {
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = {{0.1, 0.5, 0.9, 1.3}, {0.2, 0.7, 0.3, 1.1}};
     train_data.f_val_train_vec = {1.0, 2.0, 2.5, 4.0};
-    train_data.f_grad_train_ndimwder_ntrainwder_mat = {{1.0, -1.0, 2.0, 0.5}, {0.5, 1.5, -2.0, 1.0}};
+    train_data.f_grad_train_nder_ntrainwder_mat = {{1.0, -1.0, 2.0, 0.5}, {0.5, 1.5, -2.0, 1.0}};
     const double err = std::fabs(gpflash::detail::calc_f_grad_mean_sq(train_data) - 13.75 / 8.0);
 
     gpflash::TrainingData grad_free_data = train_data;
-    grad_free_data.f_grad_train_ndimwder_ntrainwder_mat.reset();
+    grad_free_data.f_grad_train_nder_ntrainwder_mat.reset();
     const bool is_grad_free_zero = gpflash::detail::calc_f_grad_mean_sq(grad_free_data) == 0.0;
 
-    train_data.f_grad_train_ndimwder_ntrainwder_mat.zeros();
+    train_data.f_grad_train_nder_ntrainwder_mat.zeros();
     const double zero_scale = gpflash::detail::calc_variance_scale(
             gpflash::detail::calc_f_grad_mean_sq(train_data), gpflash::OptzOptions());
 
@@ -110,32 +109,35 @@ bool test_mean_sq() {
 
 bool test_search_box() {
     gpflash::TrainingData train_data = make_train_data(/*n_train=*/12, /*x_scale=*/1e-2, 0.1);
-    train_data.sig2_f_val = -1.0;
-    train_data.sig2_f_grad = -1.0;
+    train_data.sig2_f_val = gpflash::NoiseSpec::estimated();
+    train_data.sig2_f_grad = gpflash::NoiseSpec::estimated();
     const gpflash::OptzOptions optz_opts = make_optz_opts(KernelId::SqExp);
     const gpflash::MllOptzResult mll_optz_result = gpflash::select_hp_with_max_mll(train_data, optz_opts);
     const double mean_sq = gpflash::detail::calc_f_grad_mean_sq(train_data);
 
     const arma::uword idx_block = mll_optz_result.hp_optz_layout().offset(gpflash::HpBlock::Sig2FGrad);
     const gpflash::OptzRegion& optz_region = mll_optz_result.optz_region;
-    double max_err = std::fabs(optz_region.start_vec(idx_block) - std::log(optz_opts.hp_sig2_f_grad_init * mean_sq));
+    double max_err =
+            std::fabs(optz_region.start_vec(idx_block) - std::log(optz_opts.hp_sig2_f_grad.init_val_vec(0) * mean_sq));
     max_err = calc_max_err(
             max_err,
-            std::fabs(optz_region.constraint_lb_vec(idx_block) - std::log(optz_opts.hp_sig2_f_grad_lb * mean_sq)));
+            std::fabs(
+                    optz_region.constraint_lb_vec(idx_block) - std::log(optz_opts.hp_sig2_f_grad.lb_vec(0) * mean_sq)));
     max_err = calc_max_err(
             max_err,
-            std::fabs(optz_region.constraint_ub_vec(idx_block) - std::log(optz_opts.hp_sig2_f_grad_ub * mean_sq)));
+            std::fabs(
+                    optz_region.constraint_ub_vec(idx_block) - std::log(optz_opts.hp_sig2_f_grad.ub_vec(0) * mean_sq)));
 
     char detail[gpflash_test::kDetailLen];
     std::snprintf(detail, sizeof(detail), "err %.1e", max_err);
     return report("search_box", max_err <= kTolExact, detail);
 }
 
-// The noise a fit is asked for, by the sign rule: 0 is none, a positive value is known, and negative is estimated.
+// The noise a fit is given.
 struct NoiseCase {
     const char* label;
-    double sig2_f_val;
-    double sig2_f_grad;
+    gpflash::NoiseSpec sig2_f_val;
+    gpflash::NoiseSpec sig2_f_grad;
     gpflash_test::DerCase der_case = {"all", 0, 0};
 };
 
@@ -144,9 +146,12 @@ bool test_fit_end_to_end(const KernelId kernel_id, const char* kernel_label) {
     const std::vector<NoiseCase> noise_cases = {
             {"none", 0.0, 0.0},
             {"known", 1e-4, 1e-2},
-            {"both estimated", -1.0, -1.0},
-            {"gradient estimated", 1e-4, -1.0},
-            {"partial, both estimated", -1.0, -1.0, {"some of both", 7, 1}}};
+            {"both estimated", gpflash::NoiseSpec::estimated(), gpflash::NoiseSpec::estimated()},
+            {"gradient estimated", 1e-4, gpflash::NoiseSpec::estimated()},
+            {"partial, both estimated",
+             gpflash::NoiseSpec::estimated(),
+             gpflash::NoiseSpec::estimated(),
+             {"some of both", 7, 1}}};
 
     bool is_all_converged = true;
     bool is_all_improved = true;
@@ -154,7 +159,7 @@ bool test_fit_end_to_end(const KernelId kernel_id, const char* kernel_label) {
     for (const NoiseCase& noise_case : noise_cases) {
         gpflash::TrainingData train_data = make_train_data(/*n_train=*/12, /*x_scale=*/1.0, 0.1);
         gpflash_test::set_f_grad_train(
-                noise_case.der_case, arma::mat(train_data.f_grad_train_ndimwder_ntrainwder_mat), train_data);
+                noise_case.der_case, arma::mat(train_data.f_grad_train_nder_ntrainwder_mat), train_data);
         train_data.sig2_f_val = noise_case.sig2_f_val;
         train_data.sig2_f_grad = noise_case.sig2_f_grad;
         const gpflash::OptzOptions optz_opts = make_optz_opts(kernel_id);
@@ -167,7 +172,7 @@ bool test_fit_end_to_end(const KernelId kernel_id, const char* kernel_label) {
         const double mll_start = gpflash::eval_mll(train_data, start_hp_val, optz_opts.model_options).mll;
         is_all_improved = is_all_improved && mll_optz_result.mll() >= mll_start;
 
-        const bool is_searched = noise_case.sig2_f_grad < 0.0;
+        const bool is_searched = noise_case.sig2_f_grad.is_estimated();
         const bool is_in_report =
                 gpflash::to_summary_string(mll_optz_result).find("hp_sig2_f_grad") != std::string::npos;
         is_report_right = is_report_right && is_in_report == is_searched
@@ -196,8 +201,8 @@ bool test_input_scale(const KernelId kernel_id, const char* kernel_label) {
     const int n_dim = 2;
     const auto make_estimated_data = [&](const double x_scale) {
         gpflash::TrainingData train_data = make_train_data(n_train, x_scale, 0.1);
-        train_data.sig2_f_val = -1.0;
-        train_data.sig2_f_grad = -1.0;
+        train_data.sig2_f_val = gpflash::NoiseSpec::estimated();
+        train_data.sig2_f_grad = gpflash::NoiseSpec::estimated();
         return train_data;
     };
     const auto rescale_hp_val = [](gpflash::HpVal hp_val_struct, const double x_scale) {
@@ -246,7 +251,7 @@ bool test_input_scale(const KernelId kernel_id, const char* kernel_label) {
                             scaled_grad.d_mll_d_hp_gamma_vec(i_dim) / x_scale, unit_grad.d_mll_d_hp_gamma_vec(i_dim)));
 
         gpflash::OptzOptions from_optimum_opts = optz_opts;
-        from_optimum_opts.use_multistart = false;
+        from_optimum_opts.n_ind_optz = 1;
         from_optimum_opts.hp_val_init_struct = rescale_hp_val(unit_fit_result.hp_val_struct, x_scale);
         const gpflash::MllOptzResult scaled_fit_result =
                 gpflash::select_hp_with_max_mll(scaled_data, from_optimum_opts);
@@ -269,8 +274,8 @@ bool test_input_scale(const KernelId kernel_id, const char* kernel_label) {
 bool test_fit_and_posterior(const KernelId kernel_id, const char* kernel_label) {
     const std::string name = std::string("fit_and_posterior: ") + kernel_label;
     gpflash::TrainingData train_data = make_train_data(/*n_train=*/12, /*x_scale=*/1.0, 0.1);
-    train_data.sig2_f_val = -1.0;
-    train_data.sig2_f_grad = -1.0;
+    train_data.sig2_f_val = gpflash::NoiseSpec::estimated();
+    train_data.sig2_f_grad = gpflash::NoiseSpec::estimated();
     const gpflash::GpPosterior posterior = gpflash::fit_and_make_posterior(train_data, make_optz_opts(kernel_id));
 
     double max_err = 0.0;
@@ -305,11 +310,11 @@ bool test_symmetry_fit(const KernelId kernel_id, const char* kernel_label, const
     train_data.X_ndim_ntrain_mat = draw_uniform_mat(rng, 2, n_train);
     train_data.X_ndim_ntrain_mat.row(0) += 0.1;
     train_data.f_val_train_vec.set_size(n_train);
-    train_data.f_grad_train_ndimwder_ntrainwder_mat.set_size(2, n_train);
+    train_data.f_grad_train_nder_ntrainwder_mat.set_size(2, n_train);
     for (int i_train = 0; i_train < n_train; ++i_train) {
         const arma::vec x_vec = train_data.X_ndim_ntrain_mat.col(i_train);
         train_data.f_val_train_vec(i_train) = calc_f_val(x_vec);
-        train_data.f_grad_train_ndimwder_ntrainwder_mat.col(i_train) = calc_f_grad_vec(x_vec);
+        train_data.f_grad_train_nder_ntrainwder_mat.col(i_train) = calc_f_grad_vec(x_vec);
     }
     train_data.sig2_f_val = 1e-6;
     train_data.sig2_f_grad = 1e-5;
@@ -349,7 +354,7 @@ bool test_periodic_fit() {
     const arma::mat Phase_ndim_ntrain_mat = two_pi * train_data.X_ndim_ntrain_mat;
     train_data.f_val_train_vec =
             (arma::sin(Phase_ndim_ntrain_mat.row(0)) + 0.5 * arma::cos(Phase_ndim_ntrain_mat.row(1))).t();
-    train_data.f_grad_train_ndimwder_ntrainwder_mat = arma::join_cols(
+    train_data.f_grad_train_nder_ntrainwder_mat = arma::join_cols(
             two_pi * arma::cos(Phase_ndim_ntrain_mat.row(0)), -0.5 * two_pi * arma::sin(Phase_ndim_ntrain_mat.row(1)));
     train_data.sig2_f_val = 1e-6;
     train_data.sig2_f_grad = 1e-5;

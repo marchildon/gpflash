@@ -47,7 +47,7 @@ def calc_mean_rounding_tol(regressor, X_post_mat):
     gp = regressor.gp_
     X_train_mat, y_train_vec = regressor.X_train_, regressor.y_train_
     n_post = X_post_mat.shape[0]
-    cov_prior_mat = gp.posterior().eval_prior(np.vstack([X_post_mat, X_train_mat]).T).cov_prior_mat
+    cov_prior_mat = gp.posterior().eval_prior(np.vstack([X_post_mat, X_train_mat])).cov_prior_mat
     Sigma = cov_prior_mat[n_post:, n_post:] + np.diag(gp.calc_leave_one_out().nugget_noise_vec)
     lin_sol_sigma_residual_vec = np.linalg.solve(Sigma, y_train_vec - gp.hp_beta_vec()[0])  # the constant mean model
     term_scale = np.abs(cov_prior_mat[:n_post, n_post:] * lin_sol_sigma_residual_vec).sum(1).max()
@@ -61,18 +61,21 @@ def test_sklearn_estimator_checks(estimator, check):
 
 def test_parameters_reach_gpflash(data):
     X_train_mat, y_train_vec, _ = data
-    regressor = GpFlashRegressor(kernel="sq_exp", mean_model_degree=1, sig2_f_val=0.01, n_ind_optz=3)
+    regressor = GpFlashRegressor(
+        kernel="sq_exp", mean_model_degree=1, sig2_f_val=0.01, n_ind_optz=3, n_ind_optz_at_once=2
+    )
     optz_opts = regressor.fit(X_train_mat, y_train_vec).gp_.optz_opts()
-    assert optz_opts.model_options.kernel_id == gpflash.KernelId.SqExp
+    assert optz_opts.model_options.kernel_spec == gpflash.KernelId.SqExp
     assert list(optz_opts.model_options.mean_model_degree_vec) == [1]
-    assert optz_opts.use_multistart and optz_opts.n_ind_optz == 3
+    assert optz_opts.n_ind_optz == 3
+    assert optz_opts.n_ind_optz_at_once == 2
     # A known noise variance, held: each training point's noise variance and nugget, at least the noise.
     assert np.all(regressor.gp_.calc_leave_one_out().nugget_noise_vec >= 0.01)
     assert regressor.mll_ == regressor.gp_.mll()
     # A KernelId works as its name does, and one optimization is not a multistart.
     by_id = GpFlashRegressor(kernel=gpflash.KernelId.SqExp).fit(X_train_mat, y_train_vec)
-    assert by_id.gp_.kernel_id() == gpflash.KernelId.SqExp
-    assert not by_id.gp_.optz_opts().use_multistart
+    assert by_id.gp_.kernel_spec() == gpflash.KernelId.SqExp
+    assert by_id.gp_.optz_opts().n_ind_optz == 1
 
 
 @pytest.mark.parametrize(
@@ -98,17 +101,21 @@ def test_x_spread_reaches_gpflash(data, x_spread_method, method_enum):
 
 
 def test_x_scale_vec_reaches_gpflash(data):
-    # x_scale_vec is the spread, broadcast from one entry, in place of the method.
+    # x_scale_vec is the spread, broadcast from one entry.
     X_train_mat, y_train_vec, _ = data
-    regressor = GpFlashRegressor(x_spread_method="mad", x_scale_vec=[2.0]).fit(X_train_mat, y_train_vec)
+    regressor = GpFlashRegressor(x_scale_vec=[2.0]).fit(X_train_mat, y_train_vec)
     np.testing.assert_array_equal(regressor.gp_.optz_opts().x_scale_vec, [2.0])
     np.testing.assert_array_equal(regressor.gp_.mll_optz_result().x_spread_vec, [2.0, 2.0])
+    with pytest.raises(gpflash.InvalidInputError, match="Set one of the two"):
+        GpFlashRegressor(x_spread_method="mad", x_scale_vec=[2.0]).fit(X_train_mat, y_train_vec)
 
 
 def test_invalid_parameters_are_refused_at_fit(data):
     X_train_mat, y_train_vec, _ = data
     with pytest.raises(ValueError, match="n_ind_optz"):
         GpFlashRegressor(n_ind_optz=0).fit(X_train_mat, y_train_vec)
+    with pytest.raises(ValueError, match="n_ind_optz_at_once"):
+        GpFlashRegressor(n_ind_optz_at_once=0).fit(X_train_mat, y_train_vec)
     with pytest.raises(TypeError, match="kernel"):
         GpFlashRegressor(kernel=3).fit(X_train_mat, y_train_vec)  # pyright: ignore[reportArgumentType]
     with pytest.raises(ValueError, match="x_spread_method"):
@@ -146,7 +153,8 @@ def test_sample_y(regressor, data):
 
 
 @pytest.mark.parametrize(
-    ("sig2_f_val", "x_spread_method"), [(-1.0, "none"), (0.0, "none"), (0.01, "none"), (-1.0, "percentile_range")]
+    ("sig2_f_val", "x_spread_method"),
+    [("estimate", "none"), (0.0, "none"), (0.01, "none"), ("estimate", "percentile_range")],
 )
 def test_pickle_rebuilds_the_posterior(data, sig2_f_val, x_spread_method):
     # The loaded regressor rebuilds the posterior from the data and hyperparameters, for an estimated, a zero and a

@@ -15,9 +15,9 @@ rng = np.random.default_rng(0)
 X_train_mat = rng.random((80, 2))
 f_val_train_vec = eval_target(X_train_mat) + noise_stddev * rng.standard_normal(80)
 
-# The Matern 5/2 kernel and a constant mean, unless OptzOptions says otherwise. A negative sig2_f_val estimates the
+# The Matern 5/2 kernel and a constant mean, unless OptzOptions says otherwise. sig2_f_val="estimate" estimates the
 # noise.
-gp = gpflash.GaussianProcess().fit(X_train_mat, f_val_train_vec, sig2_f_val=-1.0)
+gp = gpflash.GaussianProcess().fit(X_train_mat, f_val_train_vec, sig2_f_val="estimate")
 
 X_post_mat = rng.random((200, 2))
 prediction = gp.predict(X_post_mat)

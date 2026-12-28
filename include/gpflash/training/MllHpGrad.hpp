@@ -14,11 +14,12 @@ namespace gpflash {
 
 struct MllHpGrad {
     // One block per hyperparameter group, matching HpVal's layout.
-    arma::vec d_mll_d_hp_gamma_vec;       // (n_dim), every kernel
-    arma::vec d_mll_d_hp_kern_extra_vec;  // (n_hp_kern_extra) in the kernel's order, empty when it has none
+    arma::vec d_mll_d_hp_gamma_vec;        // (n_hp_gamma), every kernel
+    arma::vec d_mll_d_hp_kern_extra_vec;   // (n_hp_kern_extra) in the kernel's order, empty when it has none
+    arma::vec d_mll_d_hp_kern_weight_vec;  // (n_term - 1) for a sum of products of kernels, empty otherwise
 
     // The variances. d_mll_d_hp_sig2_k is zero where hp_sig2_k takes its closed form: noise-free data without
-    // OptzOptions::hp_sig2_k_fixed. With a known noise variance per point (TrainingData::sig2_f_val_vec),
+    // OptzOptions::hp_sig2_k.fixed_val_vec. Where TrainingData::sig2_f_val gives a variance per point,
     // d_mll_d_hp_sig2_f_val is the derivative with respect to a uniform shift of every noise variance.
     double d_mll_d_hp_sig2_k = 0.0;
     double d_mll_d_hp_sig2_f_val = 0.0;
@@ -31,6 +32,8 @@ namespace detail {
 inline void check_mll_hp_grad(const MllHpGrad& mll_hp_grad_struct, const char* caller) {
     check_all_finite_vals(mll_hp_grad_struct.d_mll_d_hp_gamma_vec, "MllHpGrad::d_mll_d_hp_gamma_vec", caller);
     check_all_finite_vals(mll_hp_grad_struct.d_mll_d_hp_kern_extra_vec, "MllHpGrad::d_mll_d_hp_kern_extra_vec", caller);
+    check_all_finite_vals(
+            mll_hp_grad_struct.d_mll_d_hp_kern_weight_vec, "MllHpGrad::d_mll_d_hp_kern_weight_vec", caller);
 
     check_finite_val(mll_hp_grad_struct.d_mll_d_hp_sig2_k, "MllHpGrad::d_mll_d_hp_sig2_k", caller);
     check_finite_val(mll_hp_grad_struct.d_mll_d_hp_sig2_f_val, "MllHpGrad::d_mll_d_hp_sig2_f_val", caller);

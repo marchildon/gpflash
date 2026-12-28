@@ -21,6 +21,7 @@
 #include "gpflash/posterior_cache/CacheInfo.hpp"            // CacheInfo, check_cache_info
 #include "gpflash/posterior_cache/CacheInputHash.hpp"       // fnv1a_bytes, fnv1a_offset_basis, fnv1a_prime
 #include "gpflash/posterior_cache/Hdf5Store.hpp"            // cache_error, the array and string helpers
+#include "gpflash/posterior_cache/KernelTermEncoding.hpp"   // to_kern_term_code_vec, to_kernel_spec
 #include "gpflash/posterior_cache/PosteriorModelInfo.hpp"   // PosteriorModelInfo
 #include "gpflash/posterior_cache/PosteriorPrecompute.hpp"  // the arrays named below
 
@@ -39,7 +40,7 @@ namespace cache {
 // Two things never change: the header_u64 array name and slot 0 holding the major version. They are how a reader of
 // any version recognizes a GpFlash cache and reports a foreign one.
 constexpr int cache_format_version = 1;
-constexpr int cache_format_minor_version = 3;
+constexpr int cache_format_minor_version = 4;
 
 // A "slot" is a scalar's fixed position in a header vector: slot_x indexes the element carrying x. The trailing
 // entry counts the slots, so no length is hand-written. Every value stores as u64 or double whatever its C++
@@ -78,13 +79,18 @@ enum CacheIntegerIndex : arma::uword {
     slot_has_sig2_f_val_vec,        // whether the noise variances were given per point, then stored as sig2_f_val_vec
     slot_n_post_cond_obs_max,       // observations the kernel nugget leaves room for (PosteriorBuildOptions)
     slot_has_mean_model_var_data,   // whether L_Sigma^-1 Basis is stored, as lin_sol_L_Basis_nrow_nbasis_mat
-    slot_has_f_grad,                // 1.2: whether the model is gradient-enhanced: n_dim + 1 rows of Sigma per point
+    slot_has_f_grad,                // 1.2: whether the model is gradient-enhanced
     slot_is_sig2_f_val_estimated,   // 1.2: whether the fit estimated the noise variance on the values
     slot_is_sig2_f_grad_estimated,  // 1.2: and on the gradients
     slot_content_hash,              // 1.2: the hash of the rest of the file, CacheInfo::content_hash
     slot_n_train_w_der,             // 1.3: the points with derivatives, 0 for all n_train
-    slot_n_dim_w_der,               // 1.3: the inputs with derivatives, 0 for all n_dim
+    slot_n_der,                     // 1.3: the inputs with derivatives, 0 for all n_dim
     slot_has_sig2_f_grad_vec,       // 1.3: whether the derivatives' noise was given per input, as sig2_f_grad_vec
+    slot_n_mean_model_term,         // 1.4: the mean model's products, stored as mean_model_power_ndim_nterm_mat
+    slot_has_fixed_mean_model_weights,  // 1.4: whether hp_beta_vec was given rather than solved
+    slot_n_kern_term,  // 1.4: the terms of a sum of products of kernels, 0 for the one kernel of slot_kernel_id
+    slot_has_idx_train_w_der_vec,  // 1.4: whether the points with derivatives are listed, as idx_train_w_der_vec
+    slot_has_idx_dim_w_der_vec,    // 1.4: whether the inputs with derivatives are listed, as idx_dim_w_der_vec
 
     n_cache_integer_slots
 };
@@ -113,10 +119,11 @@ struct CacheHeaderLengths {
     arma::uword n_real_slots;
 };
 constexpr CacheHeaderLengths cache_header_lengths_by_minor_version[] = {
-        {slot_format_minor_version, slot_kmat_eta},   // 1.0: no minor version slot, no nugget slots
-        {slot_has_f_grad, slot_sig2_f_grad},          // 1.1: no gradient slots
-        {slot_n_train_w_der, n_cache_real_slots},     // 1.2: every derivative, with one noise variance
-        {n_cache_integer_slots, n_cache_real_slots},  // 1.3
+        {slot_format_minor_version, slot_kmat_eta},    // 1.0: no minor version slot, no nugget slots
+        {slot_has_f_grad, slot_sig2_f_grad},           // 1.1: no gradient slots
+        {slot_n_train_w_der, n_cache_real_slots},      // 1.2: every derivative, with one noise variance
+        {slot_n_mean_model_term, n_cache_real_slots},  // 1.3: one kernel, no products of powers, and solved weights
+        {n_cache_integer_slots, n_cache_real_slots},   // 1.4
 };
 static_assert(
         std::extent<decltype(cache_header_lengths_by_minor_version)>::value == cache_format_minor_version + 1
@@ -134,6 +141,11 @@ constexpr const char* header_real_name = "header_real";
 constexpr const char* note_name = "note";
 constexpr const char* sig2_f_val_vec_name = "sig2_f_val_vec";
 constexpr const char* sig2_f_grad_vec_name = "sig2_f_grad_vec";
+constexpr const char* idx_train_w_der_vec_name = "idx_train_w_der_vec";
+constexpr const char* idx_dim_w_der_vec_name = "idx_dim_w_der_vec";
+constexpr const char* kern_term_code_vec_name = "kern_term_code_vec";
+constexpr const char* hp_kern_weight_vec_name = "hp_kern_weight_vec";
+constexpr const char* mean_model_power_mat_name = "mean_model_power_ndim_nterm_mat";
 constexpr const char* lin_sol_L_Basis_name = "lin_sol_L_Basis_ntrain_nbasis_mat";
 
 // ── CacheInfo <-> the file ───────────────────────────────────────────────────
@@ -145,18 +157,21 @@ inline CacheInfo make_cache_info(
         const gpflash::detail::PosteriorPrecompute& post_precompute,
         const std::string& note,
         const bool file_has_variance_data) {
+    const KernMatRowLayout& kern_mat_row_layout = post_precompute.kern_mat_row_layout;
     CacheInfo cache_info;
     cache_info.post_model_info = post_model_info;
     cache_info.format_version = cache_format_version;
     cache_info.format_minor_version = cache_format_minor_version;
     cache_info.has_sig2_f_val_vec = !post_model_info.sig2_f_val_vec.is_empty();
     cache_info.has_sig2_f_grad_vec = !post_model_info.sig2_f_grad_vec.is_empty();
-    cache_info.n_dim = post_precompute.n_dim;
-    cache_info.n_train = post_precompute.n_train;
+    cache_info.n_dim = kern_mat_row_layout.n_dim;
+    cache_info.n_train = kern_mat_row_layout.n_train;
     cache_info.n_feature = post_precompute.n_feature;
-    cache_info.has_f_grad = post_precompute.has_f_grad();
-    cache_info.n_train_w_der = post_precompute.n_train_w_der;
-    cache_info.n_dim_w_der = post_precompute.n_dim_w_der;
+    cache_info.has_f_grad = kern_mat_row_layout.has_f_grad();
+    cache_info.n_train_w_der = kern_mat_row_layout.n_train_w_der;
+    cache_info.n_der = kern_mat_row_layout.n_der;
+    cache_info.has_idx_train_w_der_vec = kern_mat_row_layout.idx_point_given_ptr != nullptr;
+    cache_info.has_idx_dim_w_der_vec = kern_mat_row_layout.der_inputs_ptr != nullptr;
     cache_info.version_major = GPFLASH_VERSION_MAJOR;
     cache_info.version_minor = GPFLASH_VERSION_MINOR;
     cache_info.version_patch = GPFLASH_VERSION_PATCH;
@@ -164,26 +179,28 @@ inline CacheInfo make_cache_info(
     cache_info.saved_unix_time_s = static_cast<arma::u64>(std::time(nullptr));
     cache_info.has_variance_data = file_has_variance_data;
     // Absent from a precompute loaded from a file of format 1.0, which cannot regain it.
-    cache_info.has_mean_model_var_data = file_has_variance_data && post_precompute.mean_model.n_basis() > 0
+    cache_info.has_mean_model_var_data = file_has_variance_data && post_precompute.mean_model.n_weight_solved() > 0
             && !post_precompute.L_mean_model_gram_mat_lower.is_empty();
     cache_info.hp_sig2_k = post_precompute.hp_sig2_k;
+    cache_info.n_kern_term = calc_n_stored_kern_term(post_model_info.kernel_spec);
     cache_info.has_mean_model_constant = post_precompute.mean_model.has_constant;
+    cache_info.n_mean_model_term = static_cast<int>(post_precompute.mean_model.power_ndim_nterm_mat.n_cols);
+    cache_info.has_fixed_mean_model_weights = post_precompute.mean_model.has_fixed_weights;
     cache_info.symmetry_kind = to_symmetry_kind(post_precompute.symmetry_spec);
     cache_info.note = note;
 
     return cache_info;
 }
 
-// Every header slot beside the CacheInfo field it carries, so the writer and the reader walk one list.
-// integer_slot_operation(slot, field) takes each integer slot, whatever the field's C++ type, and
-// real_slot_operation(slot, field) each real one.
+// Every header slot beside the CacheInfo field it carries, so the writer and the reader walk one list. slot_kernel_id
+// is apart, as a KernelSpec has no field for it. integer_slot_operation(slot, field) takes each integer slot, whatever
+// the field's C++ type, and real_slot_operation(slot, field) each real one.
 template <class CacheInfoT, class IntegerSlotOperation, class RealSlotOperation>
 inline void apply_to_header_slots(
         CacheInfoT& cache_info,
         IntegerSlotOperation&& integer_slot_operation,
         RealSlotOperation&& real_slot_operation) {
     integer_slot_operation(slot_format_version, cache_info.format_version);
-    integer_slot_operation(slot_kernel_id, cache_info.post_model_info.kernel_id);
     integer_slot_operation(slot_n_dim, cache_info.n_dim);
     integer_slot_operation(slot_n_train, cache_info.n_train);
     integer_slot_operation(slot_n_feature, cache_info.n_feature);
@@ -206,8 +223,13 @@ inline void apply_to_header_slots(
     integer_slot_operation(slot_is_sig2_f_grad_estimated, cache_info.post_model_info.is_sig2_f_grad_estimated);
     integer_slot_operation(slot_content_hash, cache_info.content_hash);
     integer_slot_operation(slot_n_train_w_der, cache_info.n_train_w_der);
-    integer_slot_operation(slot_n_dim_w_der, cache_info.n_dim_w_der);
+    integer_slot_operation(slot_n_der, cache_info.n_der);
     integer_slot_operation(slot_has_sig2_f_grad_vec, cache_info.has_sig2_f_grad_vec);
+    integer_slot_operation(slot_n_mean_model_term, cache_info.n_mean_model_term);
+    integer_slot_operation(slot_has_fixed_mean_model_weights, cache_info.has_fixed_mean_model_weights);
+    integer_slot_operation(slot_n_kern_term, cache_info.n_kern_term);
+    integer_slot_operation(slot_has_idx_train_w_der_vec, cache_info.has_idx_train_w_der_vec);
+    integer_slot_operation(slot_has_idx_dim_w_der_vec, cache_info.has_idx_dim_w_der_vec);
 
     real_slot_operation(slot_hp_sig2_k, cache_info.hp_sig2_k);
     real_slot_operation(slot_mll, cache_info.post_model_info.mll);
@@ -248,7 +270,9 @@ inline void fill_header_vecs(
             });
     // A count that covers every point or every input is stored as 0, as a file without the slot reads.
     if (cache_info.n_train_w_der == cache_info.n_train) integer_header_vec_out(slot_n_train_w_der) = 0;
-    if (cache_info.n_dim_w_der == cache_info.n_dim) integer_header_vec_out(slot_n_dim_w_der) = 0;
+    if (cache_info.n_der == cache_info.n_dim) integer_header_vec_out(slot_n_der) = 0;
+
+    integer_header_vec_out(slot_kernel_id) = to_stored_kernel_id(cache_info.post_model_info.kernel_spec);
 
     // An older file's content hash is over its own, shorter headers.
     const CacheHeaderLengths& header_lengths = cache_header_lengths_by_minor_version[cache_info.format_minor_version];
@@ -269,6 +293,9 @@ inline void save_cache_info(const std::string& path, const CacheInfo& cache_info
         save_array(path, sig2_f_val_vec_name, cache_info.post_model_info.sig2_f_val_vec, caller);
     if (cache_info.has_sig2_f_grad_vec)
         save_array(path, sig2_f_grad_vec_name, cache_info.post_model_info.sig2_f_grad_vec, caller);
+    if (cache_info.n_kern_term > 0)
+        save_array(
+                path, kern_term_code_vec_name, to_kern_term_code_vec(cache_info.post_model_info.kernel_spec), caller);
 }
 
 // Every scalar the file carries, read and validated. The only place they are read, so all readers agree.
@@ -326,24 +353,67 @@ inline CacheInfo load_cache_info(const std::string& path, const char* caller) {
             [&real_header_vec](const CacheRealIndex slot, double& field) { field = real_header_vec(slot); });
     // CacheInfo holds actual counts, so the 0 that fill_header_vecs writes for all is resolved.
     if (cache_info.has_f_grad && cache_info.n_train_w_der == 0) cache_info.n_train_w_der = cache_info.n_train;
-    if (cache_info.has_f_grad && cache_info.n_dim_w_der == 0) cache_info.n_dim_w_der = cache_info.n_dim;
+    if (cache_info.has_f_grad && cache_info.n_der == 0) cache_info.n_der = cache_info.n_dim;
     cache_info.note = load_string(path, note_name);
     if (cache_info.has_sig2_f_val_vec)
         load_array(path, sig2_f_val_vec_name, cache_info.post_model_info.sig2_f_val_vec, caller);
     if (cache_info.has_sig2_f_grad_vec)
         load_array(path, sig2_f_grad_vec_name, cache_info.post_model_info.sig2_f_grad_vec, caller);
+    if (cache_info.n_kern_term == 0) {
+        kernel::KernelId kernel_id = kernel::KernelId::End;
+        fill_from_integer_slot(integer_header_vec(slot_kernel_id), kernel_id);
+        cache_info.post_model_info.kernel_spec = kernel_id;
+    } else {
+        arma::u64_vec kern_term_code_vec;
+        load_array(path, kern_term_code_vec_name, kern_term_code_vec, caller);
+        cache_info.post_model_info.kernel_spec = to_kernel_spec(kern_term_code_vec, caller);
+    }
 
     // Unwrapped: these came off disk, so this is input validation and must run in release too.
     check_cache_info(cache_info, caller);
     return cache_info;
 }
 
+// ── The lists of the points and inputs with derivatives ──────────────────────
+// As TrainingData gives them, from the form a posterior keeps them in. The caller has checked that there is a list.
+inline arma::u64_vec to_idx_train_w_der_u64_vec(const gpflash::detail::PosteriorPrecompute& post_precompute) {
+    const KernMatRowLayout& kern_mat_row_layout = post_precompute.kern_mat_row_layout;
+    const arma::uvec idx_train_w_der_vec =
+            kern_mat_row_layout.idx_point_given_ptr->head(static_cast<arma::uword>(kern_mat_row_layout.n_train_w_der));
+    return arma::conv_to<arma::u64_vec>::from(idx_train_w_der_vec);
+}
+inline arma::u64_vec to_idx_dim_w_der_u64_vec(const gpflash::detail::PosteriorPrecompute& post_precompute) {
+    return arma::conv_to<arma::u64_vec>::from(post_precompute.kern_mat_row_layout.der_inputs_ptr->idx_dim_vec);
+}
+
+// One of the lists, read and checked: different indices of the n_point_or_dim points or inputs, and not the first ones
+// in order, for which a file holds no list.
+inline arma::uvec load_idx_w_der_vec(
+        const std::string& path,
+        const char* array_name,
+        const int n_w_der,
+        const int n_point_or_dim,
+        const char* caller) {
+    arma::u64_vec idx_u64_vec;
+    load_array(path, array_name, idx_u64_vec, caller);
+    const arma::u64_vec idx_unique_vec = arma::unique(idx_u64_vec);
+    const arma::uvec idx_vec = arma::conv_to<arma::uvec>::from(idx_u64_vec);
+    if (idx_vec.n_elem != static_cast<arma::uword>(n_w_der) || idx_unique_vec.n_elem != idx_vec.n_elem
+        || arma::any(idx_u64_vec >= static_cast<arma::u64>(n_point_or_dim))
+        || gpflash::detail::is_identity_order(idx_vec))
+        throw cache_error(
+                caller,
+                path + " holds an " + array_name + " that does not fit its header; it was probably corrupted or "
+                       "hand-edited");
+    return idx_vec;
+}
+
 // ── The array list ───────────────────────────────────────────────────────────
 // The record of which arrays a file holds and what each is called. array_operation(array_name, data_array) is
 // applied to every array, save and load passing their own, so neither can carry a name the other does not, and
 // each stored name sits beside the member it carries. Beside the list rather than in it, each written only where a
-// header flag marks it: L_Sigma, stored packed, lin_sol_L_Basis_ntrain_nbasis_mat, sig2_f_val_vec and
-// sig2_f_grad_vec.
+// header flag marks it: L_Sigma, stored packed, lin_sol_L_Basis_ntrain_nbasis_mat, mean_model_power_ndim_nterm_mat,
+// kern_term_code_vec, hp_kern_weight_vec, sig2_f_val_vec, sig2_f_grad_vec, idx_train_w_der_vec and idx_dim_w_der_vec.
 template <class PrecomputeT, class ArrayOperation>
 inline void apply_to_named_arrays(PrecomputeT& post_precompute, ArrayOperation&& array_operation) {
     array_operation("x_center_vec", post_precompute.x_center_vec);
@@ -376,6 +446,11 @@ inline bool is_gpflash_cache_file(const std::string& path) {
             note_name,
             sig2_f_val_vec_name,
             sig2_f_grad_vec_name,
+            idx_train_w_der_vec_name,
+            idx_dim_w_der_vec_name,
+            mean_model_power_mat_name,
+            kern_term_code_vec_name,
+            hp_kern_weight_vec_name,
             lin_sol_L_Basis_name,
             L_Sigma_packed_name};
     const gpflash::detail::PosteriorPrecompute names_only_precompute;
@@ -451,6 +526,13 @@ inline arma::u64 calc_content_hash(
     if (cache_info.has_sig2_f_grad_vec) hasher.add_array(cache_info.post_model_info.sig2_f_grad_vec);
     apply_to_named_arrays(
             post_precompute, [&hasher](const char*, const auto& data_array) { hasher.add_array(data_array); });
+    if (cache_info.has_idx_train_w_der_vec) hasher.add_array(to_idx_train_w_der_u64_vec(post_precompute));
+    if (cache_info.has_idx_dim_w_der_vec) hasher.add_array(to_idx_dim_w_der_u64_vec(post_precompute));
+    if (cache_info.n_mean_model_term > 0) hasher.add_array(post_precompute.mean_model.power_ndim_nterm_mat);
+    if (cache_info.n_kern_term > 0) {
+        hasher.add_array(to_kern_term_code_vec(cache_info.post_model_info.kernel_spec));
+        hasher.add_array(post_precompute.hp_kern_weight_vec);
+    }
     // The factor's lower triangle, column by column, as it is packed, from wherever its buffer holds it.
     if (cache_info.has_variance_data) {
         const gpflash::detail::ReservedCholFactor& L_factor = post_precompute.L_Sigma_factor;
@@ -491,24 +573,27 @@ inline void unpack_lower_inplace(arma::mat& mat_lower) {
 // The arrays load one at a time, so these confirm they describe one model: a file whose parts disagree would
 // otherwise index out of bounds with Armadillo's checks off. One check per rule, so a failure names what is wrong.
 inline void check_loaded_array_shapes(
+        const kernel::KernelBase& kern_fun,
         const gpflash::detail::PosteriorPrecompute& post_precompute,
         const int n_train_stored,
         const int n_feature_stored,
         const SymmetryKind symmetry_kind_stored,
         const char* caller) {
-    const arma::uword n_train_uword = post_precompute.n_train;  // the declared type does the conversion
-    const arma::uword n_row_uword = static_cast<arma::uword>(post_precompute.n_row());
+    const KernMatRowLayout& kern_mat_row_layout = post_precompute.kern_mat_row_layout;
+    const arma::uword n_train_uword = kern_mat_row_layout.n_train;  // the declared type does the conversion
+    const arma::uword n_row_uword = static_cast<arma::uword>(kern_mat_row_layout.n_row());
 
     // The counts read off the arrays.
-    gpflash::detail::check_positive_count(post_precompute.n_train, "PosteriorPrecompute::n_train", caller);
+    gpflash::detail::check_positive_count(
+            kern_mat_row_layout.n_train, "PosteriorPrecompute::kern_mat_row_layout.n_train", caller);
     gpflash::detail::check_positive_count(post_precompute.n_feature, "PosteriorPrecompute::n_feature", caller);
 
     // The file's own copy of the shape against what the arrays actually are.
-    if (post_precompute.n_train != n_train_stored)
+    if (kern_mat_row_layout.n_train != n_train_stored)
         throw cache_error(
                 caller,
                 "stored n_train of " + std::to_string(n_train_stored) + " but the arrays hold "
-                        + std::to_string(post_precompute.n_train));
+                        + std::to_string(kern_mat_row_layout.n_train));
     if (post_precompute.n_feature != n_feature_stored)
         throw cache_error(
                 caller,
@@ -520,17 +605,37 @@ inline void check_loaded_array_shapes(
         constexpr const char* stale_hint = "The file's parts disagree, so it was probably truncated or hand-edited.";
         gpflash::detail::check_vec_len(data_vec, n_expected, vec_name, caller, stale_hint);
     };
-    check_len(post_precompute.x_center_vec, post_precompute.n_dim, "PosteriorPrecompute::x_center_vec");
-    check_len(post_precompute.hp_gamma_vec, post_precompute.n_dim, "PosteriorPrecompute::hp_gamma_vec");
-    // The mean model degrees set the mean model weights' length, so they are validated first.
-    mean::check_mean_model(post_precompute.mean_model, post_precompute.n_dim, caller);
+    check_len(post_precompute.x_center_vec, kern_mat_row_layout.n_dim, "PosteriorPrecompute::x_center_vec");
+    check_len(
+            post_precompute.hp_gamma_vec,
+            kern_fun.n_hp_gamma(kern_mat_row_layout.n_dim),
+            "PosteriorPrecompute::hp_gamma_vec");
+    // A sum of products of kernels reads these during the load, before check_posterior_precompute sees them.
+    if (kern_fun.sum_of_products()) {
+        const int n_feature_expected = kern_fun.calc_n_feature(kern_mat_row_layout.n_dim);
+        if (post_precompute.n_feature != n_feature_expected)
+            throw cache_error(
+                    caller,
+                    "the arrays hold n_feature of " + std::to_string(post_precompute.n_feature) + " but "
+                            + kern_fun.kernel_name() + " has " + std::to_string(n_feature_expected));
+        check_len(
+                post_precompute.hp_kern_extra_vec,
+                kern_fun.n_hp_kern_extra(kern_mat_row_layout.n_dim),
+                "PosteriorPrecompute::hp_kern_extra_vec");
+        check_len(
+                post_precompute.hp_kern_weight_vec,
+                kern_fun.n_hp_kern_weight(),
+                "PosteriorPrecompute::hp_kern_weight_vec");
+    }
+    // The mean model sets its weights' length, so it is validated first.
+    mean::check_mean_model(post_precompute.mean_model, kern_mat_row_layout.n_dim, caller);
     check_len(post_precompute.hp_beta_vec, post_precompute.mean_model.n_basis(), "PosteriorPrecompute::hp_beta_vec");
     check_len(post_precompute.ydot_train_sq_norm_vec, n_train_uword, "PosteriorPrecompute::ydot_train_sq_norm_vec");
     check_len(
             post_precompute.lin_sol_sigma_residual_vec, n_row_uword, "PosteriorPrecompute::lin_sol_sigma_residual_vec");
     // A mirror exactly where the header records a symmetry, one sign per input dimension.
     const bool has_mirror_stored = symmetry_kind_stored != SymmetryKind::None;
-    const arma::uword n_mirror_sign_expected = has_mirror_stored ? post_precompute.n_dim : 0;
+    const arma::uword n_mirror_sign_expected = has_mirror_stored ? kern_mat_row_layout.n_dim : 0;
     check_len(
             post_precompute.symmetry_spec.mirror_sign_vec,
             n_mirror_sign_expected,

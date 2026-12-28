@@ -25,7 +25,7 @@ using ObjectiveFun = std::function<double(const arma::vec& ln_hp_vec, arma::vec*
 // Why a local solve stopped. Only EvalBudgetSpent is a reason to raise max_evals.
 enum class OptzStopReason {
     ToleranceMet,     // the backend's step or objective tolerance fired
-    EvalBudgetSpent,  // OptzOptions::max_evals ran out
+    EvalBudgetSpent,  // OptzOptions::local_optz.max_evals ran out
     RoundoffLimited,  // the backend could not improve further in floating point
     Failed,           // the start raised a numerical failure, in the MLL or the backend; no minimizer
     End,              // one past the last, for check_enum_val

@@ -1,13 +1,14 @@
 /** SqExp.hpp -- squared exponential kernel. */
 #pragma once
 
-#include "gpflash/kernels/SqExpLoops.hpp"           // SqExpLoops
+#include "gpflash/kernels/ProfileLoops.hpp"         // ProfileLoops
+#include "gpflash/kernels/SqExpProfile.hpp"         // SqExpProfile
 #include "gpflash/kernels/radial/KernelRadial.hpp"  // KernelRadial
 
 namespace gpflash {
 namespace kernel {
 
-class SqExp final : public SqExpLoops<KernelRadial> {
+class SqExp final : public ProfileLoops<KernelRadial, SqExpProfile> {
    public:
     const char* kernel_name() const override { return "sq_exp"; }
     KernelId kernel_id() const override { return KernelId::SqExp; }

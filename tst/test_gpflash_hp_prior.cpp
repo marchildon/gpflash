@@ -1,4 +1,4 @@
-// Priors on the hyperparameters (OptzOptions::hp_gamma_prior and the others), with which the fit maximizes the MLL
+// Priors on the hyperparameters (OptzOptions::length_scale_prior and the others), with which the fit maximizes the MLL
 // plus the log prior. What this file asserts, each behavior in its own function:
 //
 //   1) no_prior_unchanged       without a prior on a searched block, the objective and its gradient are the MLL's bit
@@ -22,6 +22,8 @@
 //                               result carries every prior
 //  11) mixed_prior_grad_vs_fd   a prior on hp_gamma alone, with both variances searched: the gradient against
 //                               differences, the variance entries the MLL's bit for bit, the hp_gamma entries not
+//  12) prior_on_every_block     the log prior and the objective's gradient with a prior on every block of a
+//                               gradient-enhanced sum of kernels
 #include <armadillo>
 #include <cmath>
 #include <cstdio>
@@ -33,7 +35,7 @@
 #include "gpflash/optimization/HpOptimizer.hpp"       // select_hp_with_max_mll
 #include "gpflash/optimization/MllOptzObjective.hpp"  // MllOptzObjective, the objective a prior changes
 #include "gpflash/optimization/MultistartReport.hpp"  // to_multistart_report_string
-#include "gpflash/training/EvalMllDispatch.hpp"       // eval_mll
+#include "gpflash/training/EvalMll.hpp"               // eval_mll
 
 using gpflash::HpPrior;
 using gpflash::HpPriorKind;
@@ -48,9 +50,8 @@ namespace {
 constexpr int kNdim = 2;
 constexpr int kNtrain = 25;
 
-// Values of a smooth function at random points in [0, 1]^n_dim, with the noise variance sig2_f_val (< 0 to estimate
-// it).
-gpflash::TrainingData make_train_data(std::mt19937_64& rng, const int n_dim, const double sig2_f_val) {
+// Values of a smooth function at random points in [0, 1]^n_dim, with the noise sig2_f_val.
+gpflash::TrainingData make_train_data(std::mt19937_64& rng, const int n_dim, const gpflash::NoiseSpec& sig2_f_val) {
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = draw_uniform_mat(rng, n_dim, kNtrain, 0.0, 1.0);
     train_data.f_val_train_vec = arma::sin(3.0 * train_data.X_ndim_ntrain_mat.row(0).t());
@@ -61,16 +62,8 @@ gpflash::TrainingData make_train_data(std::mt19937_64& rng, const int n_dim, con
 
 gpflash::OptzOptions make_optz_opts() {
     gpflash::OptzOptions optz_opts;
-    optz_opts.model_options.kernel_id = KernelId::SqExp;
+    optz_opts.model_options.kernel_spec = KernelId::SqExp;
     return optz_opts;
-}
-
-HpPrior make_log_normal_prior(const double ln_mean, const double ln_stddev) {
-    HpPrior hp_prior;
-    hp_prior.kind = HpPriorKind::LogNormal;
-    hp_prior.ln_mean = ln_mean;
-    hp_prior.ln_stddev = ln_stddev;
-    return hp_prior;
 }
 
 // ln of the log-normal density at quantity_val, written out.
@@ -80,33 +73,19 @@ double calc_log_normal_ln_density(const double quantity_val, const double ln_mea
             - (ln_quantity_val - ln_mean) * (ln_quantity_val - ln_mean) / (2.0 * ln_stddev * ln_stddev);
 }
 
-// A prior of kind with its two parameters, in the order its fields are declared; the half-Cauchy reads only param_a.
-HpPrior make_prior(const HpPriorKind kind, const double param_a, const double param_b) {
-    HpPrior hp_prior;
-    hp_prior.kind = kind;
-    if (kind == HpPriorKind::Gamma) {
-        hp_prior.concentration = param_a;
-        hp_prior.rate = param_b;
-    } else if (kind == HpPriorKind::HalfCauchy) {
-        hp_prior.scale = param_a;
-    } else if (kind == HpPriorKind::Normal) {
-        hp_prior.mean = param_a;
-        hp_prior.stddev = param_b;
+// ln of the prior's density at quantity_val, written out from its definition.
+double calc_ln_density(const HpPrior& hp_prior, const double quantity_val) {
+    if (hp_prior.kind == HpPriorKind::Gamma)
+        return std::log(
+                std::pow(hp_prior.rate, hp_prior.concentration) * std::pow(quantity_val, hp_prior.concentration - 1.0)
+                * std::exp(-hp_prior.rate * quantity_val) / std::tgamma(hp_prior.concentration));
+    if (hp_prior.kind == HpPriorKind::HalfCauchy) {
+        const double ratio_val = quantity_val / hp_prior.scale;
+        return std::log(2.0 / (arma::datum::pi * hp_prior.scale * (1.0 + ratio_val * ratio_val)));
     }
-    return hp_prior;
-}
-
-// ln of the kind's density at quantity_val, written out from its definition.
-double calc_ln_density(const HpPriorKind kind, const double quantity_val, const double param_a, const double param_b) {
-    if (kind == HpPriorKind::Gamma)
-        return std::log(
-                std::pow(param_b, param_a) * std::pow(quantity_val, param_a - 1.0) * std::exp(-param_b * quantity_val)
-                / std::tgamma(param_a));
-    if (kind == HpPriorKind::HalfCauchy)
-        return std::log(
-                2.0 / (arma::datum::pi * param_a * (1.0 + (quantity_val / param_a) * (quantity_val / param_a))));
-    const double deviation_val = (quantity_val - param_a) / param_b;
-    return std::log(std::exp(-0.5 * deviation_val * deviation_val) / (param_b * std::sqrt(2.0 * arma::datum::pi)));
+    const double deviation_val = (quantity_val - hp_prior.mean) / hp_prior.stddev;
+    return std::log(
+            std::exp(-0.5 * deviation_val * deviation_val) / (hp_prior.stddev * std::sqrt(2.0 * arma::datum::pi)));
 }
 
 // The objective's gradient against differences.
@@ -122,14 +101,15 @@ double calc_grad_fd_err(const gpflash::detail::MllOptzObjective& optz_objective,
 
 // ── 1) to 3) The objective ───────────────────────────────────────────────────
 
-// Known noise, so the hp_sig2_f_val prior is not read; hp_gamma_prior is unset, so its invalid ln_stddev is not read.
+// Known noise, so the hp_sig2_f_val prior is not read; length_scale_prior is unset, so its invalid ln_stddev is not
+// read.
 bool test_no_prior_unchanged() {
     std::mt19937_64 rng(1);
     const gpflash::TrainingData train_data = make_train_data(rng, kNdim, /*sig2_f_val=*/0.01);
     const gpflash::OptzOptions optz_opts = make_optz_opts();
     gpflash::OptzOptions unread_prior_optz_opts = optz_opts;
-    unread_prior_optz_opts.hp_sig2_f_val_prior = make_log_normal_prior(/*ln_mean=*/-4.0, /*ln_stddev=*/1.0);
-    unread_prior_optz_opts.hp_gamma_prior.ln_stddev = -1.0;
+    unread_prior_optz_opts.hp_sig2_f_val.prior = HpPrior::log_normal(/*ln_mean=*/-4.0, /*ln_stddev=*/1.0);
+    unread_prior_optz_opts.length_scale_prior.ln_stddev = -1.0;
 
     const gpflash::detail::MllOptzObjective optz_objective(train_data, optz_opts, "test");
     const gpflash::detail::MllOptzObjective unread_prior_optz_objective(train_data, unread_prior_optz_opts, "test");
@@ -154,11 +134,11 @@ bool test_no_prior_unchanged() {
 
 bool test_ln_prior_matches_density() {
     std::mt19937_64 rng(2);
-    const gpflash::TrainingData train_data = make_train_data(rng, kNdim, /*sig2_f_val=*/-1.0);
+    const gpflash::TrainingData train_data = make_train_data(rng, kNdim, gpflash::NoiseSpec::estimated());
     gpflash::OptzOptions optz_opts = make_optz_opts();
-    optz_opts.hp_gamma_prior = make_log_normal_prior(/*ln_mean=*/0.3, /*ln_stddev=*/1.7);
-    optz_opts.hp_sig2_k_prior = make_log_normal_prior(/*ln_mean=*/-0.2, /*ln_stddev=*/0.9);
-    optz_opts.hp_sig2_f_val_prior = make_log_normal_prior(/*ln_mean=*/-4.0, /*ln_stddev=*/1.0);
+    optz_opts.length_scale_prior = HpPrior::log_normal(/*ln_mean=*/0.3, /*ln_stddev=*/1.7);
+    optz_opts.hp_sig2_k.prior = HpPrior::log_normal(/*ln_mean=*/-0.2, /*ln_stddev=*/0.9);
+    optz_opts.hp_sig2_f_val.prior = HpPrior::log_normal(/*ln_mean=*/-4.0, /*ln_stddev=*/1.0);
     const gpflash::detail::MllOptzObjective optz_objective(train_data, optz_opts, "test");
     const arma::vec hp_vec = {1.7, 2.3, 0.8, 0.01};
     const gpflash::detail::MllOptzObjective::ObjectiveEval objective_eval =
@@ -177,16 +157,16 @@ bool test_ln_prior_matches_density() {
     return report("ln_prior_matches_density", pass, detail.c_str());
 }
 
-bool test_prior_grad_vs_fd(const char* name, const double sig2_f_val) {
+bool test_prior_grad_vs_fd(const char* name, const gpflash::NoiseSpec& sig2_f_val) {
     std::mt19937_64 rng(3);
     const gpflash::TrainingData train_data = make_train_data(rng, kNdim, sig2_f_val);
     gpflash::OptzOptions optz_opts = make_optz_opts();
     optz_opts.model_options.cond_max = gpflash_test::kCondMaxFd;
-    optz_opts.hp_gamma_prior = make_log_normal_prior(/*ln_mean=*/0.3, /*ln_stddev=*/1.7);
+    optz_opts.length_scale_prior = HpPrior::log_normal(/*ln_mean=*/0.3, /*ln_stddev=*/1.7);
     arma::vec hp_vec = {1.7, 2.3};
-    if (sig2_f_val < 0.0) {
-        optz_opts.hp_sig2_k_prior = make_log_normal_prior(/*ln_mean=*/-0.2, /*ln_stddev=*/0.9);
-        optz_opts.hp_sig2_f_val_prior = make_log_normal_prior(/*ln_mean=*/-4.0, /*ln_stddev=*/1.0);
+    if (sig2_f_val.is_estimated()) {
+        optz_opts.hp_sig2_k.prior = HpPrior::log_normal(/*ln_mean=*/-0.2, /*ln_stddev=*/0.9);
+        optz_opts.hp_sig2_f_val.prior = HpPrior::log_normal(/*ln_mean=*/-4.0, /*ln_stddev=*/1.0);
         hp_vec = {1.7, 2.3, 0.8, 0.01};
     }
     const gpflash::detail::MllOptzObjective optz_objective(train_data, optz_opts, "test");
@@ -198,6 +178,43 @@ bool test_prior_grad_vs_fd(const char* name, const double sig2_f_val) {
     return report(name, pass, detail.c_str());
 }
 
+// A prior on every block of a gradient-enhanced sum of kernels whose noise variances are both estimated.
+bool test_prior_on_every_block() {
+    std::mt19937_64 rng(4);
+    gpflash::TrainingData train_data = make_train_data(rng, kNdim, gpflash::NoiseSpec::estimated());
+    train_data.f_grad_train_nder_ntrainwder_mat =
+            gpflash_test::draw_uniform_mat(rng, kNdim, train_data.X_ndim_ntrain_mat.n_cols, -1.0, 1.0);
+    train_data.sig2_f_grad = gpflash::NoiseSpec::estimated();
+    gpflash::OptzOptions optz_opts;
+    optz_opts.model_options.kernel_spec = KernelId::RatQuad + KernelId::SqExp;
+    optz_opts.model_options.cond_max = gpflash_test::kCondMaxFd;
+    optz_opts.length_scale_prior = HpPrior::log_normal(/*ln_mean=*/0.3, /*ln_stddev=*/1.7);
+    optz_opts.hp_kern_extra.prior = HpPrior::log_normal(/*ln_mean=*/0.6, /*ln_stddev=*/0.8);
+    optz_opts.hp_sig2_k.prior = HpPrior::log_normal(/*ln_mean=*/-0.2, /*ln_stddev=*/0.9);
+    optz_opts.hp_sig2_f_val.prior = HpPrior::log_normal(/*ln_mean=*/-4.0, /*ln_stddev=*/1.0);
+    optz_opts.hp_sig2_f_grad.prior = HpPrior::log_normal(/*ln_mean=*/-3.0, /*ln_stddev=*/1.2);
+    optz_opts.hp_kern_weight.prior = HpPrior::log_normal(/*ln_mean=*/0.1, /*ln_stddev=*/0.5);
+    const gpflash::detail::MllOptzObjective optz_objective(train_data, optz_opts, "test");
+
+    // hp_gamma of both kernels, then one entry per block, in HpBlock order.
+    const arma::vec hp_vec = {1.7, 2.3, 0.9, 1.2, 2.0, 0.8, 0.01, 0.03, 0.6};
+    double ln_prior_ref = 0.0;
+    for (int i_hp = 0; i_hp < 4; ++i_hp) ln_prior_ref += calc_log_normal_ln_density(1.0 / hp_vec(i_hp), 0.3, 1.7);
+    ln_prior_ref += calc_log_normal_ln_density(hp_vec(4), 0.6, 0.8);
+    ln_prior_ref += calc_log_normal_ln_density(hp_vec(5), -0.2, 0.9);
+    ln_prior_ref += calc_log_normal_ln_density(hp_vec(6), -4.0, 1.0);
+    ln_prior_ref += calc_log_normal_ln_density(hp_vec(7), -3.0, 1.2);
+    ln_prior_ref += calc_log_normal_ln_density(hp_vec(8), 0.1, 0.5);
+
+    const double ln_prior_val = optz_objective.calc_objective_eval(arma::log(hp_vec), /*eval_grad=*/false).ln_prior_val;
+    const double ln_prior_err = std::fabs(ln_prior_val / ln_prior_ref - 1.0);
+    const double grad_err = calc_grad_fd_err(optz_objective, arma::log(hp_vec));
+    const bool pass = optz_objective.hp_optz_layout().n_hp_optz() == static_cast<int>(hp_vec.n_elem)
+            && ln_prior_err < gpflash_test::kTolAltPath && grad_err < gpflash_test::kTolFdGrad;
+    const std::string detail = "ln prior rel err " + format_err(ln_prior_err) + ", grad " + format_err(grad_err);
+    return report("prior_on_every_block", pass, detail.c_str());
+}
+
 // ── 4) and 5) The fit ────────────────────────────────────────────────────────
 
 // Noise-free and one-dimensional, so hp_gamma is the only searched entry and a grid covers the search.
@@ -205,7 +222,7 @@ bool test_prior_optimum_vs_grid() {
     std::mt19937_64 rng(4);
     const gpflash::TrainingData train_data = make_train_data(rng, /*n_dim=*/1, /*sig2_f_val=*/0.0);
     gpflash::OptzOptions optz_opts = make_optz_opts();
-    optz_opts.hp_gamma_prior = make_log_normal_prior(/*ln_mean=*/std::log(2.0), /*ln_stddev=*/0.25);
+    optz_opts.length_scale_prior = HpPrior::log_normal(/*ln_mean=*/std::log(2.0), /*ln_stddev=*/0.25);
     const gpflash::MllOptzResult map_optz_result = gpflash::select_hp_with_max_mll(train_data, optz_opts);
     const double ln_hp_gamma_map = std::log(map_optz_result.hp_val_struct.hp_gamma_vec(0));
 
@@ -229,10 +246,10 @@ bool test_prior_optimum_vs_grid() {
 
 bool test_prior_result_reports() {
     std::mt19937_64 rng(5);
-    const gpflash::TrainingData train_data = make_train_data(rng, kNdim, /*sig2_f_val=*/-1.0);
+    const gpflash::TrainingData train_data = make_train_data(rng, kNdim, gpflash::NoiseSpec::estimated());
     gpflash::OptzOptions optz_opts = make_optz_opts();
-    optz_opts.hp_gamma_prior = make_log_normal_prior(/*ln_mean=*/0.3, /*ln_stddev=*/1.7);
-    optz_opts.hp_sig2_f_val_prior = make_log_normal_prior(/*ln_mean=*/-4.0, /*ln_stddev=*/1.0);
+    optz_opts.length_scale_prior = HpPrior::log_normal(/*ln_mean=*/0.3, /*ln_stddev=*/1.7);
+    optz_opts.hp_sig2_f_val.prior = HpPrior::log_normal(/*ln_mean=*/-4.0, /*ln_stddev=*/1.0);
     const gpflash::MllOptzResult mll_optz_result = gpflash::select_hp_with_max_mll(train_data, optz_opts);
     const double mll_ref =
             gpflash::eval_mll(train_data, mll_optz_result.hp_val_struct, mll_optz_result.model_options).mll;
@@ -253,10 +270,10 @@ bool test_prior_result_reports() {
 bool test_prior_refusals() {
     std::mt19937_64 rng(6);
     const gpflash::TrainingData train_data = make_train_data(rng, kNdim, /*sig2_f_val=*/0.0);
-    // A prior of any kind on the hp_gamma block (OptzOptions::hp_gamma_prior), not a prior of the Gamma kind.
+    // A prior of any kind on the hp_gamma block (OptzOptions::length_scale_prior), not a prior of the Gamma kind.
     const auto rejects_gamma_prior = [&](const HpPrior& hp_prior) {
         gpflash::OptzOptions optz_opts = make_optz_opts();
-        optz_opts.hp_gamma_prior = hp_prior;
+        optz_opts.length_scale_prior = hp_prior;
         return gpflash_test::rejects([&] { gpflash::select_hp_with_max_mll(train_data, optz_opts); });
     };
     HpPrior invalid_kind_prior;
@@ -264,31 +281,25 @@ bool test_prior_refusals() {
 
     // Noise-free data gives hp_sig2_k in closed form unless it is fixed.
     gpflash::OptzOptions sig2_k_prior_optz_opts = make_optz_opts();
-    sig2_k_prior_optz_opts.hp_sig2_k_prior = make_log_normal_prior(/*ln_mean=*/0.0, /*ln_stddev=*/1.0);
+    sig2_k_prior_optz_opts.hp_sig2_k.prior = HpPrior::log_normal(/*ln_mean=*/0.0, /*ln_stddev=*/1.0);
     const bool rejects_closed_form_sig2_k_prior =
             gpflash_test::rejects([&] { gpflash::select_hp_with_max_mll(train_data, sig2_k_prior_optz_opts); });
-    sig2_k_prior_optz_opts.hp_sig2_k_fixed = 1.0;
+    sig2_k_prior_optz_opts.hp_sig2_k.fixed_val_vec = 1.0;
     const gpflash::MllOptzResult fixed_sig2_k_result =
             gpflash::select_hp_with_max_mll(train_data, sig2_k_prior_optz_opts);
 
     const double kNan = std::numeric_limits<double>::quiet_NaN();
     const double kInf = std::numeric_limits<double>::infinity();
-    const bool rejects_new_kinds = rejects_gamma_prior(make_prior(HpPriorKind::Gamma, 0.0, 1.0))
-            && rejects_gamma_prior(make_prior(HpPriorKind::Gamma, 2.0, -1.0))
-            && rejects_gamma_prior(make_prior(HpPriorKind::Gamma, kNan, 1.0))
-            && rejects_gamma_prior(make_prior(HpPriorKind::Gamma, kInf, 1.0))
-            && rejects_gamma_prior(make_prior(HpPriorKind::Gamma, 2.0, kInf))
-            && rejects_gamma_prior(make_prior(HpPriorKind::HalfCauchy, 0.0, /*unread=*/1.0))
-            && rejects_gamma_prior(make_prior(HpPriorKind::HalfCauchy, kInf, /*unread=*/1.0))
-            && rejects_gamma_prior(make_prior(HpPriorKind::Normal, kNan, 1.0))
-            && rejects_gamma_prior(make_prior(HpPriorKind::Normal, kInf, 1.0))
-            && rejects_gamma_prior(make_prior(HpPriorKind::Normal, 0.0, kInf))
-            && rejects_gamma_prior(make_prior(HpPriorKind::Normal, 0.0, 0.0));
-    const bool pass = rejects_new_kinds
-            && rejects_gamma_prior(make_log_normal_prior(/*ln_mean=*/0.0, /*ln_stddev=*/0.0))
-            && rejects_gamma_prior(make_log_normal_prior(/*ln_mean=*/0.0, /*ln_stddev=*/-1.0))
-            && rejects_gamma_prior(make_log_normal_prior(std::numeric_limits<double>::quiet_NaN(), 1.0))
-            && rejects_gamma_prior(make_log_normal_prior(0.0, std::numeric_limits<double>::infinity()))
+    const bool rejects_new_kinds = rejects_gamma_prior(HpPrior::gamma(0.0, 1.0))
+            && rejects_gamma_prior(HpPrior::gamma(2.0, -1.0)) && rejects_gamma_prior(HpPrior::gamma(kNan, 1.0))
+            && rejects_gamma_prior(HpPrior::gamma(kInf, 1.0)) && rejects_gamma_prior(HpPrior::gamma(2.0, kInf))
+            && rejects_gamma_prior(HpPrior::half_cauchy(0.0)) && rejects_gamma_prior(HpPrior::half_cauchy(kInf))
+            && rejects_gamma_prior(HpPrior::normal(kNan, 1.0)) && rejects_gamma_prior(HpPrior::normal(kInf, 1.0))
+            && rejects_gamma_prior(HpPrior::normal(0.0, kInf)) && rejects_gamma_prior(HpPrior::normal(0.0, 0.0));
+    const bool pass = rejects_new_kinds && rejects_gamma_prior(HpPrior::log_normal(/*ln_mean=*/0.0, /*ln_stddev=*/0.0))
+            && rejects_gamma_prior(HpPrior::log_normal(/*ln_mean=*/0.0, /*ln_stddev=*/-1.0))
+            && rejects_gamma_prior(HpPrior::log_normal(std::numeric_limits<double>::quiet_NaN(), 1.0))
+            && rejects_gamma_prior(HpPrior::log_normal(0.0, std::numeric_limits<double>::infinity()))
             && rejects_gamma_prior(invalid_kind_prior) && rejects_closed_form_sig2_k_prior
             && !fixed_sig2_k_result.has_hp_prior();
     return report("prior_refusals", pass);
@@ -296,23 +307,22 @@ bool test_prior_refusals() {
 
 // One kind on every block, noisy so all three are searched: the log prior against the densities, hp_gamma's in the
 // length scale 1 / hp_gamma, and the objective's gradient against differences.
-bool test_kinds_match_density(const char* name, const HpPriorKind kind, const double param_a, const double param_b) {
+bool test_kinds_match_density(const char* name, const HpPrior& hp_prior) {
     std::mt19937_64 rng(7);
-    const gpflash::TrainingData train_data = make_train_data(rng, kNdim, /*sig2_f_val=*/-1.0);
+    const gpflash::TrainingData train_data = make_train_data(rng, kNdim, gpflash::NoiseSpec::estimated());
     gpflash::OptzOptions optz_opts = make_optz_opts();
     optz_opts.model_options.cond_max = gpflash_test::kCondMaxFd;
-    optz_opts.hp_gamma_prior = make_prior(kind, param_a, param_b);
-    optz_opts.hp_sig2_k_prior = make_prior(kind, param_a, param_b);
-    optz_opts.hp_sig2_f_val_prior = make_prior(kind, param_a, param_b);
+    optz_opts.length_scale_prior = hp_prior;
+    optz_opts.hp_sig2_k.prior = hp_prior;
+    optz_opts.hp_sig2_f_val.prior = hp_prior;
     const gpflash::detail::MllOptzObjective optz_objective(train_data, optz_opts, "test");
     const arma::vec hp_vec = {1.7, 2.3, 0.8, 0.05};
     const double ln_prior_val = optz_objective.calc_objective_eval(arma::log(hp_vec), /*eval_grad=*/false).ln_prior_val;
 
     double ln_prior_ref = 0.0;
-    for (int i_dim = 0; i_dim < kNdim; ++i_dim)
-        ln_prior_ref += calc_ln_density(kind, 1.0 / hp_vec(i_dim), param_a, param_b);
-    ln_prior_ref += calc_ln_density(kind, hp_vec(2), param_a, param_b);
-    ln_prior_ref += calc_ln_density(kind, hp_vec(3), param_a, param_b);
+    for (int i_dim = 0; i_dim < kNdim; ++i_dim) ln_prior_ref += calc_ln_density(hp_prior, 1.0 / hp_vec(i_dim));
+    ln_prior_ref += calc_ln_density(hp_prior, hp_vec(2));
+    ln_prior_ref += calc_ln_density(hp_prior, hp_vec(3));
 
     const double ln_prior_err = std::fabs(ln_prior_val - ln_prior_ref) / std::fabs(ln_prior_ref);
     const double grad_err = calc_grad_fd_err(optz_objective, arma::log(hp_vec));
@@ -330,10 +340,10 @@ bool test_unread_prior_refused() {
     std::mt19937_64 rng(8);
     const gpflash::TrainingData train_data = make_train_data(rng, kNdim, /*sig2_f_val=*/0.01);
     gpflash::OptzOptions sig2_k_optz_opts = make_optz_opts();
-    sig2_k_optz_opts.hp_sig2_k_fixed = 1.0;
-    sig2_k_optz_opts.hp_sig2_k_prior = make_log_normal_prior(/*ln_mean=*/0.0, /*ln_stddev=*/-1.0);
+    sig2_k_optz_opts.hp_sig2_k.fixed_val_vec = 1.0;
+    sig2_k_optz_opts.hp_sig2_k.prior = HpPrior::log_normal(/*ln_mean=*/0.0, /*ln_stddev=*/-1.0);
     gpflash::OptzOptions sig2_f_val_optz_opts = make_optz_opts();
-    sig2_f_val_optz_opts.hp_sig2_f_val_prior = make_log_normal_prior(/*ln_mean=*/0.0, /*ln_stddev=*/-1.0);
+    sig2_f_val_optz_opts.hp_sig2_f_val.prior = HpPrior::log_normal(/*ln_mean=*/0.0, /*ln_stddev=*/-1.0);
 
     const bool pass = gpflash_test::rejects([&] { gpflash::select_hp_with_max_mll(train_data, sig2_k_optz_opts); })
             && gpflash_test::rejects([&] { gpflash::select_hp_with_max_mll(train_data, sig2_f_val_optz_opts); });
@@ -343,11 +353,11 @@ bool test_unread_prior_refused() {
 // Noisy, so hp_sig2_k and hp_sig2_f_val are searched without a prior while hp_gamma has one.
 bool test_mixed_prior_grad_vs_fd() {
     std::mt19937_64 rng(9);
-    const gpflash::TrainingData train_data = make_train_data(rng, kNdim, /*sig2_f_val=*/-1.0);
+    const gpflash::TrainingData train_data = make_train_data(rng, kNdim, gpflash::NoiseSpec::estimated());
     gpflash::OptzOptions optz_opts = make_optz_opts();
     optz_opts.model_options.cond_max = gpflash_test::kCondMaxFd;
     const gpflash::detail::MllOptzObjective mll_objective(train_data, optz_opts, "test");
-    optz_opts.hp_gamma_prior = make_prior(HpPriorKind::Gamma, 3.0, 6.0);
+    optz_opts.length_scale_prior = HpPrior::gamma(3.0, 6.0);
     const gpflash::detail::MllOptzObjective optz_objective(train_data, optz_opts, "test");
     const arma::vec ln_hp_vec = arma::log(arma::vec{1.7, 2.3, 0.8, 0.01});
 
@@ -368,7 +378,7 @@ bool test_mixed_prior_grad_vs_fd() {
 // At ln q = 400, q is finite but (q / scale)^2 overflows; the density then falls as 1 / q^2, so ln p ~ -2 ln q and its
 // derivative ~ -2. At ln q = -400 the derivative is ~ 0.
 bool test_half_cauchy_huge_quantity() {
-    const HpPrior hp_prior = make_prior(HpPriorKind::HalfCauchy, 0.1, /*unread=*/0.0);
+    const HpPrior hp_prior = HpPrior::half_cauchy(0.1);
     const double ln_prior_const = gpflash::detail::calc_ln_prior_const(hp_prior);
     constexpr double kLnQuantity = 400.0;
     const double ln_prior_val = gpflash::detail::calc_ln_prior_val(hp_prior, ln_prior_const, kLnQuantity);
@@ -388,7 +398,7 @@ bool test_half_cauchy_huge_quantity() {
 bool test_prior_hash() {
     const auto calc_hash = [](const HpPrior& hp_prior) {
         gpflash::OptzOptions optz_opts = make_optz_opts();
-        optz_opts.hp_sig2_k_prior = hp_prior;
+        optz_opts.hp_sig2_k.prior = hp_prior;
         return gpflash::detail::calc_hp_prior_hash(optz_opts);
     };
     // Each field of HpPrior, by the kind that reads it.
@@ -437,19 +447,20 @@ int main() {
     std::printf("== GpFlash hyperparameter priors ==\n");
     bool ok = test_no_prior_unchanged();
     ok &= test_ln_prior_matches_density();
+    ok &= test_prior_on_every_block();
     ok &= test_prior_grad_vs_fd("prior_grad_vs_fd/noise_free", /*sig2_f_val=*/0.0);
-    ok &= test_prior_grad_vs_fd("prior_grad_vs_fd/noisy", /*sig2_f_val=*/-1.0);
+    ok &= test_prior_grad_vs_fd("prior_grad_vs_fd/noisy", gpflash::NoiseSpec::estimated());
     ok &= test_prior_optimum_vs_grid();
     ok &= test_prior_result_reports();
     ok &= test_prior_refusals();
     // Typical settings: Gamma(3, 6) on the length scale, a half-Cauchy of scale 0.1, and a normal. Then a gamma with
     // concentration < 1, unbounded as the quantity goes to 0, and a normal whose mean is negative, which a variance
     // cannot reach.
-    ok &= test_kinds_match_density("kinds_match_density/gamma", HpPriorKind::Gamma, 3.0, 6.0);
-    ok &= test_kinds_match_density("kinds_match_density/half_cauchy", HpPriorKind::HalfCauchy, 0.1, /*unread=*/0.0);
-    ok &= test_kinds_match_density("kinds_match_density/normal", HpPriorKind::Normal, 1.0, 0.5);
-    ok &= test_kinds_match_density("kinds_match_density/gamma_below_1", HpPriorKind::Gamma, 0.5, 2.0);
-    ok &= test_kinds_match_density("kinds_match_density/normal_negative_mean", HpPriorKind::Normal, -0.5, 0.4);
+    ok &= test_kinds_match_density("kinds_match_density/gamma", HpPrior::gamma(3.0, 6.0));
+    ok &= test_kinds_match_density("kinds_match_density/half_cauchy", HpPrior::half_cauchy(0.1));
+    ok &= test_kinds_match_density("kinds_match_density/normal", HpPrior::normal(1.0, 0.5));
+    ok &= test_kinds_match_density("kinds_match_density/gamma_below_1", HpPrior::gamma(0.5, 2.0));
+    ok &= test_kinds_match_density("kinds_match_density/normal_negative_mean", HpPrior::normal(-0.5, 0.4));
     ok &= test_half_cauchy_huge_quantity();
     ok &= test_prior_hash();
     ok &= test_unread_prior_refused();

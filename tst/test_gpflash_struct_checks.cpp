@@ -9,7 +9,7 @@
  *   1) field_checks           the core/Errors.hpp primitives, called with literals
  *   2) assembly_postconditions   PreconScales, EtaTerms, KernelAssembly
  *   3) training_postconditions   CholTerms, MllHpGrad, MllResult
- *   4) gradient_postconditions   KernTermHpGrad, EtaTermHpGrad, HpGradInputs
+ *   4) gradient_postconditions   KernTermHpGrad, KernHpGrad, HpGradInputs
  *   5) cache_checks            PosteriorPrecompute, CacheInfo
  *   6) query_checks            PosteriorOptions, PosteriorResult
  *   optimization/'s checks are tested beside that tier, in test_gpflash_local_optz, _multistart, _search_space
@@ -23,7 +23,7 @@
 
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/assembly/CholTerms.hpp"
-#include "gpflash/assembly/EtaTermHpGrad.hpp"
+#include "gpflash/assembly/KernHpGrad.hpp"
 #include "gpflash/assembly/KernTermHpGrad.hpp"
 #include "gpflash/assembly/KernelAssembly.hpp"
 #include "gpflash/core/Errors.hpp"
@@ -148,7 +148,7 @@ bool test_assembly_postconditions(const char* name) {
         // column of 3 pairs.
         gpflash::detail::KernelAssembly mirrored_partial = mirrored;
         mirrored_partial.kern_mat_row_layout = gpflash::detail::make_kern_mat_row_layout(
-                /*n_train=*/3, /*n_dim=*/2, /*n_train_w_der=*/1, /*n_dim_w_der=*/1);
+                /*n_train=*/3, /*n_dim=*/2, /*n_train_w_der=*/1, /*n_der=*/1);
         mirrored_partial.Buffer_mat = arma::eye<arma::mat>(4, 4);
         mirrored_partial.kern_common_mirror_packed_vec = arma::ones<arma::vec>(n_mirror_packed_ref + 2 * 3);
         check_kernel_assembly(mirrored_partial, "test");
@@ -291,7 +291,7 @@ bool test_assembly_postconditions(const char* name) {
 
 gpflash::detail::CholTerms valid_chol_terms() {
     gpflash::detail::CholTerms chol_terms;
-    chol_terms.hp_beta_vec = {0.5};
+    chol_terms.mean_model_weights.hp_beta_vec = {0.5};
     chol_terms.lin_sol_L_residual_vec = arma::ones<arma::vec>(4);
     chol_terms.lin_sol_L_residual_sq_norm = 4.0;
     chol_terms.ln_det = -1.25;  // ln|Sigma| is any finite number
@@ -309,6 +309,7 @@ bool test_training_postconditions(const char* name) {
     gpflash::MllResult mll_result;
     mll_result.mll = -12.5;
     mll_result.hp_beta_vec = {0.5};
+    mll_result.hp_sig2_k = 1.5;
     mll_result.mll_hp_grad_struct = mll_hp_grad_struct;
 
     const bool accepted = accepts([&] {
@@ -341,7 +342,7 @@ bool test_training_postconditions(const char* name) {
             }),
             rejects([&] {
                 gpflash::detail::CholTerms chol_terms = valid_chol_terms();
-                chol_terms.hp_beta_vec = {kNan};
+                chol_terms.mean_model_weights.hp_beta_vec = {kNan};
                 check_chol_terms(chol_terms, "test");
             })};
 
@@ -380,7 +381,7 @@ bool test_training_postconditions(const char* name) {
             }),
             rejects([&] {
                 gpflash::MllResult broken = mll_result;
-                broken.hp_sig2_k = -1.0;  // a variance
+                broken.hp_sig2_k = 0.0;  // the variance used, never zero
                 check_mll_result(broken, "test");
             }),
             rejects([&] {
@@ -412,18 +413,18 @@ bool test_training_postconditions(const char* name) {
 // ── 4) the MLL gradient inputs and terms ─────────────────────────────────────
 
 bool test_gradient_postconditions(const char* name) {
-    using gpflash::detail::check_eta_term_hp_grad;
+    using gpflash::detail::check_kern_hp_grad;
     using gpflash::detail::check_kern_term_hp_grad;
     using gpflash::kernel::check_hp_grad_inputs;
 
     const int n_dim = 2, n_train = 5;
 
     gpflash::detail::KernTermHpGrad kern_term_hp_grad;
-    kern_term_hp_grad.d_mll_d_hp_gamma_vec = arma::ones<arma::vec>(n_dim);
+    kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_gamma_vec = arma::ones<arma::vec>(n_dim);
     kern_term_hp_grad.active_row_kern_common_rdot_vec = arma::ones<arma::vec>(n_train);
 
-    gpflash::detail::EtaTermHpGrad eta_term_hp_grad;
-    eta_term_hp_grad.d_mll_d_hp_gamma_vec = arma::ones<arma::vec>(n_dim);
+    gpflash::detail::KernHpGrad kern_hp_grad;
+    kern_hp_grad.d_mll_d_hp_gamma_vec = arma::ones<arma::vec>(n_dim);
 
     gpflash::kernel::HpGradInputs hp_grad_inputs;
     hp_grad_inputs.hp_gamma_vec = arma::ones<arma::vec>(n_dim);
@@ -435,7 +436,7 @@ bool test_gradient_postconditions(const char* name) {
 
     const bool accepted = accepts([&] {
         check_kern_term_hp_grad(kern_term_hp_grad, "test");
-        check_eta_term_hp_grad(eta_term_hp_grad, "test");
+        check_kern_hp_grad(kern_hp_grad, "test");
         check_hp_grad_inputs(hp_grad_inputs, "test");
     });
 
@@ -447,12 +448,12 @@ bool test_gradient_postconditions(const char* name) {
             }),
             rejects([&] {
                 gpflash::detail::KernTermHpGrad broken = kern_term_hp_grad;
-                broken.d_mll_d_hp_gamma_vec(0) = kInf;
+                broken.kern_hp_grad.d_mll_d_hp_gamma_vec(0) = kInf;
                 check_kern_term_hp_grad(broken, "test");
             }),
             rejects([&] {
                 gpflash::detail::KernTermHpGrad broken = kern_term_hp_grad;
-                broken.d_mll_d_hp_kern_extra_vec = {kNan};
+                broken.kern_hp_grad.d_mll_d_hp_kern_extra_vec = {kNan};
                 check_kern_term_hp_grad(broken, "test");
             }),
             rejects([&] {
@@ -462,14 +463,19 @@ bool test_gradient_postconditions(const char* name) {
                 check_kern_term_hp_grad(broken, "test");
             }),
             rejects([&] {
-                gpflash::detail::EtaTermHpGrad broken = eta_term_hp_grad;
+                gpflash::detail::KernHpGrad broken = kern_hp_grad;
                 broken.d_mll_d_hp_gamma_vec(1) = kNan;
-                check_eta_term_hp_grad(broken, "test");
+                check_kern_hp_grad(broken, "test");
             }),
             rejects([&] {
-                gpflash::detail::EtaTermHpGrad broken = eta_term_hp_grad;
+                gpflash::detail::KernHpGrad broken = kern_hp_grad;
                 broken.d_mll_d_hp_kern_extra_vec = {kNan};
-                check_eta_term_hp_grad(broken, "test");
+                check_kern_hp_grad(broken, "test");
+            }),
+            rejects([&] {
+                gpflash::detail::KernHpGrad broken = kern_hp_grad;
+                broken.d_mll_d_hp_kern_weight_vec = {kInf};
+                check_kern_hp_grad(broken, "test");
             })};
 
     // The layout, X and the length scales agree, or the MLL gradient loops read past a block.
@@ -535,10 +541,10 @@ bool test_gradient_postconditions(const char* name) {
 
 // ── 5) posterior_cache/ ───────────────────────────────────────────────────────────
 
-// n_feature must map back to n_dim through the kernel, which for a radial kernel means they are equal.
+// n_feature must be the kernel's count for n_dim, which for a radial kernel is n_dim.
 gpflash::detail::PosteriorPrecompute valid_precompute(const int n_dim) {
     gpflash::detail::PosteriorPrecompute post_precompute;
-    post_precompute.n_dim = n_dim;
+    post_precompute.kern_mat_row_layout.n_dim = n_dim;
     post_precompute.n_feature = n_dim;
     post_precompute.x_center_vec = arma::zeros<arma::vec>(n_dim);
     post_precompute.hp_gamma_vec = arma::ones<arma::vec>(n_dim);
@@ -550,7 +556,7 @@ gpflash::detail::PosteriorPrecompute valid_precompute(const int n_dim) {
 gpflash::cache::CacheInfo valid_cache_info() {
     gpflash::cache::CacheInfo cache_info;
     cache_info.format_version = 1;
-    cache_info.post_model_info.kernel_id = gpflash::kernel::KernelId::SqExp;
+    cache_info.post_model_info.kernel_spec = gpflash::kernel::KernelId::SqExp;
     cache_info.n_train = 7;
     cache_info.n_dim = 3;
     cache_info.n_feature = 3;
@@ -615,7 +621,7 @@ bool test_cache_checks(const char* name) {
             rejects([&] {
                 // Every width consistent with n_dim = 0, so only the count is wrong.
                 gpflash::detail::PosteriorPrecompute broken = valid_precompute(n_dim);
-                broken.n_dim = 0;
+                broken.kern_mat_row_layout.n_dim = 0;
                 broken.n_feature = 0;
                 broken.hp_gamma_vec.reset();
                 broken.mean_model.degree_vec.reset();
@@ -682,8 +688,8 @@ bool test_cache_checks(const char* name) {
     bool is_kernel_refused = false;
     try {
         gpflash::detail::PosteriorPrecompute broken = valid_precompute(n_dim);
-        broken.n_train_w_der = 2;
-        broken.n_dim_w_der = 1;
+        broken.kern_mat_row_layout.n_train_w_der = 2;
+        broken.kern_mat_row_layout.n_der = 1;
         check_posterior_precompute(gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::Matern32), broken, "test");
     } catch (const gpflash::ErrorInvalidInput& error) {
         is_kernel_refused = std::string(error.what()).find("cannot fit the gradients") != std::string::npos;
@@ -697,7 +703,7 @@ bool test_cache_checks(const char* name) {
             }),
             rejects([&] {
                 gpflash::cache::CacheInfo broken = valid_cache_info();
-                broken.post_model_info.kernel_id =
+                broken.post_model_info.kernel_spec =
                         gpflash::kernel::KernelId::End;  // the list terminator names no kernel
                 check_cache_info(broken, "test");
             }),

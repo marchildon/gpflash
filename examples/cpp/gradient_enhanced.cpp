@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstdio>
 
-#include "gpflash/optimization/HpOptimizer.hpp"
+#include "gpflash/GpFlash.hpp"
 
 namespace {
 
@@ -37,7 +37,7 @@ int main() {
     train_data.f_val_train_vec = eval_target(train_data.X_ndim_ntrain_mat);
     std::printf("RMSE from 15 values:                  %.4f\n", calc_rmse(train_data, X_post_mat));
 
-    train_data.f_grad_train_ndimwder_ntrainwder_mat = eval_target_grad(train_data.X_ndim_ntrain_mat);
+    train_data.f_grad_train_nder_ntrainwder_mat = eval_target_grad(train_data.X_ndim_ntrain_mat);
     std::printf("RMSE from 15 values and 15 gradients: %.4f\n", calc_rmse(train_data, X_post_mat));
     return 0;
 }

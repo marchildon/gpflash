@@ -40,7 +40,7 @@ def test_leave_one_out_matches_dense_formula(gp_posterior, train_set):
     # eps cond(Sigma) at the terms' scale. This ties calc_leave_one_out to eval_prior.
     X_train_mat, f_val_train_vec = train_set
     leave_one_out_result = gp_posterior.calc_leave_one_out()
-    prior_result = gp_posterior.eval_prior(X_train_mat.T)
+    prior_result = gp_posterior.eval_prior(X_train_mat)
     assert leave_one_out_result.residual_vec.shape == (N_TRAIN,)
     assert leave_one_out_result.var_post_vec.shape == (N_TRAIN,)
     assert prior_result.cov_prior_mat.shape == (N_TRAIN, N_TRAIN)
@@ -69,7 +69,7 @@ def test_leave_one_out_matches_dense_formula(gp_posterior, train_set):
 
 def test_prior_is_symmetric_with_kernel_diagonal(gp_posterior, X_post_mat):
     # Exactly symmetric, its diagonal sigma_k^2 (a stationary kernel's k(x, x) = 1), and its mean the mean model's.
-    prior_result = gp_posterior.eval_prior(X_post_mat.T)
+    prior_result = gp_posterior.eval_prior(X_post_mat)
     np.testing.assert_array_equal(prior_result.cov_prior_mat, prior_result.cov_prior_mat.T)
     np.testing.assert_allclose(np.diag(prior_result.cov_prior_mat), gp_posterior.hp_sig2_k(), rtol=1e-14)
     assert prior_result.mean_prior_vec.shape == (N_POST,)
@@ -80,27 +80,27 @@ def test_sample_paths_binding(gp_posterior, X_post_mat):
     sample_path_opts.n_fourier_term = 64
     sample_paths = gp_posterior.make_sample_paths(N_PATH, seed=3, sample_path_opts=sample_path_opts)
     assert (sample_paths.n_path(), sample_paths.n_dim(), sample_paths.n_fourier_term()) == (N_PATH, N_DIM, 64)
-    path_val_mat = sample_paths.eval(X_post_mat.T)
+    path_val_mat = sample_paths.eval(X_post_mat)
     assert path_val_mat.shape == (N_POST, N_PATH)
 
     # Point p on path p mod N_PATH: eval_paired's value is eval's entry there, by another order of the same sums.
     idx_path_vec = np.arange(N_POST) % N_PATH
-    sample_path_result = sample_paths.eval_paired(X_post_mat.T, idx_path_vec, return_grad=True)
+    sample_path_result = sample_paths.eval_paired(X_post_mat, idx_path_vec, return_grad=True)
     np.testing.assert_allclose(
         sample_path_result.path_val_vec,
         path_val_mat[np.arange(N_POST), idx_path_vec],
         rtol=0.0,
         atol=1e-12 * np.abs(path_val_mat).max(),
     )
-    assert sample_path_result.d_path_val_d_x_post_ndim_npost_mat.shape == (N_DIM, N_POST)
-    assert sample_paths.eval_paired(X_post_mat.T, idx_path_vec).d_path_val_d_x_post_ndim_npost_mat.size == 0
+    assert sample_path_result.d_path_val_d_x_post_npost_ndim_mat.shape == (N_POST, N_DIM)
+    assert sample_paths.eval_paired(X_post_mat, idx_path_vec).d_path_val_d_x_post_npost_ndim_mat.size == 0
 
     # A seed gives the same paths, another seed others, and a copy evaluates as the original.
     same_paths = gp_posterior.make_sample_paths(N_PATH, seed=3, sample_path_opts=sample_path_opts)
-    np.testing.assert_array_equal(same_paths.eval(X_post_mat.T), path_val_mat)
+    np.testing.assert_array_equal(same_paths.eval(X_post_mat), path_val_mat)
     other_paths = gp_posterior.make_sample_paths(N_PATH, seed=4, sample_path_opts=sample_path_opts)
-    assert not np.array_equal(other_paths.eval(X_post_mat.T), path_val_mat)
-    np.testing.assert_array_equal(copy.deepcopy(sample_paths).eval(X_post_mat.T), path_val_mat)
+    assert not np.array_equal(other_paths.eval(X_post_mat), path_val_mat)
+    np.testing.assert_array_equal(copy.deepcopy(sample_paths).eval(X_post_mat), path_val_mat)
     assert copy.copy(sample_path_opts).n_fourier_term == 64
 
 
@@ -109,11 +109,11 @@ def test_sample_paths_refusals(gp_posterior, X_post_mat):
         gp_posterior.make_sample_paths(0)
     sample_paths = gp_posterior.make_sample_paths(N_PATH)
     with pytest.raises(gpflash.InvalidInputError, match="idx_path_vec"):
-        sample_paths.eval_paired(X_post_mat.T, np.full(N_POST, N_PATH))
+        sample_paths.eval_paired(X_post_mat, np.full(N_POST, N_PATH))
     with pytest.raises(gpflash.InvalidInputError, match="idx_path_vec"):
-        sample_paths.eval_paired(X_post_mat.T, np.zeros(N_POST - 1))
+        sample_paths.eval_paired(X_post_mat, np.zeros(N_POST - 1))
     with pytest.raises(ValueError, match="integers"):
-        sample_paths.eval_paired(X_post_mat.T, np.full(N_POST, 0.5))
+        sample_paths.eval_paired(X_post_mat, np.full(N_POST, 0.5))
 
 
 def test_sample_paths_torch_gradient(gp_posterior, X_post_mat):
@@ -125,7 +125,7 @@ def test_sample_paths_torch_gradient(gp_posterior, X_post_mat):
     X_post_tensor = torch.as_tensor(X_post_mat).clone().requires_grad_(True)
     path_val_vec = eval_sample_paths_paired(sample_paths, X_post_tensor, idx_path_tensor)
     np.testing.assert_array_equal(
-        path_val_vec.detach().numpy(), sample_paths.eval_paired(X_post_mat.T, idx_path_tensor.numpy()).path_val_vec
+        path_val_vec.detach().numpy(), sample_paths.eval_paired(X_post_mat, idx_path_tensor.numpy()).path_val_vec
     )
     assert torch.autograd.gradcheck(
         lambda X: eval_sample_paths_paired(sample_paths, X, idx_path_tensor),
@@ -148,10 +148,10 @@ def make_conditioned_posterior(train_set):
         .posterior()
     )
     obs_data = gpflash.TrainingData()
-    obs_data.X_ndim_ntrain_mat = np.random.default_rng(2).random((N_DIM, 3))
+    obs_data.X_ntrain_ndim_mat = np.random.default_rng(2).random((3, N_DIM))
     obs_data.f_val_train_vec = np.array([2.0, -2.0, 1.5])  # far from the fit, so conditioning moves the posterior
     obs_data.sig2_f_val = 1e-4
-    cond_posterior = base_posterior.condition_on_observations(obs_data, keep_base_posterior=True)
+    cond_posterior = base_posterior.condition_on_observations(obs_data)
     return base_posterior, cond_posterior, obs_data
 
 
@@ -161,7 +161,7 @@ def test_paths_and_leave_one_out_after_conditioning(train_set, X_post_mat):
     # exact; their spread is the posterior's up to the Fourier features' error).
     _, cond_posterior, obs_data = make_conditioned_posterior(train_set)
     assert cond_posterior.calc_leave_one_out().residual_vec.shape == (N_TRAIN + 3,)
-    X_query_mat = np.hstack([obs_data.X_ndim_ntrain_mat, X_post_mat.T])
+    X_query_mat = np.vstack([obs_data.X_ntrain_ndim_mat, X_post_mat])
     n_path = 2000
     path_val_mat = cond_posterior.make_sample_paths(n_path, seed=6).eval(X_query_mat)
     post_result = cond_posterior.eval(X_query_mat)
@@ -173,14 +173,14 @@ def test_paths_outlive_conditioning_in_place(train_set, X_post_mat):
     # Paths copy what they evaluate: conditioning their posterior in place afterwards leaves them as they were.
     base_posterior, _, obs_data = make_conditioned_posterior(train_set)
     sample_paths = base_posterior.make_sample_paths(N_PATH, seed=7)
-    path_val_mat = sample_paths.eval(X_post_mat.T)
-    base_posterior.condition_on_observations(obs_data)
-    np.testing.assert_array_equal(sample_paths.eval(X_post_mat.T), path_val_mat)
+    path_val_mat = sample_paths.eval(X_post_mat)
+    base_posterior.condition_on_observations_inplace(obs_data)
+    np.testing.assert_array_equal(sample_paths.eval(X_post_mat), path_val_mat)
 
 
 def test_empty_queries(gp_posterior):
     # No points give empty results, as GpPosterior.eval does.
-    X_empty_mat = np.zeros((N_DIM, 0))
+    X_empty_mat = np.zeros((0, N_DIM))
     assert gp_posterior.eval_prior(X_empty_mat).cov_prior_mat.size == 0
     sample_paths = gp_posterior.make_sample_paths(N_PATH)
     assert sample_paths.eval(X_empty_mat).shape == (0, N_PATH)

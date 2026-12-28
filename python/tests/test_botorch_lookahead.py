@@ -47,10 +47,10 @@ def plain_model(data):
 def make_obs_data(X_obs_mat, Y_obs_vec, noise_var):
     """GpFlash's observations; noise_var is one noise variance or a tensor of one per point."""
     obs_data = gpflash.TrainingData()
-    obs_data.X_ndim_ntrain_mat = np.asfortranarray(X_obs_mat.numpy().T)
+    obs_data.X_ntrain_ndim_mat = X_obs_mat.numpy()
     obs_data.f_val_train_vec = Y_obs_vec.numpy()
     if isinstance(noise_var, torch.Tensor):
-        obs_data.sig2_f_val_vec = noise_var.numpy()
+        obs_data.sig2_f_val = noise_var.numpy()
     else:
         obs_data.sig2_f_val = noise_var
     return obs_data
@@ -58,7 +58,7 @@ def make_obs_data(X_obs_mat, Y_obs_vec, noise_var):
 
 def assert_marginals_match(posterior, reference, X_query_mat):
     """A conditioned model's marginal posterior at X_query_mat, (n, d), against GpFlash's conditioned posterior."""
-    reference_result = reference.eval(X_query_mat.numpy().T)
+    reference_result = reference.eval(X_query_mat.numpy())
     np.testing.assert_allclose(posterior.mean.reshape(-1).numpy(), reference_result.mean_post_vec, atol=1e-9)
     np.testing.assert_allclose(posterior.variance.reshape(-1).numpy(), reference_result.var_post_vec, atol=1e-9)
 
@@ -71,7 +71,7 @@ def test_matches_gpflash_conditioning(data, plain_model):
     assert isinstance(conditioned, GpFlashConditionedModel)
 
     reference = plain_model._require_gp_posterior().condition_on_observations(
-        make_obs_data(X_obs_mat, Y_obs_vec, plain_model.hp_sig2_f_val.item()), keep_base_posterior=True
+        make_obs_data(X_obs_mat, Y_obs_vec, plain_model.hp_sig2_f_val.item())
     )
     X_query_mat = torch.rand(5, N_DIM, generator=torch.Generator().manual_seed(1), dtype=torch.float64)
     with torch.no_grad():
@@ -81,10 +81,10 @@ def test_matches_gpflash_conditioning(data, plain_model):
     joint_opts.add_cov_nugget = False
     with torch.no_grad():
         joint_posterior = conditioned.posterior(X_query_mat[:2].unsqueeze(0))
-    reference_joint = reference.eval_joint_post(np.asfortranarray(X_query_mat[:2].numpy().T), joint_opts).result()
+    reference_joint = reference.eval_joint_post(X_query_mat[:2].numpy(), joint_opts).result()
     np.testing.assert_allclose(
         joint_posterior.mvn.covariance_matrix[0].numpy(),
-        reference_joint.cov_ngrouppoint_ngrouppoint_ngroup_cube[:, :, 0],
+        reference_joint.cov_ngroup_ngrouppoint_ngrouppoint_cube[0],
         atol=1e-9,
     )
 
@@ -98,7 +98,7 @@ def test_noise_per_point_matches_gpflash_conditioning(data, plain_model):
         X_obs_mat, Y_obs_vec.unsqueeze(-1), noise=noise_vec.unsqueeze(-1)
     )
     reference = plain_model._require_gp_posterior().condition_on_observations(
-        make_obs_data(X_obs_mat, Y_obs_vec, noise_vec), keep_base_posterior=True
+        make_obs_data(X_obs_mat, Y_obs_vec, noise_vec)
     )
     # At the observations, where the noise matters most, and elsewhere.
     X_new_mat = torch.rand(3, N_DIM, generator=torch.Generator().manual_seed(13), dtype=torch.float64)

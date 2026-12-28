@@ -27,6 +27,7 @@
 #include <random>
 #include <string>
 
+#include "GpFlashKernelReference.hpp"
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/kernels/KernelDispatch.hpp"          // kernel_by_id
 #include "gpflash/posterior_build/PosteriorBuild.hpp"  // make_posterior
@@ -34,7 +35,7 @@
 #include "gpflash/posterior_cache/CacheLayout.hpp"  // the header slots the refusal test rewrites
 #endif
 #include "gpflash/posterior_eval/GpPosterior.hpp"  // GpPosterior, JointPosteriorEval
-#include "gpflash/training/EvalMllDispatch.hpp"    // eval_mll, for the reference's nugget
+#include "gpflash/training/EvalMll.hpp"            // eval_mll, for the reference's nugget
 
 using gpflash::kernel::KernelId;
 using gpflash_test::draw_normal;
@@ -112,7 +113,7 @@ MeanModelVarCase make_case(const ModelCase& model_case, std::mt19937_64& rng) {
     test_case.hp_val_struct.hp_gamma_vec = {0.72, 0.81, 0.65};
     test_case.hp_val_struct.hp_kern_extra_vec = arma::vec(1.3 * arma::ones<arma::vec>(kern_fun.n_hp_kern_extra(kNdim)));
     test_case.hp_val_struct.hp_sig2_k = 2.7;
-    test_case.model_opts.kernel_id = model_case.kernel_id;
+    test_case.model_opts.kernel_spec = model_case.kernel_id;
     test_case.model_opts.mean_model_degree_vec = {1};
     if (model_case.symmetry_kind != SymmetryKind::None) {
         test_case.model_opts.symmetry_spec.mirror_sign_vec = {-1.0, 1.0, 1.0};
@@ -168,16 +169,6 @@ double rel_err(const arma::cube& actual_cube, const arma::cube& expected_cube) {
 
 // ── 1) The dense reference ───────────────────────────────────────────────────
 
-arma::mat calc_sq_exp_kern_mat(const arma::mat& A_ndim_na_mat, const arma::mat& B_ndim_nb_mat, const arma::vec& g_vec) {
-    arma::mat K_na_nb_mat(A_ndim_na_mat.n_cols, B_ndim_nb_mat.n_cols);
-    for (arma::uword i_a = 0; i_a < A_ndim_na_mat.n_cols; ++i_a)
-        for (arma::uword i_b = 0; i_b < B_ndim_nb_mat.n_cols; ++i_b) {
-            const arma::vec rdot_vec = g_vec % (A_ndim_na_mat.col(i_a) - B_ndim_nb_mat.col(i_b));
-            K_na_nb_mat(i_a, i_b) = std::exp(-0.5 * arma::dot(rdot_vec, rdot_vec));
-        }
-    return K_na_nb_mat;
-}
-
 // The basis written out: the constant, then x_d for every dimension when is_linear.
 arma::mat calc_basis_ref_mat(const arma::mat& X_ndim_npoint_mat, const bool is_linear) {
     arma::mat Basis_npoint_nbasis_mat(X_ndim_npoint_mat.n_cols, is_linear ? 1 + kNdim : 1, arma::fill::ones);
@@ -193,9 +184,10 @@ arma::mat calc_sigma_ref_mat(const MeanModelVarCase& test_case) {
             gpflash::eval_mll(test_case.train_data, test_case.hp_val_struct, test_case.model_opts).kmat_eta;
     return hp_sig2_k * (1.0 + kmat_eta) * arma::eye(kNtrain, kNtrain)
             + hp_sig2_k
-            * (calc_sq_exp_kern_mat(X_train_mat, X_train_mat, test_case.hp_val_struct.hp_gamma_vec)
+            * (gpflash_test::calc_kmat_ref(
+                       KernelId::SqExp, X_train_mat, X_train_mat, test_case.hp_val_struct.hp_gamma_vec)
                - arma::eye(kNtrain, kNtrain))
-            + test_case.train_data.sig2_f_val * arma::eye(kNtrain, kNtrain);
+            + test_case.train_data.sig2_f_val.sig2() * arma::eye(kNtrain, kNtrain);
 }
 
 // The universal Kriging covariance of X_post, from Sigma, Basis and the mean model nugget alone:
@@ -214,8 +206,10 @@ arma::mat calc_cov_ref_mat(
     arma::mat Zt_mat = Basis_mat.t() * Sigma_inv_mat * Basis_mat;
     Zt_mat.diag() *= 1.0 + mean_model_eta;
 
-    const arma::mat K_tp_mat = calc_sq_exp_kern_mat(X_train_mat, X_ndim_npost_mat, hp_gamma_vec);
-    const arma::mat K_pp_mat = calc_sq_exp_kern_mat(X_ndim_npost_mat, X_ndim_npost_mat, hp_gamma_vec);
+    const arma::mat K_tp_mat =
+            gpflash_test::calc_kmat_ref(KernelId::SqExp, X_train_mat, X_ndim_npost_mat, hp_gamma_vec);
+    const arma::mat K_pp_mat =
+            gpflash_test::calc_kmat_ref(KernelId::SqExp, X_ndim_npost_mat, X_ndim_npost_mat, hp_gamma_vec);
     const arma::mat U_mat =
             calc_basis_ref_mat(X_ndim_npost_mat, is_linear).t() - hp_sig2_k * Basis_mat.t() * Sigma_inv_mat * K_tp_mat;
     return hp_sig2_k * K_pp_mat - hp_sig2_k * hp_sig2_k * K_tp_mat.t() * Sigma_inv_mat * K_tp_mat

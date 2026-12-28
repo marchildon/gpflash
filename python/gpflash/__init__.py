@@ -2,16 +2,17 @@
 
 Two layers:
 
-- ``GaussianProcess``: fit and predict with NumPy arrays of shape (n_points, n_dim).
-- The C++ interface, re-exported from ``gpflash._core`` under its C++ names and shapes
-  (``TrainingData``, ``select_hp_with_max_mll``, ``GpPosterior``, ...), where points are
-  columns: ``X_ndim_ntrain_mat`` is (n_dim, n_train).
+- ``GaussianProcess``: fit and predict with NumPy arrays of shape (n_points, n_dim). ``KernelSpec`` writes a sum of
+  products of kernels, each on its own inputs.
+- The C++ interface, re-exported from ``gpflash._core`` under its C++ names
+  (``TrainingData``, ``select_hp_with_max_mll``, ``GpPosterior``, ...). Points are rows here too, where
+  C++ has columns: C++'s ``X_ndim_ntrain_mat`` is ``X_ntrain_ndim_mat``, (n_train, n_dim).
 
 ``gpflash.botorch`` (``pip install gpflash[botorch]``) adds GpFlash as a BoTorch model, and
 ``gpflash.torch`` the posterior and the MLL as torch tensors with gradients; neither is imported here, so
 ``import gpflash`` never imports torch.
 
-Fits and queries release the GIL. The cache calls (``peek_info``, ``peek_kernel_id``, ``load_posterior``,
+Fits and queries release the GIL. The cache calls (``peek_info``, ``peek_kernel_spec``, ``load_posterior``,
 ``load_posterior_verified``, ``GpPosterior.save_precompute`` and the ``GaussianProcess`` methods that call them) read
 and write HDF5, which is not built thread-safe, so GpFlash runs them one at a time: a second cache call waits for the
 first, even on another file.
@@ -29,6 +30,7 @@ from ._core import (
     FileAccessError,
     GpPosterior,
     HpAtBound,
+    HpBlockOptions,
     HpPrior,
     HpPriorKind,
     HpVal,
@@ -38,7 +40,9 @@ from ._core import (
     JointPosteriorOptions,
     JointPosteriorResult,
     KernelId,
+    KernelSpec,
     LeaveOneOutResult,
+    LocalOptzOptions,
     LocalOptzResult,
     MllHpGrad,
     MllOptzResult,
@@ -64,6 +68,7 @@ from ._core import (
     XSpreadMethod,
     __version__,
     calc_default_cache_path,
+    calc_idx_dim_of_hp_gamma_vec,
     eval_mll,
     fit_and_make_posterior,
     get_num_threads,
@@ -76,15 +81,13 @@ from ._core import (
     n_hp_kern_extra,
     parse_kernel_id,
     peek_info,
-    peek_kernel_id,
-    print_cache_info,
-    print_multistart_report,
+    peek_kernel_spec,
     save_multistart_report,
     select_hp_with_max_mll,
     set_num_threads,
     to_multistart_report_string,
 )
-from ._gp import GaussianProcess, PosteriorPrediction, SamplePathPrediction, SamplePaths
+from ._gp import GaussianProcess, PosteriorPrediction
 
 __all__ = [
     "COND_MAX_DEFAULT",
@@ -98,6 +101,7 @@ __all__ = [
     "GaussianProcess",
     "GpPosterior",
     "HpAtBound",
+    "HpBlockOptions",
     "HpPrior",
     "HpPriorKind",
     "HpVal",
@@ -107,7 +111,9 @@ __all__ = [
     "JointPosteriorOptions",
     "JointPosteriorResult",
     "KernelId",
+    "KernelSpec",
     "LeaveOneOutResult",
+    "LocalOptzOptions",
     "LocalOptzResult",
     "MllHpGrad",
     "MllOptzResult",
@@ -127,15 +133,14 @@ __all__ = [
     "PosteriorSamplePaths",
     "PriorResult",
     "SamplePathOptions",
-    "SamplePathPrediction",
     "SamplePathResult",
-    "SamplePaths",
     "SymmetryKind",
     "SymmetrySpec",
     "TrainingData",
     "XSpreadMethod",
     "__version__",
     "calc_default_cache_path",
+    "calc_idx_dim_of_hp_gamma_vec",
     "eval_mll",
     "fit_and_make_posterior",
     "get_config",
@@ -149,9 +154,7 @@ __all__ = [
     "n_hp_kern_extra",
     "parse_kernel_id",
     "peek_info",
-    "peek_kernel_id",
-    "print_cache_info",
-    "print_multistart_report",
+    "peek_kernel_spec",
     "save_multistart_report",
     "select_hp_with_max_mll",
     "set_num_threads",

@@ -7,13 +7,13 @@
 //   2) off_hits_bound         the same scaled fit with the option off leaves hp_gamma on a bound, so test 1 can fail
 //   3) spread_per_method      each method's value on evenly spaced points, written out; the fallbacks for a tied and
 //                             a constant dimension; an outlier leaves the percentile range and the MAD unchanged and
-//                             moves the standard deviation; x_scale_vec overrides the method, broadcast from one entry
+//                             moves the standard deviation; x_scale_vec is taken in its place, broadcast from one entry
 //   4) region_records_spread  the fit's region holds the spread and each entry's unit; off, both are empty
 //   5) user_values_in_units   with every hp_gamma fixed the fit is the one with the option off, bit for bit, and a
 //                             hp_val_init_struct start is taken as given, in the inputs' units
-//   6) prior_on_scaled        the fit's log prior is hp_gamma_prior's at the length scale divided by the spread
-//   7) x_spread_refusals      x_scale_vec of the wrong length, not positive or not finite, and a method outside the
-//                             enum
+//   6) prior_on_scaled        the fit's log prior is length_scale_prior's at the length scale divided by the spread
+//   7) x_spread_refusals      x_scale_vec of the wrong length, not positive, not finite or beside a method,
+//                             and a method outside the enum
 #include <armadillo>
 #include <cmath>
 #include <cstdio>
@@ -63,19 +63,11 @@ gpflash::TrainingData scale_inputs(const gpflash::TrainingData& train_data, cons
     return scaled_data;
 }
 
-HpPrior make_log_normal_prior(const double ln_mean, const double ln_stddev) {
-    HpPrior hp_prior;
-    hp_prior.kind = HpPriorKind::LogNormal;
-    hp_prior.ln_mean = ln_mean;
-    hp_prior.ln_stddev = ln_stddev;
-    return hp_prior;
-}
-
 gpflash::OptzOptions make_optz_opts(const XSpreadMethod x_spread_method, const bool has_prior) {
     gpflash::OptzOptions optz_opts;
-    optz_opts.model_options.kernel_id = KernelId::Matern52;
+    optz_opts.model_options.kernel_spec = KernelId::Matern52;
     optz_opts.x_spread_method = x_spread_method;
-    if (has_prior) optz_opts.hp_gamma_prior = make_log_normal_prior(/*ln_mean=*/std::log(2.0), /*ln_stddev=*/0.5);
+    if (has_prior) optz_opts.length_scale_prior = HpPrior::log_normal(/*ln_mean=*/std::log(2.0), /*ln_stddev=*/0.5);
     return optz_opts;
 }
 
@@ -221,15 +213,15 @@ bool test_spread_per_method(const char* name) {
     const bool is_robust = percentile_outlier_vec(0) == percentile_vec(0) && mad_outlier_vec(0) == mad_vec(0)
             && std_dev_outlier_vec(0) > 100.0 * std_dev_vec(0);
 
-    // x_scale_vec overrides the method, broadcast from one entry or taken as given.
-    gpflash::OptzOptions override_opts = make_spread_opts(XSpreadMethod::Mad);
-    override_opts.x_scale_vec = {7.0};
-    const arma::vec broadcast_vec = calc_spread_vec(X_ndim_ntrain_mat, override_opts);
-    override_opts.x_scale_vec = {2.0, 3.0, 4.0};
-    const arma::vec given_vec = calc_spread_vec(X_ndim_ntrain_mat, override_opts);
-    const bool is_overridden = arma::all(broadcast_vec == 7.0) && arma::all(given_vec == override_opts.x_scale_vec);
+    // x_scale_vec, broadcast from one entry or taken as given.
+    gpflash::OptzOptions scale_opts;
+    scale_opts.x_scale_vec = {7.0};
+    const arma::vec broadcast_vec = calc_spread_vec(X_ndim_ntrain_mat, scale_opts);
+    scale_opts.x_scale_vec = {2.0, 3.0, 4.0};
+    const arma::vec given_vec = calc_spread_vec(X_ndim_ntrain_mat, scale_opts);
+    const bool is_scale_taken = arma::all(broadcast_vec == 7.0) && arma::all(given_vec == scale_opts.x_scale_vec);
 
-    const bool pass = method_err <= gpflash_test::kTolExact && none_vec.is_empty() && is_robust && is_overridden;
+    const bool pass = method_err <= gpflash_test::kTolExact && none_vec.is_empty() && is_robust && is_scale_taken;
     char detail[96];
     std::snprintf(
             detail, sizeof(detail), "method %s (tol %.0e)", format_err(method_err).c_str(), gpflash_test::kTolExact);
@@ -259,7 +251,7 @@ bool test_user_values_in_units(const char* name) {
     const gpflash::TrainingData train_data = scale_inputs(make_train_data(13), kScaleVec);
 
     gpflash::OptzOptions off_opts = make_optz_opts(XSpreadMethod::None, false);
-    off_opts.hp_gamma_fixed_vec = 1.0 / kScaleVec;
+    off_opts.hp_gamma.fixed_val_vec = 1.0 / kScaleVec;
     gpflash::OptzOptions on_opts = off_opts;
     on_opts.x_spread_method = XSpreadMethod::Mad;
     const gpflash::MllOptzResult off_result = gpflash::select_hp_with_max_mll(train_data, off_opts);
@@ -315,6 +307,9 @@ bool test_x_spread_refusals(const char* name) {
     optz_opts.x_scale_vec = {-1.0};
     pass &= refuses(optz_opts);
     optz_opts.x_scale_vec = {arma::datum::inf};
+    pass &= refuses(optz_opts);
+    optz_opts.x_scale_vec = {2.0};
+    optz_opts.x_spread_method = XSpreadMethod::StdDev;  // two spreads
     pass &= refuses(optz_opts);
     optz_opts.x_scale_vec.reset();
     optz_opts.x_spread_method = XSpreadMethod::End;

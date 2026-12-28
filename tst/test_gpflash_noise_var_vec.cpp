@@ -1,5 +1,5 @@
-// A known noise variance for each training point, TrainingData::sig2_f_val_vec. What this file asserts, each behavior
-// in its own function:
+// A known noise variance for each training point, as a vector in TrainingData::sig2_f_val. What this file asserts, each
+// behavior in its own function:
 //
 //   1) constant_vec_matches_scalar  a vector of one value gives the scalar's MLL, gradient and posterior, bitwise
 //   2) zero_vec_is_noise_free       a vector of zeros takes the noise-free path, bitwise as sig2_f_val = 0
@@ -11,8 +11,8 @@
 //   6) fit_keeps_noise_vars         a fit searches no noise variance, and its posterior carries the given ones
 //   7) cache_round_trip             a saved posterior keeps the vector, in the current format, and a verified load
 //                                   refuses another vector
-//   8) refusals                     wrong length, a negative or non-finite noise variance, and a vector beside a
-//                                   known or estimated sig2_f_val
+//   8) refusals                     wrong length, none included, a negative or non-finite noise variance, and a
+//                                   vector beside an estimate in HpVal
 #include <algorithm>
 #include <armadillo>
 #include <cmath>
@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "GpFlashKernelReference.hpp"
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/assembly/KernelAssembly.hpp"         // build_kern_assembly, is_model_kern_diag_unity
 #include "gpflash/assembly/SigmaMatrix.hpp"            // calc_kern_diag_noise_vec, build_sigma_corr_inplace
@@ -29,7 +30,7 @@
 #include "gpflash/optimization/HpOptimizer.hpp"        // select_hp_with_max_mll
 #include "gpflash/posterior_build/PosteriorBuild.hpp"  // make_posterior, load_posterior_verified
 #include "gpflash/posterior_eval/GpPosterior.hpp"      // GpPosterior, load_posterior
-#include "gpflash/training/EvalMllDispatch.hpp"        // eval_mll
+#include "gpflash/training/EvalMll.hpp"                // eval_mll
 #if GPFLASH_HAVE_POSTERIOR_CACHE
 #include "gpflash/posterior_cache/PosteriorCache.hpp"  // peek_info
 #endif
@@ -52,8 +53,9 @@ gpflash::TrainingData make_train_data(std::mt19937_64& rng) {
     train_data.X_ndim_ntrain_mat = draw_uniform_mat(rng, kNdim, kNtrain, 0.0, 1.0);
     train_data.f_val_train_vec = arma::sin(3.0 * train_data.X_ndim_ntrain_mat.row(0).t())
             + arma::square(train_data.X_ndim_ntrain_mat.row(1).t());
-    train_data.sig2_f_val_vec = arma::logspace(-3.0, -1.0, kNtrain);
-    for (int i_train = 0; i_train < kNtrain; i_train += 4) train_data.sig2_f_val_vec(i_train) = 0.0;
+    arma::vec sig2_f_val_vec = arma::logspace(-3.0, -1.0, kNtrain);
+    for (int i_train = 0; i_train < kNtrain; i_train += 4) sig2_f_val_vec(i_train) = 0.0;
+    train_data.sig2_f_val = sig2_f_val_vec;
     return train_data;
 }
 
@@ -68,7 +70,7 @@ gpflash::HpVal make_hp_val(const KernelId kernel_id) {
 
 gpflash::ModelOptions make_model_opts(const KernelId kernel_id) {
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = kernel_id;
+    model_opts.kernel_spec = kernel_id;
     return model_opts;
 }
 
@@ -78,7 +80,7 @@ gpflash::MllResult eval_mll_with_grad(
         const gpflash::HpVal& hp_val_struct,
         const gpflash::ModelOptions& model_opts) {
     return gpflash::detail::eval_mll(
-            gpflash::kernel::kernel_by_id(model_opts.kernel_id),
+            gpflash::kernel::kernel_by_id(model_opts.kernel_spec.kernel_id()),
             train_data,
             hp_val_struct,
             model_opts,
@@ -90,11 +92,9 @@ gpflash::MllResult eval_mll_with_grad(
 bool test_constant_vec_matches_scalar() {
     std::mt19937_64 rng(1);
     gpflash::TrainingData scalar_data = make_train_data(rng);
-    scalar_data.sig2_f_val_vec.reset();
     scalar_data.sig2_f_val = 0.02;
     gpflash::TrainingData vec_data = scalar_data;
-    vec_data.sig2_f_val = 0.0;
-    vec_data.sig2_f_val_vec = arma::vec(0.02 * arma::ones<arma::vec>(kNtrain));
+    vec_data.sig2_f_val = arma::vec(0.02 * arma::ones<arma::vec>(kNtrain));
     const gpflash::HpVal hp_val_struct = make_hp_val(KernelId::Matern52);
     const gpflash::ModelOptions model_opts = make_model_opts(KernelId::Matern52);
 
@@ -121,9 +121,9 @@ bool test_constant_vec_matches_scalar() {
 bool test_zero_vec_is_noise_free() {
     std::mt19937_64 rng(2);
     gpflash::TrainingData scalar_data = make_train_data(rng);
-    scalar_data.sig2_f_val_vec.reset();
+    scalar_data.sig2_f_val = 0.0;
     gpflash::TrainingData vec_data = scalar_data;
-    vec_data.sig2_f_val_vec = arma::zeros(kNtrain);
+    vec_data.sig2_f_val = arma::zeros(kNtrain);
     const gpflash::HpVal hp_val_struct = make_hp_val(KernelId::SqExp);
     const gpflash::ModelOptions model_opts = make_model_opts(KernelId::SqExp);
 
@@ -152,23 +152,16 @@ bool test_vec_matches_dense() {
     const gpflash::PosteriorResult post_result =
             gpflash::make_posterior(train_data, hp_val_struct, model_opts).eval(X_post_mat);
 
-    // Sigma = sigma_k^2 (K + eta I) + (1 + eta) V, V = diag(sig2_f_val_vec), since V is preconditioned with K, with the
-    // squared exponential written out and the nugget the MLL reports.
-    auto calc_kern_mat = [&hp_val_struct](const arma::mat& A_ndim_na_mat, const arma::mat& B_ndim_nb_mat) {
-        arma::mat K_na_nb_mat(A_ndim_na_mat.n_cols, B_ndim_nb_mat.n_cols);
-        for (arma::uword i_a = 0; i_a < A_ndim_na_mat.n_cols; ++i_a)
-            for (arma::uword i_b = 0; i_b < B_ndim_nb_mat.n_cols; ++i_b) {
-                const arma::vec rdot_vec =
-                        hp_val_struct.hp_gamma_vec % (A_ndim_na_mat.col(i_a) - B_ndim_nb_mat.col(i_b));
-                K_na_nb_mat(i_a, i_b) = std::exp(-0.5 * arma::dot(rdot_vec, rdot_vec));
-            }
-        return K_na_nb_mat;
+    // Sigma = sigma_k^2 (K + eta I) + (1 + eta) V, V = diag(sig2_f_val_vec), since V is preconditioned with K, with
+    // the nugget the MLL reports.
+    const auto calc_kern_mat = [&hp_val_struct](const arma::mat& A_ndim_na_mat, const arma::mat& B_ndim_nb_mat) {
+        return gpflash_test::calc_kmat_ref(KernelId::SqExp, A_ndim_na_mat, B_ndim_nb_mat, hp_val_struct.hp_gamma_vec);
     };
     const double hp_sig2_k = hp_val_struct.hp_sig2_k;
     const arma::mat& X_train_mat = train_data.X_ndim_ntrain_mat;
     const arma::mat Sigma_mat =
             hp_sig2_k * (calc_kern_mat(X_train_mat, X_train_mat) + mll_result.kmat_eta * arma::eye(kNtrain, kNtrain))
-            + (1.0 + mll_result.kmat_eta) * arma::diagmat(train_data.sig2_f_val_vec);
+            + (1.0 + mll_result.kmat_eta) * arma::diagmat(train_data.sig2_f_val.sig2_vec());
     const arma::mat Sigma_inv_mat = arma::inv_sympd(Sigma_mat);
     double ln_det_val = 0.0, sign_val = 0.0;
     arma::log_det(ln_det_val, sign_val, Sigma_mat);
@@ -233,6 +226,10 @@ bool test_condition_bound() {
                     const auto& kern_fun = gpflash::kernel::kernel_by_id(model.first);
                     gpflash::HpVal hp_val_struct = make_hp_val(model.first);
                     hp_val_struct.hp_gamma_vec.fill(hp_gamma);
+                    gpflash::ModelOptions model_opts;
+                    model_opts.cond_max = cond_max;
+                    model_opts.kmat_eig_max_ub_method = eig_max_ub_method;
+                    model_opts.symmetry_spec = model.second;
                     const arma::vec kern_diag_noise_vec = gpflash::detail::calc_kern_diag_noise_vec(
                             noise_var_vec,
                             hp_sig2_k,
@@ -241,11 +238,8 @@ bool test_condition_bound() {
                             kern_fun,
                             X_ndim_ntrain_mat,
                             kern_fun.calc_x_center_vec(X_ndim_ntrain_mat, model.second),
-                            hp_val_struct.hp_gamma_vec,
-                            hp_val_struct.hp_kern_extra_vec,
-                            model.second,
-                            cond_max,
-                            eig_max_ub_method,
+                            hp_val_struct,
+                            model_opts,
                             /*n_post_cond_obs_max=*/0,
                             gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false),
                             /*eval_grad=*/false,
@@ -281,10 +275,9 @@ bool test_noise_in_K_corr_grad_vs_fd(
     // Every variance positive: Linear's K has rank n_dim + 1, so points of zero noise variance leave Sigma near
     // cond_max, where a difference is mostly rounding. The zeros are checked against the dense reference in check 3.
     if (has_per_point_noise) {
-        train_data.sig2_f_val_vec.elem(arma::find(train_data.sig2_f_val_vec == 0.0)).fill(1e-3);
+        train_data.sig2_f_val = arma::clamp(train_data.sig2_f_val.sig2_vec(), 1e-3, 1.0);
     } else {
-        train_data.sig2_f_val_vec.reset();
-        train_data.sig2_f_val = -1.0;
+        train_data.sig2_f_val = gpflash::NoiseSpec::estimated();
         hp_val_struct.hp_sig2_f_val = 0.02;
     }
     gpflash::ModelOptions model_opts = make_model_opts(kernel_id);
@@ -344,7 +337,7 @@ bool test_fit_keeps_noise_vars() {
     const gpflash::HpVal& hp_val_struct = mll_optz_result.hp_val_struct;
     const bool pass = hp_val_struct.hp_sig2_f_val < 0.0 && hp_val_struct.hp_sig2_k > 0.0
             && std::isfinite(mll_optz_result.mll())
-            && arma::all(posterior.post_model_info().sig2_f_val_vec == train_data.sig2_f_val_vec);
+            && arma::all(posterior.post_model_info().sig2_f_val_vec == train_data.sig2_f_val.sig2_vec());
     return report("fit_keeps_noise_vars", pass, "hp_sig2_f_val unset, the vector on the posterior");
 }
 
@@ -363,14 +356,17 @@ bool test_cache_round_trip() {
     const bool is_header_ok = cache_info.format_version == gpflash::cache::cache_format_version
             && cache_info.format_minor_version == gpflash::cache::cache_format_minor_version
             && cache_info.has_sig2_f_val_vec
-            && arma::all(cache_info.post_model_info.sig2_f_val_vec == train_data.sig2_f_val_vec);
+            && arma::all(cache_info.post_model_info.sig2_f_val_vec == train_data.sig2_f_val.sig2_vec());
     const gpflash::GpPosterior loaded_posterior =
             gpflash::load_posterior_verified(path, train_data, hp_val_struct, model_opts);
-    const bool is_loaded_ok = arma::all(loaded_posterior.post_model_info().sig2_f_val_vec == train_data.sig2_f_val_vec);
+    const bool is_loaded_ok =
+            arma::all(loaded_posterior.post_model_info().sig2_f_val_vec == train_data.sig2_f_val.sig2_vec());
 
     // Another vector is other inputs, so the verified load refuses the file.
     gpflash::TrainingData other_data = train_data;
-    other_data.sig2_f_val_vec(1) *= 2.0;
+    arma::vec other_sig2_f_val_vec = train_data.sig2_f_val.sig2_vec();
+    other_sig2_f_val_vec(1) *= 2.0;
+    other_data.sig2_f_val = other_sig2_f_val_vec;
     const bool is_other_refused = gpflash_test::rejects(
             [&] { gpflash::load_posterior_verified(path, other_data, hp_val_struct, model_opts); });
     std::remove(path.c_str());
@@ -393,17 +389,21 @@ bool test_refusals() {
     const gpflash::TrainingData train_data = make_train_data(rng);
     const gpflash::HpVal hp_val_struct = make_hp_val(KernelId::SqExp);
     const gpflash::ModelOptions model_opts = make_model_opts(KernelId::SqExp);
-    const auto rejects_data = [&](const auto& change_data) {
+    const auto rejects_noise = [&](const arma::vec& sig2_f_val_vec) {
         gpflash::TrainingData bad_data = train_data;
-        change_data(bad_data);
+        bad_data.sig2_f_val = sig2_f_val_vec;
         return gpflash_test::rejects([&] { eval_mll_with_grad(bad_data, hp_val_struct, model_opts); });
     };
+    const arma::vec& sig2_f_val_vec = train_data.sig2_f_val.sig2_vec();
+    arma::vec negative_vec = sig2_f_val_vec, non_finite_vec = sig2_f_val_vec;
+    negative_vec(0) = -1e-3;
+    non_finite_vec(0) = arma::datum::nan;
+    gpflash::HpVal hp_val_with_estimate = hp_val_struct;
+    hp_val_with_estimate.hp_sig2_f_val = 0.02;
 
-    bool ok = rejects_data([](gpflash::TrainingData& data) { data.sig2_f_val_vec.resize(kNtrain - 1); });
-    ok &= rejects_data([](gpflash::TrainingData& data) { data.sig2_f_val_vec(0) = -1e-3; });
-    ok &= rejects_data([](gpflash::TrainingData& data) { data.sig2_f_val_vec(0) = arma::datum::nan; });
-    ok &= rejects_data([](gpflash::TrainingData& data) { data.sig2_f_val = 0.01; });
-    ok &= rejects_data([](gpflash::TrainingData& data) { data.sig2_f_val = -1.0; });
+    const bool ok = !rejects_noise(sig2_f_val_vec) && rejects_noise(sig2_f_val_vec.head(kNtrain - 1))
+            && rejects_noise(arma::vec()) && rejects_noise(negative_vec) && rejects_noise(non_finite_vec)
+            && gpflash_test::rejects([&] { eval_mll_with_grad(train_data, hp_val_with_estimate, model_opts); });
     return report("refusals", ok);
 }
 

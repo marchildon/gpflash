@@ -18,7 +18,8 @@
  * The mean model weights are held fixed, as conditioning holds them (PosteriorCondition.hpp), so this is not universal
  * Kriging's leave-one-out, which solves them again without the point.
  *
- * Every point counts: the training points, and the observations conditioned on since the build.
+ * Every point counts: the training points, in TrainingData's order, then the observations conditioned on since the
+ * build.
  */
 #pragma once
 
@@ -27,7 +28,6 @@
 
 #include "gpflash/core/Errors.hpp"                          // the checks
 #include "gpflash/core/Platform.hpp"                        // GPFLASH_SIMD_CLONES, ScopedThreadLimit
-#include "gpflash/inputs/HpVal.hpp"                         // calc_hp_kern_extra_ptr
 #include "gpflash/kernels/KernelBase.hpp"                   // kernel::KernelBase
 #include "gpflash/linear_algebra/BlasLapack.hpp"            // gpflash::blas
 #include "gpflash/linear_algebra/Cholesky.hpp"              // factorize_chol_inplace and its solves
@@ -75,12 +75,9 @@ GPFLASH_SIMD_CLONES inline void add_squares_inplace(
     for (arma::uword i = idx_begin; i < idx_end; ++i) sum_ptr[i] += x_ptr[i] * x_ptr[i];
 }
 
-// D (n_train) at the value rows, Sigma's diagonal less the signal's: the squared row norms of the factor, less
-// sigma_k^2 k(x_i, x_i). At least 0, which rounding could otherwise break where D is the nugget alone.
-inline arma::vec calc_train_nugget_noise_vec(
-        const kernel::KernelBase& kern_fun, const PosteriorPrecompute& post_precompute) {
-    const KernMatRowLayout kern_mat_row_layout = post_precompute.kern_mat_row_layout();
-    const arma::uword n_row = static_cast<arma::uword>(kern_mat_row_layout.n_row());
+// Sigma's diagonal (n_row), the squared row norms of its factor.
+inline arma::vec calc_sigma_diag_vec(const PosteriorPrecompute& post_precompute) {
+    const arma::uword n_row = static_cast<arma::uword>(post_precompute.kern_mat_row_layout.n_row());
     const arma::mat& buffer_mat = post_precompute.L_Sigma_factor.buffer_mat;
     arma::vec sigma_diag_nrow_vec(n_row, arma::fill::zeros);
     // Each thread sums its own chunk of rows, column by column, so the sums round alike at any thread count.
@@ -93,6 +90,16 @@ inline arma::vec calc_train_nugget_noise_vec(
         for (arma::uword i_col = 0; i_col < idx_row_end; ++i_col)
             add_squares_inplace(buffer_mat.colptr(i_col), std::max(i_col, idx_row_begin), idx_row_end, sigma_diag_ptr);
     }
+    return sigma_diag_nrow_vec;
+}
+
+// D (n_train) at the value rows, Sigma's diagonal less the signal's, sigma_k^2 k(x_i, x_i). At least 0, which rounding
+// could otherwise break where D is the nugget alone.
+inline arma::vec calc_train_nugget_noise_vec(
+        const kernel::KernelBase& kern_fun,
+        const PosteriorPrecompute& post_precompute,
+        const arma::vec& sigma_diag_nrow_vec) {
+    const KernMatRowLayout& kern_mat_row_layout = post_precompute.kern_mat_row_layout;
     arma::vec sigma_diag_vec(kern_mat_row_layout.n_train, arma::fill::none);
     for (int i_train = 0; i_train < kern_mat_row_layout.n_train; ++i_train)
         sigma_diag_vec(i_train) = sigma_diag_nrow_vec(kern_mat_row_layout.idx_val_row(i_train));
@@ -100,8 +107,7 @@ inline arma::vec calc_train_nugget_noise_vec(
             kern_fun,
             post_precompute,
             post_precompute.Ydot_nfeature_ntrain_mat,
-            post_precompute.ydot_train_sq_norm_vec,
-            calc_hp_kern_extra_ptr(post_precompute.hp_kern_extra_vec));
+            post_precompute.ydot_train_sq_norm_vec);
     return arma::clamp(sigma_diag_vec - post_precompute.hp_sig2_k * kern_diag_val_vec, 0.0, arma::datum::inf);
 }
 
@@ -111,7 +117,7 @@ inline LeaveOneOutResult calc_leave_one_out_precompute(
             post_precompute,
             "GpPosterior::calc_leave_one_out",
             "Leave-one-out needs the factor: load a cache file saved with its variance data.");
-    const KernMatRowLayout kern_mat_row_layout = post_precompute.kern_mat_row_layout();
+    const KernMatRowLayout& kern_mat_row_layout = post_precompute.kern_mat_row_layout;
     const arma::uword n_train = static_cast<arma::uword>(kern_mat_row_layout.n_train);
     const arma::uword n_row = static_cast<arma::uword>(kern_mat_row_layout.n_row());
     const ScopedThreadLimit thread_limit(calc_n_thread_train(kern_mat_row_layout.n_row()));
@@ -184,7 +190,8 @@ inline LeaveOneOutResult calc_leave_one_out_precompute(
         var_obs_vec(i_train) = z_vec(0);
     }
 
-    leave_one_out_result.nugget_noise_vec = calc_train_nugget_noise_vec(kern_fun, post_precompute);
+    leave_one_out_result.nugget_noise_vec =
+            calc_train_nugget_noise_vec(kern_fun, post_precompute, calc_sigma_diag_vec(post_precompute));
     // At least 0, as the posterior variance is clamped (PosteriorEval.hpp): where the noise dominates, the difference
     // is rounding.
     leave_one_out_result.var_post_vec =
@@ -193,6 +200,18 @@ inline LeaveOneOutResult calc_leave_one_out_precompute(
     leave_one_out_result.log_predictive_density_vec = -0.5
             * (arma::log(2.0 * arma::datum::pi * var_obs_vec)
                + arma::square(leave_one_out_result.standardized_residual_vec));
+    if (kern_mat_row_layout.idx_point_given_ptr) {
+        for (arma::vec* result_vec_ptr :
+             {&leave_one_out_result.residual_vec,
+              &leave_one_out_result.var_post_vec,
+              &leave_one_out_result.nugget_noise_vec,
+              &leave_one_out_result.standardized_residual_vec,
+              &leave_one_out_result.log_predictive_density_vec}) {
+            const arma::vec row_order_vec = *result_vec_ptr;
+            for (arma::uword i_train = 0; i_train < n_train; ++i_train)
+                (*result_vec_ptr)(kern_mat_row_layout.idx_point_given(i_train)) = row_order_vec(i_train);
+        }
+    }
     check_all_finite_vals(leave_one_out_result.residual_vec, "LeaveOneOutResult::residual_vec", "calc_leave_one_out");
     check_all_non_negative_vals(
             leave_one_out_result.var_post_vec, "LeaveOneOutResult::var_post_vec", "calc_leave_one_out");
@@ -208,7 +227,6 @@ inline PriorResult eval_prior_precompute(
     if (X_ndim_npost_mat.n_cols == 0) return PriorResult{arma::vec(), arma::mat()};
     const ScopedThreadLimit thread_limit(
             calc_n_thread_post_var(static_cast<std::ptrdiff_t>(X_ndim_npost_mat.n_cols * X_ndim_npost_mat.n_cols)));
-    const double* hp_kern_extra_ptr = calc_hp_kern_extra_ptr(post_precompute.hp_kern_extra_vec);
     arma::vec ydot_post_sq_norm_vec;
     const arma::mat Ydot_nfeature_npost_mat =
             calc_scaled_post_points_mat(kern_fun, post_precompute, X_ndim_npost_mat, ydot_post_sq_norm_vec);
@@ -222,13 +240,13 @@ inline PriorResult eval_prior_precompute(
             ydot_post_sq_norm_vec,
             Ydot_nfeature_npost_mat,
             ydot_post_sq_norm_vec,
-            nullptr,
-            nullptr);
+            /*kern_common_rdot_na_nc_mat_out=*/nullptr,
+            /*kern_common_rdot_mirror_na_nc_mat_out=*/nullptr);
     // The mirrored term's two halves round apart, so the mean of the matrix and its transpose makes it exactly
     // symmetric; the diagonal is the caller's to set (calc_prior_block_mat).
     cov_prior_mat = 0.5 * (cov_prior_mat + cov_prior_mat.t());
-    cov_prior_mat.diag() = calc_kern_diag_post_val_vec(
-            kern_fun, post_precompute, Ydot_nfeature_npost_mat, ydot_post_sq_norm_vec, hp_kern_extra_ptr);
+    cov_prior_mat.diag() =
+            calc_kern_diag_post_val_vec(kern_fun, post_precompute, Ydot_nfeature_npost_mat, ydot_post_sq_norm_vec);
     cov_prior_mat *= post_precompute.hp_sig2_k;
     prior_result.mean_prior_vec =
             post_precompute.mean_model.calc_prior_mean_val_vec(X_ndim_npost_mat, post_precompute.hp_beta_vec);

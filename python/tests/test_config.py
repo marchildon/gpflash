@@ -17,7 +17,7 @@ def _restore_num_threads():
 def _fit_mll(n_train: int = 300) -> float:
     X_train_mat = np.random.default_rng(0).random((n_train, 3))
     f_val_train_vec = np.sin(3 * X_train_mat).sum(axis=1)
-    return gpflash.GaussianProcess().fit(X_train_mat, f_val_train_vec, sig2_f_val=-1.0).mll()
+    return gpflash.GaussianProcess().fit(X_train_mat, f_val_train_vec, sig2_f_val="estimate").mll()
 
 
 def test_set_num_threads_and_back():

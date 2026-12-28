@@ -9,7 +9,6 @@
 
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/assembly/KernelMatrix.hpp"   // calc_kmat_lower, for the diagonal invariant
-#include "gpflash/core/Errors.hpp"             // ErrorInvalidInput, thrown by the registry
 #include "gpflash/inputs/HpVal.hpp"            // calc_hp_kern_extra_ptr
 #include "gpflash/kernels/KernelDispatch.hpp"  // kernel_by_id, to_kernel_name, parse_kernel_id
 
@@ -122,7 +121,240 @@ bool test_kernel_self_consistency(const KernelBase& kern_fun) {
             report((label + ": extras width does not shrink with n_dim").c_str(),
                    kern_fun.n_hp_kern_extra(2) >= kern_fun.n_hp_kern_extra(1));
 
+    pass &=
+            report((label + ": the feature count is a scaled point's length").c_str(),
+                   static_cast<int>(kern_fun.calc_scaled_feature_point_vec(
+                                                    arma::vec(kNdim, arma::fill::ones),
+                                                    arma::vec(kNdim, arma::fill::zeros),
+                                                    arma::vec(kNdim, arma::fill::ones),
+                                                    arma::vec(kern_fun.n_hp_kern_extra(kNdim), arma::fill::ones))
+                                            .n_elem)
+                           == kern_fun.calc_n_feature(kNdim));
+
     return pass;
+}
+
+// Each factor is the derivative of the one before it: with s = rdot_norm^2, c^(rdot) = 2 d(k)/d(s), c^(rdot2) =
+// 2 d(c^(rdot))/d(s) and c^(rdot3) = 2 d(c^(rdot2))/d(s), by central differences. The formulas a kernel writes by hand.
+bool test_factors_are_derivatives(const KernelBase& kern_fun) {
+    const std::string label = kern_fun.kernel_name();
+    const arma::vec hp_kern_extra_vec = make_hp_kern_extra_vec(kern_fun);
+    const double* hp_kern_extra_ptr = gpflash::detail::calc_hp_kern_extra_ptr(hp_kern_extra_vec);
+    const int n_factor = kern_fun.is_f_grad_capable() ? 3 : 1;
+
+    // One column for k and one per factor.
+    const auto calc_factor_mat = [&](const arma::vec& rdot_sq_norm_vec) {
+        arma::mat factor_mat(rdot_sq_norm_vec.n_elem, 1 + n_factor);
+        factor_mat.col(0) = rdot_sq_norm_vec;
+        const std::ptrdiff_t n_elem = static_cast<std::ptrdiff_t>(rdot_sq_norm_vec.n_elem);
+        if (n_factor == 3)
+            kern_fun.calc_kern_val_and_common_rdot_with_f_grad_inplace(
+                    factor_mat.colptr(0),
+                    n_elem,
+                    hp_kern_extra_ptr,
+                    factor_mat.colptr(1),
+                    factor_mat.colptr(2),
+                    factor_mat.colptr(3));
+        else
+            kern_fun.calc_kern_val_and_common_rdot_inplace(
+                    factor_mat.colptr(0), n_elem, hp_kern_extra_ptr, factor_mat.colptr(1));
+        return factor_mat;
+    };
+
+    // Away from 0, where an odd power of rdot_norm would spoil the differences.
+    const arma::vec rdot_sq_norm_vec = arma::linspace(0.5, 12.0, kNtrain);
+    const double fd_step = gpflash_test::kFdStepKern;
+    const arma::mat factor_mat = calc_factor_mat(rdot_sq_norm_vec);
+    const arma::mat factor_fd_mat =
+            (calc_factor_mat(rdot_sq_norm_vec + fd_step) - calc_factor_mat(rdot_sq_norm_vec - fd_step)) / fd_step;
+    double err = 0.0;
+    for (int i_factor = 0; i_factor < n_factor; ++i_factor)
+        err = std::max(err, gpflash_test::rel_err(factor_mat.col(i_factor + 1), factor_fd_mat.col(i_factor)));
+    bool pass =
+            report((label + ": factors against finite differences").c_str(),
+                   err <= gpflash_test::kTolFd,
+                   gpflash_test::format_err(err).c_str());
+
+    if (n_factor == 3) {
+        const double scale_err =
+                std::fabs(calc_factor_mat(arma::vec(1, arma::fill::zeros))(0, 1) + kern_fun.calc_f_grad_diag_scale());
+        pass &=
+                report((label + ": declared diagonal scale is -c^(rdot) at 0").c_str(),
+                       scale_err <= kTolExact,
+                       gpflash_test::format_err(scale_err).c_str());
+    }
+    return pass;
+}
+
+// ── What a product of kernels reads of its factors ──────────────────────────
+// The ratios are the kernel's own factors over its value, formed another way.
+bool test_kern_common_ratios(const KernelBase& kern_fun) {
+    const std::string label = kern_fun.kernel_name();
+    const arma::vec hp_kern_extra_vec = make_hp_kern_extra_vec(kern_fun);
+    const double* hp_kern_extra_ptr = gpflash::detail::calc_hp_kern_extra_ptr(hp_kern_extra_vec);
+
+    // From 0, a pair of duplicate points, to where k is about 1e-4.
+    const arma::vec rdot_sq_norm_vec = arma::linspace(0.0, 16.0, kNtrain);
+    arma::vec kern_val_vec = rdot_sq_norm_vec;
+    arma::vec rdot_vec(kNtrain), rdot2_vec(kNtrain), rdot3_vec(kNtrain);
+    arma::vec ratio_rdot_vec(kNtrain), ratio_rdot2_vec(kNtrain), ratio_rdot3_vec(kNtrain);
+
+    double err = 0.0;
+    if (kern_fun.is_f_grad_capable()) {
+        kern_fun.calc_kern_val_and_common_rdot_with_f_grad_inplace(
+                kern_val_vec.memptr(),
+                kNtrain,
+                hp_kern_extra_ptr,
+                rdot_vec.memptr(),
+                rdot2_vec.memptr(),
+                rdot3_vec.memptr());
+        kern_fun.fill_kern_common_ratios(
+                rdot_sq_norm_vec.memptr(),
+                kNtrain,
+                hp_kern_extra_ptr,
+                ratio_rdot_vec.memptr(),
+                ratio_rdot2_vec.memptr(),
+                ratio_rdot3_vec.memptr());
+        err = std::max(
+                gpflash_test::rel_err(ratio_rdot2_vec % kern_val_vec, rdot2_vec),
+                gpflash_test::rel_err(ratio_rdot3_vec % kern_val_vec, rdot3_vec));
+    } else {
+        kern_fun.calc_kern_val_and_common_rdot_inplace(
+                kern_val_vec.memptr(), kNtrain, hp_kern_extra_ptr, rdot_vec.memptr());
+        kern_fun.fill_kern_common_ratios(
+                rdot_sq_norm_vec.memptr(), kNtrain, hp_kern_extra_ptr, ratio_rdot_vec.memptr(), nullptr, nullptr);
+    }
+    err = std::max(err, gpflash_test::rel_err(ratio_rdot_vec % kern_val_vec, rdot_vec));
+    return report(
+            (label + ": ratios times the value are the factors").c_str(),
+            err <= kTolExact,
+            gpflash_test::format_err(err).c_str());
+}
+
+// hr_vec = d(rdot_norm^2 / 2)/d(r_vec) and its derivative, against central differences in the shared point, whose
+// coordinate enters r_vec with the sign -1, or -S with a mirror.
+bool test_pair_terms(const KernelBase& kern_fun, const arma::vec& mirror_sign_vec) {
+    const std::string label = std::string(kern_fun.kernel_name()) + (mirror_sign_vec.is_empty() ? "" : ", mirrored");
+    const arma::vec hp_kern_extra_vec = make_hp_kern_extra_vec(kern_fun);
+    const arma::vec x_center_vec(kNdim, arma::fill::zeros);
+    const arma::vec hp_gamma_vec = {0.3, 0.2, 0.4, 0.1};
+    const arma::mat X_ndim_ntrain_mat = make_points(kNdim, kNtrain);
+    const arma::mat Ydot_ntrain_nfeature_mat =
+            kern_fun.calc_scaled_feature_points_mat(X_ndim_ntrain_mat, x_center_vec, hp_gamma_vec, hp_kern_extra_vec)
+                    .t();
+    const int idx_point_first = 3, n_pair = kNtrain - idx_point_first;
+    const double* mirror_sign_ptr = nullptr;
+    if (!mirror_sign_vec.is_empty()) mirror_sign_ptr = mirror_sign_vec.memptr();
+
+    struct PairTerms {
+        arma::mat hr_mat, d_hr_d_r_mat;
+        arma::vec rdot_sq_norm_vec;
+    };
+    const auto calc_pair_terms = [&](const arma::vec& x_shared_vec) {
+        PairTerms pair_terms{arma::mat(kNdim, n_pair), arma::mat(kNdim, n_pair), arma::vec(n_pair)};
+        const arma::vec ydot_shared_vec =
+                kern_fun.calc_scaled_feature_point_vec(x_shared_vec, x_center_vec, hp_gamma_vec, hp_kern_extra_vec);
+        kern_fun.fill_pair_terms(
+                Ydot_ntrain_nfeature_mat,
+                hp_gamma_vec,
+                ydot_shared_vec.memptr(),
+                /*shared_stride=*/1,
+                mirror_sign_ptr,
+                idx_point_first,
+                /*hr_input_map=*/gpflash::DerInputMap(kNdim, nullptr),
+                pair_terms.hr_mat.memptr(),
+                pair_terms.d_hr_d_r_mat.memptr(),
+                pair_terms.rdot_sq_norm_vec.memptr());
+        return pair_terms;
+    };
+
+    const arma::vec x_shared_vec = {0.4, -0.3, 0.2, 0.6};
+    const PairTerms pair_terms = calc_pair_terms(x_shared_vec);
+    double hr_err = 0.0, d_hr_err = 0.0;
+    for (int i_dim = 0; i_dim < kNdim; ++i_dim) {
+        const double fd_step = gpflash_test::kFdStepKern;
+        double d_r_d_x_shared = -1.0;
+        if (mirror_sign_ptr) d_r_d_x_shared = -mirror_sign_ptr[i_dim];
+        arma::vec x_up_vec = x_shared_vec, x_down_vec = x_shared_vec;
+        x_up_vec(i_dim) += d_r_d_x_shared * fd_step;
+        x_down_vec(i_dim) -= d_r_d_x_shared * fd_step;
+        const PairTerms up = calc_pair_terms(x_up_vec), down = calc_pair_terms(x_down_vec);
+        const arma::rowvec hr_fd_row = (up.rdot_sq_norm_vec - down.rdot_sq_norm_vec).t() / (4.0 * fd_step);
+        const arma::rowvec d_hr_fd_row = (up.hr_mat.row(i_dim) - down.hr_mat.row(i_dim)) / (2.0 * fd_step);
+        hr_err = std::max(hr_err, arma::abs(pair_terms.hr_mat.row(i_dim) - hr_fd_row).max());
+        d_hr_err = std::max(d_hr_err, arma::abs(pair_terms.d_hr_d_r_mat.row(i_dim) - d_hr_fd_row).max());
+    }
+    char detail[gpflash_test::kDetailLen];
+    std::snprintf(detail, sizeof(detail), "hr %.3e, d_hr_d_r %.3e", hr_err, d_hr_err);
+    return report(
+            (label + ": pair terms against finite differences").c_str(),
+            std::max(hr_err, d_hr_err) <= gpflash_test::kTolFd,
+            detail);
+}
+
+// The forms of the chain-rule terms that run over the points one input at a time, against fill_pair_terms' pair by
+// pair. hr_vec is odd in r_vec, so (ydot' - ydot_i) . b_i is -hr_vec . lin_sol_der at r_vec = x_i - x'.
+bool test_input_runs(const KernelBase& kern_fun) {
+    const arma::vec hp_kern_extra_vec = make_hp_kern_extra_vec(kern_fun);
+    const arma::vec x_center_vec(kNdim, arma::fill::zeros);
+    const arma::vec hp_gamma_vec = {0.3, 0.2, 0.4, 0.1};
+    const arma::mat Ydot_ntrain_nfeature_mat =
+            kern_fun.calc_scaled_feature_points_mat(
+                            make_points(kNdim, kNtrain), x_center_vec, hp_gamma_vec, hp_kern_extra_vec)
+                    .t();
+    const arma::vec ydot_post_vec = kern_fun.calc_scaled_feature_point_vec(
+            arma::vec{0.4, -0.3, 0.2, 0.6}, x_center_vec, hp_gamma_vec, hp_kern_extra_vec);
+
+    arma::mat Hr_ndim_ntrain_mat(kNdim, kNtrain), D_hr_ndim_ntrain_mat(kNdim, kNtrain);
+    arma::vec rdot_sq_norm_vec(kNtrain);
+    kern_fun.fill_pair_terms(
+            Ydot_ntrain_nfeature_mat,
+            hp_gamma_vec,
+            ydot_post_vec.memptr(),
+            /*shared_stride=*/1,
+            /*mirror_sign_ptr=*/nullptr,
+            /*idx_point_first=*/0,
+            /*hr_input_map=*/gpflash::DerInputMap(kNdim, nullptr),
+            Hr_ndim_ntrain_mat.memptr(),
+            D_hr_ndim_ntrain_mat.memptr(),
+            rdot_sq_norm_vec.memptr());
+
+    // Every input but the last has derivatives, at every point but the last two.
+    const int n_der = kNdim - 1, n_point_w_der = kNtrain - 2;
+    arma::mat Lin_sol_der_ndim_ntrain_mat = make_points(kNdim, kNtrain);
+    arma::mat Hr_run_ntrain_ndim_mat(kNtrain, kNdim);
+    arma::mat B_ntrain_nfeature_mat(arma::size(Ydot_ntrain_nfeature_mat), arma::fill::zeros);
+    for (int i_dim = 0; i_dim < kNdim; ++i_dim)
+        kern_fun.fill_hr_run(
+                Ydot_ntrain_nfeature_mat,
+                hp_gamma_vec,
+                ydot_post_vec.memptr(),
+                i_dim,
+                kNtrain,
+                Hr_run_ntrain_ndim_mat.colptr(i_dim));
+    for (int i_dim = 0; i_dim < n_der; ++i_dim)
+        kern_fun.fill_mean_post_b(
+                Ydot_ntrain_nfeature_mat,
+                hp_gamma_vec,
+                i_dim,
+                Lin_sol_der_ndim_ntrain_mat.memptr() + i_dim,
+                /*lin_sol_stride=*/kNdim,
+                n_point_w_der,
+                B_ntrain_nfeature_mat.memptr(),
+                /*feature_stride=*/kNtrain);
+
+    Lin_sol_der_ndim_ntrain_mat.tail_rows(kNdim - n_der).zeros();
+    Lin_sol_der_ndim_ntrain_mat.tail_cols(kNtrain - n_point_w_der).zeros();
+    const arma::vec t_vec =
+            B_ntrain_nfeature_mat * ydot_post_vec - arma::sum(Ydot_ntrain_nfeature_mat % B_ntrain_nfeature_mat, 1);
+    const arma::vec t_pair_vec = -arma::sum(Hr_ndim_ntrain_mat % Lin_sol_der_ndim_ntrain_mat, 0).t();
+    const double err = std::max(
+            gpflash_test::rel_err(Hr_run_ntrain_ndim_mat.t().eval(), Hr_ndim_ntrain_mat),
+            gpflash_test::rel_err(t_vec, t_pair_vec));
+    return report(
+            (std::string(kern_fun.kernel_name()) + ": input by input as pair by pair").c_str(),
+            err <= kTolExact,
+            gpflash_test::format_err(err).c_str());
 }
 
 // ── The registry and the name mapping ───────────────────────────────────────
@@ -225,8 +457,19 @@ int main() {
     bool ok = true;
 
     // The sweep walks the registry, so a kernel added to GPFLASH_KERNEL_LIST is covered without editing this.
-    for (int i_kernel = 0; i_kernel < gpflash::kernel::N_KERNEL_ID; ++i_kernel)
-        ok &= test_kernel_self_consistency(gpflash::kernel::kernel_by_id(static_cast<KernelId>(i_kernel)));
+    for (int i_kernel = 0; i_kernel < gpflash::kernel::N_KERNEL_ID; ++i_kernel) {
+        const KernelBase& kern_fun = gpflash::kernel::kernel_by_id(static_cast<KernelId>(i_kernel));
+        ok &= test_kernel_self_consistency(kern_fun);
+        if (kern_fun.is_stationary()) {
+            ok &= test_factors_are_derivatives(kern_fun);
+            ok &= test_kern_common_ratios(kern_fun);
+        }
+        if (kern_fun.is_f_grad_capable()) {
+            ok &= test_pair_terms(kern_fun, /*mirror_sign_vec=*/arma::vec{});
+            ok &= test_pair_terms(kern_fun, {-1.0, 1.0, -1.0, 1.0});
+            ok &= test_input_runs(kern_fun);
+        }
+    }
 
     std::printf("\n");
     ok &= test_kernel_id_mapping();

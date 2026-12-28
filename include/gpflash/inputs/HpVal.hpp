@@ -16,39 +16,58 @@ namespace gpflash {
 struct HpVal {
     // The variances, outputs of a fit.
     double hp_sig2_k = -1.0;      // signal variance, required by the posterior
-    double hp_sig2_f_val = -1.0;  // noise variance, set only where TrainingData::sig2_f_val < 0 asked for it
-    // Noise variance on the gradients of the target function, set only where TrainingData::sig2_f_grad < 0.
+    double hp_sig2_f_val = -1.0;  // noise variance, set only where TrainingData::sig2_f_val is estimated
+    // Noise variance on the gradients of the target function, set only where TrainingData::sig2_f_grad is
+    // estimated.
     double hp_sig2_f_grad = -1.0;
 
     // The kernel's own blocks.
-    arma::vec hp_gamma_vec;       // (n_dim) inverse length scales, or inverse periods for Periodic
+    arma::vec hp_gamma_vec;       // (n_hp_gamma) inverse length scales, or inverse periods for Periodic, one per input
     arma::vec hp_kern_extra_vec;  // (n_hp_kern_extra) whatever the kernel declares, or empty
+    // For a sum of products of kernels (ModelOptions::kernel_spec), the two above hold each factor's own entries, one
+    // factor after the other, and this the weight of every term after the first, whose weight is 1. Empty otherwise.
+    arma::vec hp_kern_weight_vec;
+};
+
+// How many hyperparameters of each kind a kernel has, the lengths of HpVal's three kernel vectors
+// (KernelBase::calc_kern_hp_count).
+struct KernHpCount {
+    int n_hp_gamma = 0;
+    int n_hp_kern_extra = 0;
+    int n_hp_kern_weight = 0;
 };
 
 namespace detail {
 
-// The two blocks are checked separately so no split of a single combined length passes. field_prefix starts each field
-// name in the errors, such as "OptzOptions::hp_val_init_struct." for an HpVal held in another struct.
+// The kernel's blocks are checked separately so no split of a single combined length passes. field_prefix starts each
+// field name in the errors, such as "OptzOptions::hp_val_init_struct." for an HpVal held in another struct.
 inline void check_hp_val(
         const HpVal& hp_val_struct,
-        const int n_dim,
-        const int n_hp_kern_extra,
+        const KernHpCount& kern_hp_count,
         const char* caller,
         const char* field_prefix = "HpVal::") {
     const std::string hp_gamma_field_name = std::string(field_prefix) + "hp_gamma_vec";
     const std::string hp_kern_extra_field_name = std::string(field_prefix) + "hp_kern_extra_vec";
     check_vec_len(
             hp_val_struct.hp_gamma_vec,
-            n_dim,
+            kern_hp_count.n_hp_gamma,
             hp_gamma_field_name.c_str(),
             caller,
             "An empty one usually means a default-constructed HpVal was passed.");
     check_vec_len(
             hp_val_struct.hp_kern_extra_vec,
-            n_hp_kern_extra,
+            kern_hp_count.n_hp_kern_extra,
             hp_kern_extra_field_name.c_str(),
             caller,
             "The count is what this kernel declares.");
+    const std::string hp_kern_weight_field_name = std::string(field_prefix) + "hp_kern_weight_vec";
+    check_vec_len(
+            hp_val_struct.hp_kern_weight_vec,
+            kern_hp_count.n_hp_kern_weight,
+            hp_kern_weight_field_name.c_str(),
+            caller,
+            "One weight per term of ModelOptions::kernel_spec after the first, whose weight is 1.");
+    check_all_positive_vals(hp_val_struct.hp_kern_weight_vec, hp_kern_weight_field_name.c_str(), caller);
     check_all_positive_vals(hp_val_struct.hp_gamma_vec, hp_gamma_field_name.c_str(), caller);
     check_all_positive_vals(
             hp_val_struct.hp_kern_extra_vec,

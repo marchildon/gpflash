@@ -14,7 +14,7 @@ set(prediction_only_dir_list
     core inputs linear_algebra preconditioning kernels mean assembly posterior_cache posterior_eval)
 set(full_build_only_dir_list posterior_build training optimization)
 list(JOIN full_build_only_dir_list "|" full_build_only_dir_alternation)
-set(full_build_only_regex "^gpflash/(${full_build_only_dir_alternation})/")
+set(full_build_only_regex "^gpflash/((${full_build_only_dir_alternation})/|GpFlash\\.hpp$)")
 
 # A directory in neither list would be neither a root nor a leak, so the check below would skip it unreported.
 file(GLOB gpflash_entry_list RELATIVE "${GPFLASH_INCLUDE_DIR}/gpflash" "${GPFLASH_INCLUDE_DIR}/gpflash/*")
@@ -29,7 +29,9 @@ endforeach()
 
 # A consumer of the prediction-only configuration may include any of its headers directly, so each is a root: the
 # headers directly under gpflash/, which belong to no directory, and every header in a prediction-only directory.
+# GpFlash.hpp is the whole interface, so it is the full build's.
 file(GLOB root_header_list RELATIVE "${GPFLASH_INCLUDE_DIR}" "${GPFLASH_INCLUDE_DIR}/gpflash/*.hpp")
+list(REMOVE_ITEM root_header_list "gpflash/GpFlash.hpp")
 foreach(root_dir IN LISTS prediction_only_dir_list)
     file(GLOB_RECURSE root_dir_header_list
          RELATIVE "${GPFLASH_INCLUDE_DIR}" "${GPFLASH_INCLUDE_DIR}/gpflash/${root_dir}/*.hpp")

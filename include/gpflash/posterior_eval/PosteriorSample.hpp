@@ -18,21 +18,23 @@
 #include <armadillo>
 #include <random>  // std::mt19937_64
 
-#include "gpflash/core/Errors.hpp"                    // ErrorInvalidInput, the checks
+#include "gpflash/core/Errors.hpp"                    // the checks
 #include "gpflash/core/Platform.hpp"                  // ScopedThreadLimit
 #include "gpflash/core/RandomDraw.hpp"                // draw_std_normal_val
 #include "gpflash/linear_algebra/BlasLapack.hpp"      // blas::trmm
 #include "gpflash/linear_algebra/Cholesky.hpp"        // factorize_chol_inplace
-#include "gpflash/posterior_eval/JointPosterior.hpp"  // JointPosteriorEval, JointPosteriorResult
+#include "gpflash/posterior_eval/JointPosterior.hpp"  // JointPosteriorOptions, JointPosteriorResult
 
 namespace gpflash {
 
-// How a posterior is sampled: the two JointPosteriorOptions that change the covariance sampled from.
+// How a posterior is sampled: the JointPosteriorOptions that change the covariance sampled from.
 struct PosteriorSampleOptions {
     // Add eta_g to each group's covariance, which guarantees its factorization; clear it for the exact covariance.
     bool add_cov_nugget = true;
     // Add the mean model variance, the uncertainty in the mean model weights (PosteriorOptions).
     bool include_mean_model_var = false;
+    // Sample new measurements, with their noise, rather than the target function (PosteriorOptions).
+    bool include_noise = false;
 };
 
 namespace detail {
@@ -52,6 +54,7 @@ inline JointPosteriorOptions to_joint_post_opts(const PosteriorSampleOptions& po
     joint_post_opts.keep_grad_data = false;  // samples are not differentiated
     joint_post_opts.add_cov_nugget = post_sample_opts.add_cov_nugget;
     joint_post_opts.include_mean_model_var = post_sample_opts.include_mean_model_var;
+    joint_post_opts.include_noise = post_sample_opts.include_noise;
     return joint_post_opts;
 }
 

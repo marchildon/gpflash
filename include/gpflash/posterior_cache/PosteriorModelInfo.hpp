@@ -1,7 +1,8 @@
 /**
- * PosteriorModelInfo.hpp -- the model a posterior was fitted to, and what that fit scored, so a saved file can say
- * what produced its arrays. A mean or variance query reads none of it; the joint posterior reads cond_max, a load reads
- * the noise record and the reserve, and conditioning reads kmat_eta and the noise variances.
+ * PosteriorModelInfo.hpp -- the model a posterior was fitted to, and what that fit scored, so a saved file can say what
+ * produced its arrays. A query of the mean and variance reads only the noise, for include_noise; the joint posterior
+ * also reads cond_max, conditioning and the sample paths read kmat_eta and the noise, and a load reads the noise and
+ * the reserve.
  *
  * CacheInfo holds one of these beside the file's other header scalars.
  */
@@ -13,14 +14,14 @@
 #include "gpflash/core/Errors.hpp"             // the field checks check_posterior_model_info composes
 #include "gpflash/core/StringFormat.hpp"       // to_formatted_string
 #include "gpflash/inputs/EigMaxUbMethod.hpp"   // EigMaxUbMethod, to_eig_max_ub_method_name
-#include "gpflash/kernels/KernelDispatch.hpp"  // kernel::KernelId, to_kernel_name
+#include "gpflash/inputs/KernelSpec.hpp"       // KernelSpec
+#include "gpflash/kernels/KernelDispatch.hpp"  // kernel::to_kernel_name
 
 namespace gpflash {
 namespace cache {
 
 struct PosteriorModelInfo {
-    // The kernel the model was built with.
-    kernel::KernelId kernel_id = kernel::KernelId::End;  // no "unset" value exists, so End marks one here
+    KernelSpec kernel_spec = KernelId::End;  // the kernel the model was built with; End marks unset
 
     // Which inputs it was fitted to. Compared on a verified load, so a file from other inputs is refused rather than
     // served.
@@ -34,17 +35,17 @@ struct PosteriorModelInfo {
     double mean_model_eta = 0.0;  // the mean model nugget, on its Gram matrix's diagonal; 0 with one weight or none
 
     // How the fit was configured.
-    // The resolved noise variance, whichever sign rule supplied it: 0 where the build was given sig2_f_val_vec. Once
+    // The noise variance in force, known or estimated: 0 where the build was given one per point. Once
     // conditioning on observations of another noise fills sig2_f_val_vec, this keeps the build's value, which
     // sig2_f_val_vec then supersedes.
     double sig2_f_val = 0.0;
     arma::vec sig2_f_val_vec;  // (n_train) the per-point noise variances where those were given; empty otherwise
     // The resolved noise variance on the gradients of the target function: 0 without them, or where the build was given
-    // sig2_f_grad_vec.
+    // one per input.
     double sig2_f_grad = 0.0;
-    arma::vec sig2_f_grad_vec;  // (n_dim_w_der) the noise variances per input where those were given; empty otherwise
-    // Whether the fit estimated sig2_f_val or sig2_f_grad, which the data asks for by a negative value, rather than
-    // being given it. Both read as false from a file before format 1.2.
+    arma::vec sig2_f_grad_vec;  // (n_der) the noise variances per input where those were given; empty otherwise
+    // Whether the fit estimated sig2_f_val or sig2_f_grad, rather than being given it. Both read as false from a file
+    // before format 1.2.
     bool is_sig2_f_val_estimated = false;
     bool is_sig2_f_grad_estimated = false;
     double cond_max = 0.0;                                              // the conditioning limit that sized the nugget
@@ -57,8 +58,7 @@ struct PosteriorModelInfo {
 // The ranges the header requires of these fields. check_cache_info delegates here, so a value this rejects is one
 // no file can carry, on the way in or out.
 inline void check_posterior_model_info(const PosteriorModelInfo& post_model_info, const char* caller) {
-    // End, the unset value, and any integer a file's slot holds that names no kernel.
-    gpflash::detail::check_enum_val(post_model_info.kernel_id, "KernelId", "PosteriorModelInfo::kernel_id", caller);
+    gpflash::detail::check_kernel_spec(post_model_info.kernel_spec, "PosteriorModelInfo::kernel_spec", caller);
 
     // Fits are ranked on this, so it must be a real number.
     gpflash::detail::check_finite_val(post_model_info.mll, "PosteriorModelInfo::mll", caller);
@@ -110,7 +110,7 @@ inline std::string to_summary_string(const PosteriorModelInfo& post_model_info) 
             "  mean model bound   %s\n"
             "  mean model nugget  %.6g\n"
             "  input hash         0x%016llx\n",
-            kernel::to_kernel_name(post_model_info.kernel_id),
+            kernel::to_kernel_name(post_model_info.kernel_spec).c_str(),
             post_model_info.mll,
             to_noise_var_summary_string(post_model_info).c_str(),
             post_model_info.cond_max,

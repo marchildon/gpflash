@@ -4,6 +4,7 @@
 set(GPFLASH_TESTS
     test_gpflash_cache
     test_gpflash_chol_solves
+    test_gpflash_derivative_lists
     test_gpflash_fit_controls
     test_gpflash_grad_enh_inputs
     test_gpflash_grad_enh_kernel
@@ -20,11 +21,17 @@ set(GPFLASH_TESTS
     test_gpflash_kernel_matrix_grad
     test_gpflash_kernel_center
     test_gpflash_kernel_posterior_assembly
+    test_gpflash_kernel_sums
+    test_gpflash_kernel_sum_fit
+    test_gpflash_kernel_sum_posterior
+    test_gpflash_kernel_sum_cache
+    test_gpflash_kernel_terms
     test_gpflash_kmat_nugget
     test_gpflash_kmat_nugget_grad
     test_gpflash_linear
     test_gpflash_local_optz
     test_gpflash_leave_one_out
+    test_gpflash_mean_model_terms
     test_gpflash_mean_model_var
     test_gpflash_multistart
     test_gpflash_multistart_report
@@ -36,6 +43,7 @@ set(GPFLASH_TESTS
     test_gpflash_posterior
     test_gpflash_posterior_nonradial
     test_gpflash_posterior_sample
+    test_gpflash_prediction_noise
     test_gpflash_recursive_inv
     test_gpflash_sample_paths
     test_gpflash_search_space

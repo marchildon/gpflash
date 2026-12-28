@@ -5,10 +5,10 @@ fits and GPyTorch evaluates. Both default to BoTorch's default SingleTaskGP, who
 make_botorch_default_optz_opts returns. Import gpflash.botorch.ax to register GpFlashBoTorchModel with Ax.
 
 BoTorch's draw_matheron_paths on a GpFlashBoTorchModel returns GpFlash's sample paths, so Thompson sampling and the
-entropy search acquisition functions run on it, and its forward, the prior, gives BoTorch's leave-one-out, loo_cv.
+entropy search acquisition functions run on it, unless its kernel is linear or quadratic. Its forward, the prior, gives
+BoTorch's leave-one-out, loo_cv.
 
-Both fit values alone: BoTorch has no model for gradient data, so a gradient-enhanced model goes through
-gpflash.GaussianProcess.
+GpFlashBoTorchModel also fits gradient data, given as train_Y_grad.
 """
 
 from . import _sample_paths  # noqa: F401  (registers GpFlash's paths with draw_matheron_paths)

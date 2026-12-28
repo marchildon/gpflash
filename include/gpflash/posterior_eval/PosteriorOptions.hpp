@@ -5,8 +5,9 @@
 
 namespace gpflash {
 
-// One flag per PosteriorResult field, independently selectable, then one for the input checks. Either variance
-// quantity pays the triangular solve and the two gradients share one pass; unselected work is skipped, not discarded.
+// One flag per PosteriorResult field, independently selectable, then what the variance includes, and whether the points
+// are checked. Either variance quantity pays the triangular solve and the two gradients share one pass; unselected work
+// is skipped, not discarded.
 struct PosteriorOptions {
     // The values, both on by default.
     bool return_mean = true;
@@ -21,6 +22,11 @@ struct PosteriorOptions {
     // O(n_train n_basis) per query. Refused by a conditioned posterior and by one loaded from a format 1.0 cache file,
     // or a file saved again from one, unless the mean model has no weights, which leave the term zero.
     bool include_mean_model_var = false;
+
+    // Adds the noise variance, sig2_f_val or hp_sig2_f_val, for the variance of a new measurement f(x) + eps rather
+    // than of the target function f(x). The mean and the gradients do not change. Refused where the noise was given per
+    // training point, which does not give it at x.
+    bool include_noise = false;
 
     // Whether to refuse a query with a coordinate that is not finite, on by default. Cleared, such a point is evaluated
     // and every field it fills is NaN, so a batch holding one still returns the rest. The row count is always checked,

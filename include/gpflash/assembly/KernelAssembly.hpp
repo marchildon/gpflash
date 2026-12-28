@@ -15,12 +15,13 @@
 
 #include "gpflash/assembly/KernelMatrix.hpp"                // the fills of K
 #include "gpflash/assembly/SigmaMatrix.hpp"                 // calc_kern_diag_noise_vec
+#include "gpflash/assembly/SumKernelMatrix.hpp"             // fill_sum_kmat_lower_tri, SumTermValues
 #include "gpflash/assembly/SymmetryMatrix.hpp"              // the symmetry fills, calc_mirror_factor_n_elem
 #include "gpflash/core/Errors.hpp"                          // the field checks below compose
 #include "gpflash/core/Platform.hpp"                        // GPFLASH_CHECK
-#include "gpflash/inputs/EigMaxUbMethod.hpp"                // EigMaxUbMethod
-#include "gpflash/inputs/HpVal.hpp"                         // calc_hp_kern_extra_ptr
+#include "gpflash/inputs/HpVal.hpp"                         // HpVal, calc_hp_kern_extra_ptr
 #include "gpflash/inputs/KernMatRowLayout.hpp"              // KernMatRowLayout
+#include "gpflash/inputs/ModelOptions.hpp"                  // ModelOptions
 #include "gpflash/inputs/SymmetrySpec.hpp"                  // SymmetrySpec
 #include "gpflash/kernels/KernelBase.hpp"                   // the kernel contract
 #include "gpflash/linear_algebra/InnerProducts.hpp"         // fill_inner_prod_self_lower_tri
@@ -34,10 +35,10 @@ namespace detail {
 struct KernelAssembly {
     KernMatRowLayout kern_mat_row_layout;  // the rows of the buffer
 
-    // The one n_row by n_row buffer: K_corr on return, then overwritten in place by the later stages, which
-    // differ by path. No _lower suffix: both triangles are live. Those stages write below the diagonal, while the
-    // strict upper holds the kernel's c^(rdot) when the MLL gradient follows, so lower-triangle work must leave it
-    // intact.
+    // The one n_row by n_row buffer: K_corr on return, then overwritten in place by the later stages, which differ by
+    // path. No _lower suffix: both triangles are live. Those stages write below the diagonal, while the strict upper
+    // holds what the MLL gradient reads, when one follows: the kernel's factors, or the values of a sum of products'
+    // first term (SumKernelMatrix.hpp), so lower-triangle work must leave it intact.
     arma::mat Buffer_mat;
     EtaTerms kmat_eta_terms;
     // The unscaled feature points, which only the MLL gradient reads, to differentiate the map. Empty where
@@ -52,6 +53,10 @@ struct KernelAssembly {
     // lower triangle with the diagonal, then a gradient-enhanced model's c^(rdot2) and c^(rdot3) (SymmetryMatrix.hpp).
     // Empty without symmetry, or without an MLL gradient to read them.
     arma::vec kern_common_mirror_packed_vec;
+
+    // The values of a sum of products' terms, in place of the factors above; empty for one kernel, or without an MLL
+    // gradient to read them.
+    SumTermValues sum_term_vals;
 };
 
 // Postcondition. Buffer_mat's contents are not scanned: without the MLL gradient its strict upper is never written.
@@ -123,16 +128,16 @@ inline KernelAssembly build_kern_assembly(
         const kernel::KernelBase& kern_fun,
         const arma::mat& X_ndim_ntrain_mat,
         const arma::vec& x_center_vec,
-        const arma::vec& hp_gamma_vec,
-        const arma::vec& hp_kern_extra_vec,
-        const SymmetrySpec& symmetry_spec,
-        const double cond_max,
-        const EigMaxUbMethod kmat_eig_max_ub_method,
+        const HpVal& hp_val_struct,
+        const ModelOptions& model_opts,
         const int n_post_cond_obs_max,
         const KernMatRowLayout& kern_mat_row_layout,
         const bool eval_grad,
         const arma::vec& kern_diag_noise_vec,
         double* const buffer_ptr = nullptr) {
+    const arma::vec& hp_gamma_vec = hp_val_struct.hp_gamma_vec;
+    const arma::vec& hp_kern_extra_vec = hp_val_struct.hp_kern_extra_vec;
+    const SymmetrySpec& symmetry_spec = model_opts.symmetry_spec;
     KernelAssembly kern_assembly;
     kern_assembly.kern_mat_row_layout = kern_mat_row_layout;
     const bool has_f_grad = kern_mat_row_layout.has_f_grad();
@@ -153,7 +158,28 @@ inline KernelAssembly build_kern_assembly(
     const double* hp_kern_extra_ptr = calc_hp_kern_extra_ptr(hp_kern_extra_vec);
     // The mirrored term's factors, which only the MLL gradient reads.
     arma::vec* kern_common_mirror_packed_vec_out = eval_grad ? &kern_assembly.kern_common_mirror_packed_vec : nullptr;
-    if (has_f_grad) {
+    const auto throw_on_mirror_plane = [&kern_mat_row_layout](const arma::sword i_on_plane) {
+        const arma::uword i_train = kern_mat_row_layout.idx_point_given(static_cast<arma::uword>(i_on_plane));
+        throw ErrorNumericalFailure(
+                "gpflash::detail::build_kern_assembly: training point " + std::to_string(i_train)
+                + " is within rounding of the mirror plane of a symmetry model at this hp_gamma, so the "
+                  "variance of its value or of a derivative rounds to zero.");
+    };
+    if (const kernel::KernelSumOfProducts* kern_sum = kern_fun.sum_of_products()) {
+        kern_assembly.ydot_train_sq_norm_vec = arma::sum(arma::square(kern_assembly.Ydot_nfeature_ntrain_mat), 0).t();
+        const kernel::BoundSumOfProducts bound = kernel::bind_sum_of_products(
+                *kern_sum, kern_assembly.Ydot_nfeature_ntrain_mat, hp_val_struct, symmetry_spec, kern_mat_row_layout);
+        SumTermValues* sum_term_vals_out = eval_grad ? &kern_assembly.sum_term_vals : nullptr;
+        const arma::vec unmirrored_diag_vec =
+                fill_sum_kmat_lower_tri(bound, kern_assembly.Buffer_mat, sum_term_vals_out);
+        if (symmetry_spec.is_on()) {
+            const arma::sword i_on_plane = find_sum_point_on_mirror_plane(
+                    kern_mat_row_layout, kern_assembly.Buffer_mat.diag(), unmirrored_diag_vec);
+            if (i_on_plane >= 0) throw_on_mirror_plane(i_on_plane);
+        }
+        // The terms' shares sum to 1 only to within rounding.
+        if (is_model_kern_diag_unity(kern_fun, symmetry_spec, has_f_grad)) kern_assembly.Buffer_mat.diag().ones();
+    } else if (has_f_grad) {
         // The fill takes differences and forms no norms, and the assembly's check requires them.
         kern_assembly.ydot_train_sq_norm_vec = arma::sum(arma::square(kern_assembly.Ydot_nfeature_ntrain_mat), 0).t();
         kern_assembly.Buffer_mat.set_size(n_row, n_row);
@@ -175,11 +201,7 @@ inline KernelAssembly build_kern_assembly(
                     symmetry_spec,
                     kern_mat_row_layout,
                     hp_kern_extra_ptr);
-            if (i_on_plane >= 0)
-                throw ErrorNumericalFailure(
-                        "gpflash::detail::build_kern_assembly: training point " + std::to_string(i_on_plane)
-                        + " is within rounding of the mirror plane of a symmetry model at this hp_gamma, so the "
-                          "variance of its value or of a derivative rounds to zero.");
+            if (i_on_plane >= 0) throw_on_mirror_plane(i_on_plane);
             add_symmetry_kmat_with_f_grad_lower_tri(
                     kern_fun,
                     kern_mat_row_layout,
@@ -222,8 +244,8 @@ inline KernelAssembly build_kern_assembly(
     kern_assembly.kmat_eta_terms = build_eta_terms(
             is_kern_diag_unity,
             kern_assembly.Buffer_mat,
-            cond_max,
-            kmat_eig_max_ub_method,
+            model_opts.cond_max,
+            model_opts.kmat_eig_max_ub_method,
             /*eig_max_ub_margin=*/static_cast<double>(n_post_cond_obs_max),  // one row per observation
             /*want_active_row=*/eval_grad);
 

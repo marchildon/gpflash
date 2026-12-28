@@ -10,7 +10,7 @@
 //   6) mean_model_train_basis  a mean model basis wider than the training points, with a power that overflows, or
 //                              with an all-zero column, is rejected; dependent columns are accepted
 //   7) eval_variances          a negative or non-finite sig2_f_val is rejected
-//   8) select_sig2_f_val       the noise sign rule, including the supplied-and-estimated conflict
+//   8) select_sig2_f_val       the noise in force, including the supplied-and-estimated conflict
 //   9) supplied_hp_sig2_k      the unset sentinel and non-positive values are rejected
 //  10) optz_options            bounds, optimization counts, tolerances, the algorithm, starting values, and
 //                              per-component bound vectors; an inactive block's options are not read
@@ -39,7 +39,7 @@
 #include "gpflash/optimization/HpOptimizer.hpp"               // select_hp_with_max_mll
 #include "gpflash/optimization/search_space/OptzOptions.hpp"  // OptzOptions, check_optz_options
 #include "gpflash/posterior_build/PosteriorBuild.hpp"
-#include "gpflash/training/EvalMllDispatch.hpp"
+#include "gpflash/training/EvalMll.hpp"
 
 using gpflash_test::accepts;
 using gpflash_test::draw_uniform_vec;
@@ -110,7 +110,9 @@ bool test_hp_val(const char* name) {
                             const int n_dim_in,
                             const int n_hp_kern_extra) {
         check_hp_val(
-                gpflash::detail::build_hp_val(hp_gamma_vec, hp_kern_extra_vec, 1.0), n_dim_in, n_hp_kern_extra, "test");
+                gpflash::detail::build_hp_val(hp_gamma_vec, hp_kern_extra_vec, 1.0),
+                gpflash_test::make_kern_hp_count(n_dim_in, n_hp_kern_extra),
+                "test");
     };
 
     const bool good_ok = accepts([&] {
@@ -359,7 +361,7 @@ bool test_model_options(const char* name) {
     // kernel_by_id also refuses one, but check_model_options is what validates a ModelOptions on its own.
     const auto checked_kernel_id = [](const gpflash::kernel::KernelId kernel_id) {
         gpflash::ModelOptions model_opts;
-        model_opts.kernel_id = kernel_id;
+        model_opts.kernel_spec = kernel_id;
         check_model_options(model_opts, "test");
     };
     const auto as_kernel_id = [](const int kernel_id_int) {
@@ -386,7 +388,7 @@ bool test_model_options(const char* name) {
 }
 
 // Asserts check_eval_variances rejects a noise variance an evaluation cannot use. EvalVariances is reached after
-// the sign rule is resolved, so a negative value here is a bug rather than a request to estimate.
+// the noise in force is resolved, so a negative value here is a bug.
 bool test_eval_variances(const char* name) {
     using gpflash::detail::check_eval_variances;
 
@@ -412,28 +414,29 @@ bool test_eval_variances(const char* name) {
     return report(name, good_ok && negative_rejected && nan_rejected, detail);
 }
 
-// Asserts select_sig2_f_val implements the noise sign rule. The sign of TrainingData::sig2_f_val says where the
-// noise comes from, HpVal::hp_sig2_f_val carries an estimate; both present are two different models with no way to
-// tell which was meant, so it throws rather than picking one.
+// Asserts select_sig2_f_val returns the noise in force. TrainingData::sig2_f_val says where the noise
+// comes from, HpVal::hp_sig2_f_val carries an estimate; known noise beside an estimate is two different models with no
+// way to tell which was meant, so it throws rather than picking one.
 bool test_select_sig2_f_val(const char* name) {
     using gpflash::detail::select_sig2_f_val;
 
-    const auto resolved = [](const double sig2_f_val, const double hp_sig2_f_val) {
+    const auto resolved = [](const gpflash::NoiseSpec& sig2_f_val, const double hp_sig2_f_val) {
         gpflash::TrainingData train_data;
         train_data.sig2_f_val = sig2_f_val;
         gpflash::HpVal hp_val_struct;
         hp_val_struct.hp_sig2_f_val = hp_sig2_f_val;
         return select_sig2_f_val(train_data, hp_val_struct.hp_sig2_f_val, "test");
     };
+    const gpflash::NoiseSpec estimated = gpflash::NoiseSpec::estimated();
     // Noise-free and known-noise pass their own value through, with no estimate present.
     const bool noise_free_ok = resolved(0.0, -1.0) == 0.0;
     const bool known_ok = resolved(0.25, -1.0) == 0.25;
-    // A negative request reads the estimate instead.
-    const bool estimated_ok = resolved(-1.0, 0.031) == 0.031;
+    // An estimated noise reads the estimate instead.
+    const bool estimated_ok = resolved(estimated, 0.031) == 0.031;
 
     // A request for an estimate with none present: the empty-hyperparameter case again.
     const bool missing_estimate_rejected =
-            rejects([&] { resolved(-1.0, -1.0); }) && rejects([&] { resolved(-1.0, 0.0); });
+            rejects([&] { resolved(estimated, -1.0); }) && rejects([&] { resolved(estimated, 0.0); });
     // Supplied and estimated: ambiguous.
     const bool conflict_rejected = rejects([&] { resolved(0.0, 0.031); }) && rejects([&] { resolved(0.25, 0.031); });
     const bool non_finite_rejected =
@@ -506,46 +509,47 @@ bool test_optz_options(const char* name) {
 
     // Independent-optimization count, process cap and evaluation budget.
     gpflash::OptzOptions bad_n_ind_optz;
-    bad_n_ind_optz.use_multistart = true;
     bad_n_ind_optz.n_ind_optz = 0;
     gpflash::OptzOptions bad_max_parallel;
     bad_max_parallel.max_parallel_ind_optz = 0;
+    gpflash::OptzOptions bad_at_once;
+    bad_at_once.n_ind_optz_at_once = 0;
     gpflash::OptzOptions bad_evals;
-    bad_evals.max_evals = 0;
+    bad_evals.local_optz.max_evals = 0;
     const bool counts_rejected = rejects([&] { check_all_active(bad_n_ind_optz); })
-            && rejects([&] { check_all_active(bad_max_parallel); }) && rejects([&] { check_all_active(bad_evals); });
+            && rejects([&] { check_all_active(bad_max_parallel); }) && rejects([&] { check_all_active(bad_at_once); })
+            && rejects([&] { check_all_active(bad_evals); });
 
     // Tolerances must be finite and positive: a zero tolerance never stops.
     gpflash::OptzOptions bad_step_tol;
-    bad_step_tol.rel_step_tol = 0.0;
+    bad_step_tol.local_optz.rel_step_tol = 0.0;
     gpflash::OptzOptions bad_obj_tol;
-    bad_obj_tol.rel_obj_tol = -1.0;
+    bad_obj_tol.local_optz.rel_obj_tol = -1.0;
     const bool tolerances_rejected =
             rejects([&] { check_all_active(bad_step_tol); }) && rejects([&] { check_all_active(bad_obj_tol); });
 
     // A value cast in from outside the enum.
     gpflash::OptzOptions bad_algorithm;
-    bad_algorithm.numerical_optz_algorithm = static_cast<gpflash::NumericalOptzAlgorithm>(99);
+    bad_algorithm.local_optz.algorithm = static_cast<gpflash::NumericalOptzAlgorithm>(99);
     const bool algorithm_rejected = rejects([&] { check_all_active(bad_algorithm); });
 
-    // Bounds are natural-space and log-transformed internally, so a non-positive one has no logarithm. Their
-    // ordering is not judged here -- the two corners may be given at different lengths -- so test_resolved_hp_bound
-    // covers it.
+    // Bounds are natural-space and log-transformed internally, so a non-positive one has no logarithm.
+    // test_hp_bound_order covers their ordering per component.
     gpflash::OptzOptions bad_gamma_lb;
-    bad_gamma_lb.hp_gamma_lb_vec = arma::vec{0.0};
+    bad_gamma_lb.hp_gamma.lb_vec = arma::vec{0.0};
     gpflash::OptzOptions bad_gamma_ub;
-    bad_gamma_ub.hp_gamma_ub_vec = arma::vec{-1.0};
+    bad_gamma_ub.hp_gamma.ub_vec = arma::vec{-1.0};
     const bool bounds_rejected =
             rejects([&] { check_all_active(bad_gamma_lb); }) && rejects([&] { check_all_active(bad_gamma_ub); });
 
-    // The scalar variance pairs carry both corners, so their ordering is judged here.
+    // The ordering of the variances' bounds.
     gpflash::OptzOptions inverted_sig2_k;
-    inverted_sig2_k.hp_sig2_k_lb = inverted_sig2_k.hp_sig2_k_ub * 2.0;
+    inverted_sig2_k.hp_sig2_k.lb_vec = inverted_sig2_k.hp_sig2_k.ub_vec * 2.0;
     gpflash::OptzOptions inverted_sig2_f_val;
-    inverted_sig2_f_val.hp_sig2_f_val_ub = inverted_sig2_f_val.hp_sig2_f_val_lb / 2.0;
+    inverted_sig2_f_val.hp_sig2_f_val.ub_vec = inverted_sig2_f_val.hp_sig2_f_val.lb_vec / 2.0;
     // Each end is named on its own, so the message says which one to fix.
     gpflash::OptzOptions zero_sig2_k_lb;
-    zero_sig2_k_lb.hp_sig2_k_lb = 0.0;
+    zero_sig2_k_lb.hp_sig2_k.lb_vec = 0.0;
     const auto calc_error_message = [&](const gpflash::OptzOptions& optz_opts) {
         try {
             check_all_active(optz_opts);
@@ -555,42 +559,57 @@ bool test_optz_options(const char* name) {
         return std::string();
     };
     const bool zero_lb_named =
-            calc_error_message(zero_sig2_k_lb).find("OptzOptions::hp_sig2_k_lb must") != std::string::npos;
+            calc_error_message(zero_sig2_k_lb).find("OptzOptions::hp_sig2_k.lb_vec ") != std::string::npos;
     const bool inverted_ub_named =
-            calc_error_message(inverted_sig2_k).find("OptzOptions::hp_sig2_k_ub of") != std::string::npos;
+            calc_error_message(inverted_sig2_k).find("OptzOptions::hp_sig2_k.ub_vec of") != std::string::npos;
     const bool variance_pairs_rejected = rejects([&] { check_all_active(inverted_sig2_k); })
             && rejects([&] { check_all_active(inverted_sig2_f_val); }) && zero_lb_named && inverted_ub_named;
 
     // Starting values, one per block that has an option.
     gpflash::OptzOptions bad_sig2_k_init;
-    bad_sig2_k_init.hp_sig2_k_init = 0.0;
+    bad_sig2_k_init.hp_sig2_k.init_val_vec = 0.0;
     gpflash::OptzOptions bad_sig2_f_val_init;
-    bad_sig2_f_val_init.hp_sig2_f_val_init = -1.0;
+    bad_sig2_f_val_init.hp_sig2_f_val.init_val_vec = -1.0;
     gpflash::OptzOptions bad_kern_extra_init;
-    bad_kern_extra_init.hp_kern_extra_init = arma::datum::inf;
+    bad_kern_extra_init.hp_kern_extra.init_val_vec = arma::datum::inf;
+    gpflash::OptzOptions bad_gamma_init;
+    bad_gamma_init.hp_gamma.init_val_vec = {1.0, 1.0};  // neither one entry nor n_dim
+    gpflash::OptzOptions empty_sig2_k_init;
+    empty_sig2_k_init.hp_sig2_k.init_val_vec.reset();  // only hp_gamma has a start without an init
     const bool inits_rejected = rejects([&] { check_all_active(bad_sig2_k_init); })
+            && rejects([&] { check_all_active(bad_gamma_init); })
+            && rejects([&] { check_all_active(empty_sig2_k_init); })
             && rejects([&] { check_all_active(bad_sig2_f_val_init); })
             && rejects([&] { check_all_active(bad_kern_extra_init); });
 
     // A block bound is either one entry to broadcast or one per component, and is validated entry by entry. Any
     // other length is a caller who thinks the block is a different width than it is.
     gpflash::OptzOptions optz_opts_broadcast;
-    optz_opts_broadcast.hp_gamma_lb_vec = arma::vec{1.0e-3};  // the default form, stated explicitly
+    optz_opts_broadcast.hp_gamma.lb_vec = arma::vec{1.0e-3};  // the default form, stated explicitly
     gpflash::OptzOptions optz_opts_short_lb;
-    optz_opts_short_lb.hp_gamma_lb_vec = arma::vec(n_dim - 1, arma::fill::ones) * 1.0e-3;
+    optz_opts_short_lb.hp_gamma.lb_vec = arma::vec(n_dim - 1, arma::fill::ones) * 1.0e-3;
     gpflash::OptzOptions optz_opts_empty_lb;
-    optz_opts_empty_lb.hp_gamma_lb_vec.reset();
+    optz_opts_empty_lb.hp_gamma.lb_vec.reset();
     gpflash::OptzOptions optz_opts_bad_entry;
-    optz_opts_bad_entry.hp_gamma_lb_vec = arma::vec(n_dim, arma::fill::ones) * 1.0e-3;
-    optz_opts_bad_entry.hp_gamma_lb_vec(1) = -1.0;
+    optz_opts_bad_entry.hp_gamma.lb_vec = arma::vec(n_dim, arma::fill::ones) * 1.0e-3;
+    optz_opts_bad_entry.hp_gamma.lb_vec(1) = -1.0;
     const bool per_component_rejected = accepts([&] { check_all_active(optz_opts_broadcast); })
             && rejects([&] { check_all_active(optz_opts_short_lb); })
             && rejects([&] { check_all_active(optz_opts_empty_lb); })
             && rejects([&] { check_all_active(optz_opts_bad_entry); });
 
+    // The two fields another option replaces, refused with that option's name.
+    gpflash::OptzOptions gamma_prior;
+    gamma_prior.hp_gamma.prior.kind = gpflash::HpPriorKind::LogNormal;
+    gpflash::OptzOptions fixed_sig2_f_val;
+    fixed_sig2_f_val.hp_sig2_f_val.fixed_val_vec = 1.0e-3;
+    const bool replaced_fields_rejected =
+            calc_error_message(gamma_prior).find("OptzOptions::length_scale_prior") != std::string::npos
+            && calc_error_message(fixed_sig2_f_val).find("TrainingData") != std::string::npos;
+
     // An inactive block is not read: the extras bounds may be nonsense for a kernel that has none.
     gpflash::OptzOptions bad_hp_kern_extra;
-    bad_hp_kern_extra.hp_kern_extra_lb_vec = arma::vec{-1.0};
+    bad_hp_kern_extra.hp_kern_extra.lb_vec = arma::vec{-1.0};
     const gpflash::HpOptzLayout hp_optz_layout_bare = build_hp_optz_layout(
             n_dim,
             /*n_hp_kern_extra=*/0,
@@ -606,7 +625,7 @@ bool test_optz_options(const char* name) {
             detail,
             sizeof(detail),
             "good %d  counts %d  tolerances %d  algorithm %d  bounds %d  variance_pairs %d  inits %d  per_component %d"
-            "  inactive %d",
+            "  replaced %d  inactive %d",
             static_cast<int>(good_ok),
             static_cast<int>(counts_rejected),
             static_cast<int>(tolerances_rejected),
@@ -615,18 +634,18 @@ bool test_optz_options(const char* name) {
             static_cast<int>(variance_pairs_rejected),
             static_cast<int>(inits_rejected),
             static_cast<int>(per_component_rejected),
+            static_cast<int>(replaced_fields_rejected),
             static_cast<int>(inactive_ignored));
     return report(
             name,
             good_ok && counts_rejected && tolerances_rejected && algorithm_rejected && bounds_rejected
-                    && variance_pairs_rejected && inits_rejected && per_component_rejected && inactive_ignored,
+                    && variance_pairs_rejected && inits_rejected && per_component_rejected && replaced_fields_rejected
+                    && inactive_ignored,
             detail);
 }
 
-// Asserts the resolved region is validated, which is a rule no single option carries: check_optz_options judges each
-// corner's length and positivity alone, so an inverted pair only shows once both are widened to the block.
-// Driven through the public entry point, since resolving the corners is part of a fit.
-bool test_resolved_hp_bound(const char* name) {
+// Asserts a fit refuses bounds that cross in any component, where lb and ub may each be one entry or one per component.
+bool test_hp_bound_order(const char* name) {
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = make_points(2, 12);
     std::mt19937_64 rng(3);
@@ -640,7 +659,7 @@ bool test_resolved_hp_bound(const char* name) {
     const bool good_ok = accepts([&] { fitted(gpflash::OptzOptions{}); });
 
     // The region's own sampling and start checks also reject a crossed box, so each case must carry the ordering
-    // check's message, naming the entry whose upper bound fails.
+    // check's message, naming the component whose upper bound fails.
     const auto is_order_rejected = [&](const gpflash::OptzOptions& optz_opts, const std::string& entry_name) {
         std::string error_message;
         try {
@@ -649,40 +668,40 @@ bool test_resolved_hp_bound(const char* name) {
             error_message = error.what();
         } catch (...) {
         }
-        return error_message.find(entry_name + " upper bound of") != std::string::npos;
+        return error_message.find("OptzOptions::hp_gamma.ub_vec of") != std::string::npos
+                && error_message.find("for component " + entry_name + " of") != std::string::npos;
     };
 
     // Each vector is valid alone -- right length, entries finite and positive -- and crosses the opposite corner's
     // default.
     gpflash::OptzOptions optz_opts_crossed_lb;
-    optz_opts_crossed_lb.hp_gamma_lb_vec = arma::vec{2.0e3, 2.0e3};  // above the default hp_gamma_ub_vec of {1e3}
+    optz_opts_crossed_lb.hp_gamma.lb_vec = arma::vec{2.0e3, 2.0e3};  // above the default ub of {1e3}
     gpflash::OptzOptions optz_opts_crossed_ub;
-    optz_opts_crossed_ub.hp_gamma_ub_vec = arma::vec{1.0e-4, 1.0e-4};  // below the default hp_gamma_lb_vec of {1e-3}
+    optz_opts_crossed_ub.hp_gamma.ub_vec = arma::vec{1.0e-4, 1.0e-4};  // below the default lb of {1e-3}
     // Both corners overridden, so the inversion lies entirely in the per-component form.
     gpflash::OptzOptions optz_opts_inverted;
-    optz_opts_inverted.hp_gamma_lb_vec = arma::vec{5.0, 5.0};
-    optz_opts_inverted.hp_gamma_ub_vec = arma::vec{1.0, 1.0};
+    optz_opts_inverted.hp_gamma.lb_vec = arma::vec{5.0, 5.0};
+    optz_opts_inverted.hp_gamma.ub_vec = arma::vec{1.0, 1.0};
 
-    const bool crossed_lb_rejected = is_order_rejected(optz_opts_crossed_lb, "hp_gamma[0]");
-    const bool crossed_ub_rejected = is_order_rejected(optz_opts_crossed_ub, "hp_gamma[0]");
-    const bool inverted_rejected = is_order_rejected(optz_opts_inverted, "hp_gamma[0]");
+    const bool crossed_lb_rejected = is_order_rejected(optz_opts_crossed_lb, "0");
+    const bool crossed_ub_rejected = is_order_rejected(optz_opts_crossed_ub, "0");
+    const bool inverted_rejected = is_order_rejected(optz_opts_inverted, "0");
 
     // A single component inverted, the rest sound: the check is per component, not on the block's extremes.
     gpflash::OptzOptions one_component_inverted;
-    one_component_inverted.hp_gamma_lb_vec = arma::vec{1.0e-3, 5.0};
-    one_component_inverted.hp_gamma_ub_vec = arma::vec{1.0e3, 1.0};
-    const bool one_component_rejected = is_order_rejected(one_component_inverted, "hp_gamma[1]");
+    one_component_inverted.hp_gamma.lb_vec = arma::vec{1.0e-3, 5.0};
+    one_component_inverted.hp_gamma.ub_vec = arma::vec{1.0e3, 1.0};
+    const bool one_component_rejected = is_order_rejected(one_component_inverted, "1");
 
     // A broadcast pair inverted against itself, which is the commonest way to get it wrong.
     gpflash::OptzOptions inverted_broadcast;
-    inverted_broadcast.hp_gamma_lb_vec = arma::vec{10.0};
-    inverted_broadcast.hp_gamma_ub_vec = arma::vec{1.0};
-    // And the same with the search unconstrained: the region is resolved either way, because it still places and
-    // clamps the start.
+    inverted_broadcast.hp_gamma.lb_vec = arma::vec{10.0};
+    inverted_broadcast.hp_gamma.ub_vec = arma::vec{1.0};
+    // And the same with the search unconstrained, whose start is still clamped into the bounds.
     gpflash::OptzOptions inverted_unbounded = inverted_broadcast;
     inverted_unbounded.use_bounds = false;
-    const bool inverted_broadcast_rejected = is_order_rejected(inverted_broadcast, "hp_gamma[0]");
-    const bool inverted_unbounded_rejected = is_order_rejected(inverted_unbounded, "hp_gamma[0]");
+    const bool inverted_broadcast_rejected = is_order_rejected(inverted_broadcast, "0");
+    const bool inverted_unbounded_rejected = is_order_rejected(inverted_unbounded, "0");
 
     char detail[kDetailLen];
     std::snprintf(
@@ -754,7 +773,8 @@ bool test_public_entry_points(const char* name) {
     // A mismatched noise pairing is rejected at the posterior too, where a fitted model is most often assembled
     // by hand.
     gpflash::TrainingData train_data_estimate_request = train_data;
-    train_data_estimate_request.sig2_f_val = -1.0;  // asks for an estimate that hp_good_struct does not carry
+    // An estimate, which hp_good_struct does not carry.
+    train_data_estimate_request.sig2_f_val = gpflash::NoiseSpec::estimated();
     const bool posterior_noise_rejected =
             rejects([&] { gpflash::make_posterior(train_data_estimate_request, hp_good_struct, model_opts); });
 
@@ -1006,7 +1026,7 @@ int main() {
     ok &= test_select_sig2_f_val("select_sig2_f_val");
     ok &= test_supplied_hp_sig2_k("supplied_hp_sig2_k");
     ok &= test_optz_options("optz_options");
-    ok &= test_resolved_hp_bound("resolved_hp_bound");
+    ok &= test_hp_bound_order("resolved_hp_bound");
     ok &= test_public_entry_points("public_entry_points");
     ok &= test_eig_max_ub_method("eig_max_ub_method");
     ok &= test_post_points("post_points");

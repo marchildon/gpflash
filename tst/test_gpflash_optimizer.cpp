@@ -23,12 +23,12 @@
 #include "gpflash/optimization/MllOptzObjective.hpp"             // MllOptzObjective
 #include "gpflash/optimization/multistart/MultistartResult.hpp"  // MultistartResult, StartField
 #include "gpflash/optimization/multistart/RunMultistart.hpp"     // IndOptzOutcome, fill_ind_optz_column_inplace
-#include "gpflash/optimization/search_space/HpOptzLayout.hpp"    // HpOptzLayout, HpBlock, build_hp_optz_layout
+#include "gpflash/optimization/search_space/HpOptzLayout.hpp"    // HpOptzLayout, HpBlock
 #include "gpflash/optimization/search_space/OptzOptions.hpp"     // OptzOptions
 #include "gpflash/optimization/search_space/OptzRegion.hpp"      // calc_variance_scale
 #include "gpflash/posterior_build/PosteriorBuild.hpp"
 #include "gpflash/posterior_eval/GpPosterior.hpp"  // GpPosterior, load_posterior
-#include "gpflash/training/EvalMllDispatch.hpp"    // detail::eval_mll, the checked form this test compares against
+#include "gpflash/training/EvalMll.hpp"            // detail::eval_mll, the checked form this test compares against
 
 using gpflash_test::accepts;
 using gpflash_test::draw_normal;
@@ -164,9 +164,7 @@ static bool run_case(
         double hp_sig2_k_ref,
         double sig2_f_ref,
         double hp_kern_extra_ref,
-        // The noise request, sign-encoded as TrainingData::sig2_f_val: 0 noise-free,
-        // > 0 known, < 0 estimate it.
-        double sig2_f_request = -1.0,
+        const gpflash::NoiseSpec& sig2_f_request = gpflash::NoiseSpec::estimated(),
         // Whether the kernel extra may finish on its bound. Only where the extra has a limit the model approaches
         // smoothly, so the bound is where the search box ends rather than a defect; the fit must still be at least as
         // good as the truth.
@@ -187,17 +185,16 @@ static bool run_case(
     train_data.f_val_train_vec = f_val_train_vec;
 
     OptzOptions optz_opts;
-    optz_opts.model_options.kernel_id = kernel_id;
-    optz_opts.use_multistart = true;
+    optz_opts.model_options.kernel_spec = kernel_id;
     optz_opts.n_ind_optz = 6;
     optz_opts.hypercube_sampling_seed = kRunCaseHypercubeSeed;
     train_data.sig2_f_val = sig2_f_request;
-    const bool noise_free = (sig2_f_request == 0.0);
-    const bool estimate_noise = (sig2_f_request < 0.0);
+    const bool noise_free = sig2_f_request.is_default();
+    const bool estimate_noise = sig2_f_request.is_estimated();
     // Absolute variance bounds and inits, so ln_hp_init_vec below is exactly the point the analytic gradient
     // is checked at, independent of the residual variance.
     optz_opts.scale_variance_bounds_by_residual_var = false;
-    optz_opts.hp_sig2_k_init = hp_sig2_k_ref;
+    optz_opts.hp_sig2_k.init_val_vec = hp_sig2_k_ref;
 
     // (1) The real objective's gradient against a full finite difference. Every gradient is analytic: hp_gamma,
     // the kernel extra hp_kern_extra, and whichever variances sig2_f_request activates. Built through the same calls
@@ -208,7 +205,7 @@ static bool run_case(
     arma::vec ln_hp_init_vec(hp_optz_layout.n_hp_optz(), arma::fill::zeros);
     // hp_gamma at the reference rather than 1, which would hide a missing gamma_l chain-rule factor and leave every
     // dimension alike. Noise-free stays at 1: its truth sits near the optimum, where the relative error is noise.
-    if (sig2_f_request != 0.0) ln_hp_init_vec.head(n_dim) = arma::log(hp_gamma_ref_vec);
+    if (!noise_free) ln_hp_init_vec.head(n_dim) = arma::log(hp_gamma_ref_vec);
     if (hp_optz_layout.is_searched(HpBlock::Sig2K))
         ln_hp_init_vec(hp_optz_layout.offset(HpBlock::Sig2K)) = std::log(hp_sig2_k_ref);
     if (hp_optz_layout.is_searched(HpBlock::Sig2FVal))
@@ -250,7 +247,7 @@ static bool run_case(
 
     // (5) posterior from the same data struct the fit read: the noise travels with it, and the
     // estimate (when there was one) travels in the hyperparameters.
-    const double sig2_f_fit = estimate_noise ? mll_optz_result.hp_val_struct.hp_sig2_f_val : sig2_f_request;
+    const double sig2_f_fit = estimate_noise ? mll_optz_result.hp_val_struct.hp_sig2_f_val : sig2_f_request.sig2();
     auto posterior = make_posterior(train_data, mll_optz_result.hp_val_struct, mll_optz_result.model_options);
     const arma::vec x_post_vec = X_ndim_ntrain_mat.col(0);
     const double var_post = posterior.eval(x_post_vec).var_post_vec(0);
@@ -283,7 +280,7 @@ static bool run_case(
     if (allow_kern_extra_at_bound) hp_at_bound_disallowed_struct.hp_kern_extra_at_bound_vec.zeros();
     const bool diag_ok = is_converged(best_local_optz_result.stop_reason) && mll_optz_result.n_total_mll_grad_eval() > 0
             && failed_start_ok && tally_matches_backend && n_eval_total == n_eval_backend_total
-            && n_eval_total <= optz_opts.max_evals * std::max(1, mll_optz_result.n_ind_optz_run())
+            && n_eval_total <= optz_opts.local_optz.max_evals * std::max(1, mll_optz_result.n_ind_optz_run())
             && gpflash::detail::is_finite_val(mll_optz_result.optimality)
             && mll_optz_result.optimality < kRelOptimality * std::max(1.0, std::abs(mll_optz_result.mll()))
             && hp_at_bound_struct.hp_gamma_at_bound_vec.n_elem == static_cast<arma::uword>(n_dim)
@@ -351,8 +348,8 @@ static bool run_unbounded_case() {
 
     // (1) Unbounded, one optimization: runs, and reaches a finite optimum from the data-driven start.
     OptzOptions optz_opts;
-    optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::SqExp;  // the kernel f_val_train was drawn from
-    optz_opts.use_bounds = false;                                          // every bound becomes +/-inf
+    optz_opts.model_options.kernel_spec = gpflash::kernel::KernelId::SqExp;  // the kernel f_val_train was drawn from
+    optz_opts.use_bounds = false;                                            // every bound becomes +/-inf
 
     bool threw = false;
     MllOptzResult mll_optz_result;
@@ -372,7 +369,6 @@ static bool run_unbounded_case() {
 
     // (2) Unbounded plus multistart: rejected at the entry point, before any factorization.
     OptzOptions optz_opts_multistart = optz_opts;
-    optz_opts_multistart.use_multistart = true;
     optz_opts_multistart.n_ind_optz = 3;
     const bool multistart_rejected = rejects([&] { select_hp_with_max_mll(train_data, optz_opts_multistart); });
 
@@ -404,10 +400,10 @@ static bool run_constant_f_val_train_case() {
     TrainingData train_data;
     train_data.X_ndim_ntrain_mat = gpflash_test::make_points(n_dim, n_train);
     train_data.f_val_train_vec = arma::vec(n_train, arma::fill::ones) * 3.5;  // constant
-    train_data.sig2_f_val = -1.0;                                             // estimate the noise
+    train_data.sig2_f_val = gpflash::NoiseSpec::estimated();                  // estimate the noise
 
     OptzOptions optz_opts;
-    optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::SqExp;
+    optz_opts.model_options.kernel_spec = gpflash::kernel::KernelId::SqExp;
 
     const double scale_at_zero_var = gpflash::detail::calc_variance_scale(0.0, optz_opts);
     const double real_var = 0.75;
@@ -463,7 +459,8 @@ static bool run_exact_grad_case() {
 
     const auto calc_rel_err = [&]() {
         OptzOptions optz_opts;  // train_data.sig2_f_val is 0: noise-free, which the objective reads off the data
-        optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::SqExp;  // the kernel f_val_train was drawn from
+        optz_opts.model_options.kernel_spec =
+                gpflash::kernel::KernelId::SqExp;  // the kernel f_val_train was drawn from
         optz_opts.model_options.cond_max = gpflash_test::kCondMaxFd;
 
         const detail::MllOptzObjective optz_objective(train_data, optz_opts, "test");
@@ -502,13 +499,14 @@ static bool run_kept_factorization_case() {
             + 0.5 * arma::square(train_data.X_ndim_ntrain_mat.row(1).t());
 
     bool pass = true;
-    for (const double sig2_f_val : {0.0, 1e-3, -1.0}) {
+    for (const gpflash::NoiseSpec& sig2_f_val :
+         {gpflash::NoiseSpec(0.0), gpflash::NoiseSpec(1e-3), gpflash::NoiseSpec::estimated()}) {
         train_data.sig2_f_val = sig2_f_val;
         OptzOptions optz_opts;
-        optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::Matern52;
+        optz_opts.model_options.kernel_spec = gpflash::kernel::KernelId::Matern52;
         const detail::MllOptzObjective kept_objective(train_data, optz_opts, "test");
         const detail::MllOptzObjective fresh_objective(train_data, optz_opts, "test");
-        optz_opts.numerical_optz_algorithm = NumericalOptzAlgorithm::Ccsaq;
+        optz_opts.local_optz.algorithm = NumericalOptzAlgorithm::Ccsaq;
         const detail::MllOptzObjective ccsaq_objective(train_data, optz_opts, "test");
         const arma::vec ln_hp_vec = arma::linspace(-0.3, 0.2, kept_objective.hp_optz_layout().n_hp_optz());
         const arma::vec ln_hp_other_vec = ln_hp_vec + 0.1;
@@ -531,7 +529,11 @@ static bool run_kept_factorization_case() {
         const bool case_pass = kept_val == fresh_val && kept_value_only_val == fresh_val && ccsaq_val == fresh_val
                 && arma::all(kept_grad_vec == fresh_grad_vec) && arma::all(ccsaq_grad_vec == fresh_grad_vec)
                 && arma::all(other_grad_vec == fresh_other_grad_vec);
-        std::printf("KeptFactorization sig2_f_val %5g  %s\n", sig2_f_val, case_pass ? "PASS" : "*** FAIL ***");
+        std::printf(
+                "KeptFactorization sig2_f_val %5g%s  %s\n",
+                sig2_f_val.sig2(),
+                sig2_f_val.is_estimated() ? " (estimated)" : "",
+                case_pass ? "PASS" : "*** FAIL ***");
         pass = pass && case_pass;
     }
     return pass;
@@ -567,13 +569,13 @@ static bool run_posterior_from_fit_case() {
 
     // One optimization: the cache seam is what is under test, not the search, so the cheapest fit will do.
     OptzOptions optz_opts;
-    optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::SqExp;
+    optz_opts.model_options.kernel_spec = gpflash::kernel::KernelId::SqExp;
 
     const arma::vec x_post_vec = X_ndim_ntrain_mat.col(0);  // named, so the vector overload is unambiguous
 
     // (1) + (2)
     const MllOptzResult mll_optz_result = select_hp_with_max_mll(train_data, optz_opts);
-    const bool kernel_echoed = mll_optz_result.model_options.kernel_id == gpflash::kernel::KernelId::SqExp;
+    const bool kernel_echoed = mll_optz_result.model_options.kernel_spec == gpflash::kernel::KernelId::SqExp;
     const double mean_from_result =
             make_posterior_from_fit(train_data, mll_optz_result).eval(x_post_vec).mean_post_vec(0);
     const double mean_unpacked =
@@ -669,31 +671,31 @@ static bool run_residual_variance_scale_case() {
     const bool residual_var_ok =
             trend_err < kTolResidualVar && offset_err < kTolResidualVar && dependent_err < kTolResidualVar;
 
-    // (2) The trend's var(f_val_train) is the trend's, which puts a var(f_val_train)-scaled hp_sig2_k_lb above the
-    // kernel variance of its residual. The offset's var(f_val_train) excludes the offset, which puts hp_sig2_k_ub below
-    // what the kernel must carry. Each fit is compared against the bound var(f_val_train) would have set.
+    // (2) The trend's var(f_val_train) is the trend's, which puts a var(f_val_train)-scaled hp_sig2_k.lb_vec above the
+    // kernel variance of its residual. The offset's var(f_val_train) excludes the offset, which puts hp_sig2_k.ub_vec
+    // below what the kernel must carry. Each fit is compared against the bound var(f_val_train) would have set.
     std::mt19937_64 rng(23);
     const int n_train = 20;
     TrainingData train_data;
     train_data.X_ndim_ntrain_mat = arma::linspace<arma::rowvec>(0.0, 1.0, n_train);
-    train_data.sig2_f_val = -1.0;  // estimate the noise, so hp_sig2_k is searched
+    train_data.sig2_f_val = gpflash::NoiseSpec::estimated();  // estimate the noise, so hp_sig2_k is searched
     const arma::vec x_train_vec = train_data.X_ndim_ntrain_mat.row(0).t();
     arma::vec noise_vec(n_train);
     for (double& noise_val : noise_vec) noise_val = 1e-4 * draw_normal(rng);
     const arma::vec smooth_vec = arma::sin(6.0 * x_train_vec);
     OptzOptions optz_options;
-    optz_options.model_options.kernel_id = gpflash::kernel::KernelId::SqExp;
+    optz_options.model_options.kernel_spec = gpflash::kernel::KernelId::SqExp;
 
     train_data.f_val_train_vec = 5.0 + 100.0 * x_train_vec + 1e-3 * smooth_vec + noise_vec;
     optz_options.model_options.mean_model_degree_vec = {1};
-    const double trend_var_f_val_train_lb = optz_options.hp_sig2_k_lb * arma::var(train_data.f_val_train_vec);
+    const double trend_var_f_val_train_lb = optz_options.hp_sig2_k.lb_vec(0) * arma::var(train_data.f_val_train_vec);
     const MllOptzResult trend_result = select_hp_with_max_mll(train_data, optz_options);
     const double trend_hp_sig2_k = trend_result.hp_val_struct.hp_sig2_k;
 
     train_data.f_val_train_vec = offset + smooth_vec + noise_vec;
     optz_options.model_options.has_mean_model_constant = false;
     optz_options.model_options.mean_model_degree_vec = {0};
-    const double offset_var_f_val_train_ub = optz_options.hp_sig2_k_ub * arma::var(train_data.f_val_train_vec);
+    const double offset_var_f_val_train_ub = optz_options.hp_sig2_k.ub_vec(0) * arma::var(train_data.f_val_train_vec);
     const MllOptzResult offset_result = select_hp_with_max_mll(train_data, optz_options);
     const double offset_hp_sig2_k = offset_result.hp_val_struct.hp_sig2_k;
 
@@ -746,7 +748,7 @@ static bool run_mean_model_fit_case() {
 
     const arma::uword mean_model_degree = 1;  // the {1} mean model
     OptzOptions optz_opts;
-    optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::SqExp;
+    optz_opts.model_options.kernel_spec = gpflash::kernel::KernelId::SqExp;
     optz_opts.model_options.mean_model_degree_vec = {mean_model_degree};
     const MllOptzResult mll_optz_result = select_hp_with_max_mll(train_data, optz_opts);
 
@@ -938,7 +940,7 @@ int main() {
                 /*hp_sig2_k_ref=*/2.0,
                 /*sig2_f_ref=*/0.05,
                 /*hp_kern_extra_ref=*/0.0,
-                /*sig2_f_request=*/-1.0);
+                /*sig2_f_request=*/gpflash::NoiseSpec::estimated());
     });
     ok &= timed("Matern52", [] {
         return run_case(
@@ -948,7 +950,7 @@ int main() {
                 /*hp_sig2_k_ref=*/2.0,
                 /*sig2_f_ref=*/0.05,
                 /*hp_kern_extra_ref=*/0.0,
-                /*sig2_f_request=*/-1.0);
+                /*sig2_f_request=*/gpflash::NoiseSpec::estimated());
     });
     ok &= timed("RatQuad", [] {
         return run_case(
@@ -958,7 +960,7 @@ int main() {
                 /*hp_sig2_k_ref=*/1.5,
                 /*sig2_f_ref=*/0.03,
                 /*hp_kern_extra_ref=*/2.0,
-                /*sig2_f_request=*/-1.0,
+                /*sig2_f_request=*/gpflash::NoiseSpec::estimated(),
                 // The shape alpha may finish on its upper bound: as alpha grows the kernel tends smoothly to the
                 // squared exponential, so on 80 points the MLL can keep rising slowly towards the box's edge.
                 /*allow_kern_extra_at_bound=*/true);

@@ -11,7 +11,7 @@
 #include "gpflash/kernels/KernelDispatch.hpp"                  // kernel_by_id
 #include "gpflash/optimization/MllOptzObjective.hpp"           // MllOptzObjective, the layout's second producer
 #include "gpflash/optimization/search_space/HpAtBound.hpp"     // HpAtBound, check_hp_at_bound, to_hp_at_bound
-#include "gpflash/optimization/search_space/HpOptzLayout.hpp"  // HpOptzLayout, HpBlock, build_hp_optz_layout
+#include "gpflash/optimization/search_space/HpOptzLayout.hpp"  // HpOptzLayout, HpBlock
 #include "gpflash/optimization/search_space/OptzOptions.hpp"   // OptzOptions
 #include "gpflash/optimization/search_space/OptzRegion.hpp"    // OptzRegion, build_optz_region
 
@@ -134,17 +134,18 @@ static bool test_search_space_checks(const char* name) {
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = arma::ones<arma::mat>(n_dim, 5);
     train_data.f_val_train_vec = arma::ones<arma::vec>(5);
-    train_data.sig2_f_val = -1.0;  // estimate the noise, so both variances are searched
-    optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::RatQuad;
+    train_data.sig2_f_val = gpflash::NoiseSpec::estimated();  // estimate the noise, so both variances are searched
+    optz_opts.model_options.kernel_spec = gpflash::kernel::KernelId::RatQuad;
     const MllOptzObjective optz_objective_derived(train_data, optz_opts, "test");
-    const bool derived_layout = optz_objective_derived.hp_optz_layout().n_hp_kern_extra == 1  // RatQuad's shape
+    const bool derived_layout =
+            optz_objective_derived.hp_optz_layout().kern_hp_count.n_hp_kern_extra == 1  // RatQuad's shape
             && optz_objective_derived.hp_optz_layout().offset(gpflash::HpBlock::Sig2FVal)
                     == n_dim + 2  // from sig2_f_val < 0
             && optz_objective_derived.hp_optz_layout().n_hp_optz() == hp_optz_layout_estimated.n_hp_optz()
             // The objective echoes the kernel it resolved.
-            && optz_objective_derived.model_options().kernel_id == gpflash::kernel::KernelId::RatQuad;
+            && optz_objective_derived.model_options().kernel_spec == gpflash::kernel::KernelId::RatQuad;
     gpflash::OptzOptions optz_opts_sig2_k_fixed = optz_opts;
-    optz_opts_sig2_k_fixed.hp_sig2_k_fixed = 2.0;
+    optz_opts_sig2_k_fixed.hp_sig2_k.fixed_val_vec = 2.0;
     const MllOptzObjective optz_objective_sig2_k_fixed(train_data, optz_opts_sig2_k_fixed, "test");
     const bool derived_sig2_k_fixed_layout = optz_objective_sig2_k_fixed.hp_optz_layout().is_hp_sig2_k_fixed
             && optz_objective_sig2_k_fixed.hp_optz_layout().n_hp_optz() == hp_optz_layout_sig2_k_fixed.n_hp_optz();
@@ -156,20 +157,22 @@ static bool test_search_space_checks(const char* name) {
     gpflash::HpAtBound hp_at_bound_struct;
     hp_at_bound_struct.hp_gamma_at_bound_vec = arma::zeros<arma::uvec>(n_dim);
     hp_at_bound_struct.hp_kern_extra_at_bound_vec = arma::zeros<arma::uvec>(1);
-    const bool flags_accepted = accepts([&] { check_hp_at_bound(hp_at_bound_struct, n_dim, 1, "test"); });
-    const bool flags_rejected = rejects([&] {
-                                    gpflash::HpAtBound broken = hp_at_bound_struct;
-                                    broken.hp_kern_extra_at_bound_vec = arma::zeros<arma::uvec>(2);
-                                    check_hp_at_bound(broken, n_dim, 1, "test");
-                                })
+    const bool flags_accepted =
+            accepts([&] { check_hp_at_bound(hp_at_bound_struct, gpflash_test::make_kern_hp_count(n_dim, 1), "test"); });
+    const bool flags_rejected =
+            rejects([&] {
+                gpflash::HpAtBound broken = hp_at_bound_struct;
+                broken.hp_kern_extra_at_bound_vec = arma::zeros<arma::uvec>(2);
+                check_hp_at_bound(broken, gpflash_test::make_kern_hp_count(n_dim, 1), "test");
+            })
             && rejects([&] {
-                                    gpflash::HpAtBound broken = hp_at_bound_struct;
-                                    broken.hp_gamma_at_bound_vec = arma::zeros<arma::uvec>(n_dim + 1);
-                                    check_hp_at_bound(broken, n_dim, 1, "test");
-                                })
+                   gpflash::HpAtBound broken = hp_at_bound_struct;
+                   broken.hp_gamma_at_bound_vec = arma::zeros<arma::uvec>(n_dim + 1);
+                   check_hp_at_bound(broken, gpflash_test::make_kern_hp_count(n_dim, 1), "test");
+               })
             && rejects([&] {  // a kernel with no extras must report no extras flags
-                                    check_hp_at_bound(hp_at_bound_struct, n_dim, 0, "test");
-                                });
+                   check_hp_at_bound(hp_at_bound_struct, gpflash_test::make_kern_hp_count(n_dim, 0), "test");
+               });
 
     // to_hp_at_bound maps the flat flag vector onto the named HpAtBound fields, checked one index at a time
     // since an off-by-one is invisible when every flag is equal -- the case in every fit that ends interior.
@@ -263,8 +266,8 @@ static bool test_search_space_checks(const char* name) {
 
 // OptzSeeding through build_optz_region: applied, clamped into the constraint box, and rejected when malformed.
 static bool test_optz_seeding(const char* name) {
-    using gpflash::detail::build_optz_region;
     using gpflash_test::build_hp_optz_layout;
+    using gpflash_test::build_optz_region;
 
     // A kernel that seeds nothing samples the whole region.
     const int n_dim = 2;
@@ -298,11 +301,11 @@ static bool test_optz_seeding(const char* name) {
             && arma::approx_equal(
                     optz_region_default.sample_ub_vec, optz_region_default.constraint_ub_vec, "absdiff", 0.0);
 
-    // The default start it takes instead: hp_gamma_d = 1 / stddev(X_d), and hp_sig2_k_init times the residual
+    // The default start it takes instead: hp_gamma_d = 1 / stddev(X_d), and hp_sig2_k.init_val_vec times the residual
     // variance.
     bool default_start_ok = std::abs(
                                     optz_region_default.start_vec(n_dim)
-                                    - std::log(optz_opts.hp_sig2_k_init * f_val_train_residual_var))
+                                    - std::log(optz_opts.hp_sig2_k.init_val_vec(0) * f_val_train_residual_var))
             < kTolLogSpace;
     for (int i_dim = 0; i_dim < n_dim; ++i_dim) {
         const double ln_hp_gamma_start_ref = -std::log(arma::stddev(train_data.X_ndim_ntrain_mat.row(i_dim)));
@@ -388,7 +391,7 @@ static bool test_optz_seeding(const char* name) {
     const bool seeding_rejected =
             width_rejected && one_corner_rejected && unit_factor_rejected && negative_rejected && inverted_rejected;
 
-    // The extras band is [init / factor, init * factor] around hp_kern_extra_init, on the extras block only. A
+    // The extras band is [init / factor, init * factor] around hp_kern_extra.init_val_vec, on the extras block only. A
     // non-unit init, since log(1) = 0 would hide a band that ignores it.
     const gpflash::HpOptzLayout hp_optz_layout_extra = build_hp_optz_layout(
             n_dim,
@@ -398,7 +401,7 @@ static bool test_optz_seeding(const char* name) {
             /*is_hp_sig2_k_fixed=*/false,
             "test_optz_seeding");
     gpflash::OptzOptions optz_opts_extra = optz_opts;
-    optz_opts_extra.hp_kern_extra_init = 2.5;
+    optz_opts_extra.hp_kern_extra.init_val_vec = 2.5;
     gpflash::OptzSeeding optz_seeding_extra;
     optz_seeding_extra.hp_kern_extra_sample_factor = 4.0;
     const gpflash::OptzRegion optz_region_extra = build_optz_region(
@@ -410,10 +413,13 @@ static bool test_optz_seeding(const char* name) {
             hp_optz_layout_extra,
             "test");
     const int idx_extra = hp_optz_layout_extra.offset(gpflash::HpBlock::KernExtra);
-    const bool extra_band_applied =
-            std::abs(optz_region_extra.sample_lb_vec(idx_extra) - std::log(optz_opts_extra.hp_kern_extra_init / 4.0))
+    const bool extra_band_applied = std::abs(
+                                            optz_region_extra.sample_lb_vec(idx_extra)
+                                            - std::log(optz_opts_extra.hp_kern_extra.init_val_vec(0) / 4.0))
                     < kTolLogSpace
-            && std::abs(optz_region_extra.sample_ub_vec(idx_extra) - std::log(optz_opts_extra.hp_kern_extra_init * 4.0))
+            && std::abs(
+                       optz_region_extra.sample_ub_vec(idx_extra)
+                       - std::log(optz_opts_extra.hp_kern_extra.init_val_vec(0) * 4.0))
                     < kTolLogSpace
             && optz_region_extra.sample_lb_vec(0) == optz_region_extra.constraint_lb_vec(0);
 

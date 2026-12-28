@@ -1,6 +1,6 @@
 # conda-forge's recipe for the Python package: README.md beside this file says how to test and submit it.
 context:
-  version: "0.6.0"
+  version: "0.7.0"
 
 package:
   name: gpflash
@@ -8,7 +8,7 @@ package:
 
 source:
   url: https://pypi.org/packages/source/g/gpflash/gpflash-${{ version }}.tar.gz
-  sha256: 760e2f0dc8a721f29596db6634ead08372a0ab6a661aeeb43252e72901e91195
+  sha256: 0f897f326a104a80c0f3c3fd47b63a86b91abe7e17e60b0c07f442a528ae8346
 
 build:
   number: 0

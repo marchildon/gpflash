@@ -17,7 +17,7 @@
 #include "gpflash/kernels/KernelDispatch.hpp"
 #include "gpflash/kernels/inner_product/Linear.hpp"
 #include "gpflash/kernels/inner_product/Quadratic.hpp"
-#include "gpflash/training/EvalMllDispatch.hpp"
+#include "gpflash/training/EvalMll.hpp"
 
 using gpflash_test::draw_uniform_vec;
 using gpflash_test::kDetailLen;
@@ -45,7 +45,7 @@ bool test_mll_hp_gamma_grad_vs_fd(
     arma::vec hp_kern_extra_vec(kern_fun.n_hp_kern_extra(n_dim));
     if (!hp_kern_extra_vec.is_empty()) hp_kern_extra_vec.fill(1.0);
 
-    const bool is_noise_free = gpflash::detail::classify_noise_request(sig2_f_val) == gpflash::NoiseRequest::NoiseFree;
+    const bool is_noise_free = sig2_f_val == 0.0;
     const double hp_sig2_k = is_noise_free ? 1.0 : 2.3;
 
     // The checked entry point takes structs, and only hp_gamma varies below, so gather the rest once.

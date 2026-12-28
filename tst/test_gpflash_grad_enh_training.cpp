@@ -29,11 +29,10 @@
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/assembly/KernelAssembly.hpp"         // build_kern_assembly
 #include "gpflash/assembly/KernelMatrix.hpp"           // fill_kmat_with_f_grad_lower_tri
-#include "gpflash/core/Errors.hpp"                     // ErrorInvalidInput, ErrorNotImplemented
 #include "gpflash/inputs/KernelId.hpp"                 // KernelId
 #include "gpflash/optimization/HpOptimizer.hpp"        // select_hp_with_max_mll
 #include "gpflash/posterior_build/PosteriorBuild.hpp"  // make_posterior
-#include "gpflash/training/EvalMllDispatch.hpp"        // eval_mll
+#include "gpflash/training/EvalMll.hpp"                // eval_mll
 
 using gpflash::EigMaxUbMethod;
 using gpflash::kernel::KernelBase;
@@ -68,12 +67,12 @@ constexpr double kCondMax = 1e10;
 // Small enough that eta moves the MLL far above the difference's rounding, or its term would pass whatever its value.
 constexpr double kCondMaxLargeEta = 1e3;
 
-// The noise a case asks for. A negative request reads its estimate from HpVal, sig2_f_val_vec is per point and
-// sig2_f_grad_vec per input.
+// The noise a case asks for. An estimated one reads its variance from HpVal, and the two flags put
+// variances per point or per input in its place.
 struct NoiseCase {
     const char* label;
-    double sig2_f_val;
-    double sig2_f_grad;
+    gpflash::NoiseSpec sig2_f_val;
+    gpflash::NoiseSpec sig2_f_grad;
     double hp_sig2_f_val;
     double hp_sig2_f_grad;
     bool has_per_point_noise;
@@ -83,8 +82,10 @@ struct NoiseCase {
 // The noise variances in force on each row, the diagonal of V, written out row by row.
 arma::vec build_noise_var_ref_vec(const NoiseCase& noise_case, const int n_dim, const int n_train) {
     const int n_row_per_point = n_dim + 1;
-    const double sig2_val = noise_case.sig2_f_val < 0.0 ? noise_case.hp_sig2_f_val : noise_case.sig2_f_val;
-    const double sig2_grad = noise_case.sig2_f_grad < 0.0 ? noise_case.hp_sig2_f_grad : noise_case.sig2_f_grad;
+    const double sig2_val =
+            noise_case.sig2_f_val.is_estimated() ? noise_case.hp_sig2_f_val : noise_case.sig2_f_val.sig2();
+    const double sig2_grad =
+            noise_case.sig2_f_grad.is_estimated() ? noise_case.hp_sig2_f_grad : noise_case.sig2_f_grad.sig2();
     arma::vec noise_var_ref_vec(n_train * n_row_per_point);
     for (int i_train = 0; i_train < n_train; ++i_train) {
         noise_var_ref_vec(i_train * n_row_per_point) = noise_case.has_per_point_noise ? 0.01 * (i_train + 1) : sig2_val;
@@ -204,8 +205,8 @@ bool test_dense_mll(const KernelCase& kernel_case) {
             {"values fixed", 0.02, 0.0, -1.0, -1.0, false},
             {"gradients fixed", 0.0, 0.03, -1.0, -1.0, false},
             {"both fixed", 0.02, 0.03, -1.0, -1.0, false},
-            {"both estimated", -1.0, -1.0, 0.04, 0.05, false},
-            {"mixed", -1.0, 0.03, 0.04, -1.0, false},
+            {"both estimated", gpflash::NoiseSpec::estimated(), gpflash::NoiseSpec::estimated(), 0.04, 0.05, false},
+            {"mixed", gpflash::NoiseSpec::estimated(), 0.03, 0.04, -1.0, false},
             {"per point", 0.0, 0.03, -1.0, -1.0, true},
             {"per input", 0.02, 0.0, -1.0, -1.0, false, true},
     };
@@ -235,19 +236,19 @@ bool test_dense_mll(const KernelCase& kernel_case) {
                     train_data.sig2_f_grad = noise_case.sig2_f_grad;
                     const arma::vec noise_var_ref_vec = build_noise_var_ref_vec(noise_case, n_dim, n_train);
                     if (noise_case.has_per_point_noise)
-                        train_data.sig2_f_val_vec = noise_var_ref_vec.elem(
+                        train_data.sig2_f_val = noise_var_ref_vec.elem(
                                 arma::regspace<arma::uvec>(0, n_row_per_point, noise_var_ref_vec.n_elem - 1));
                     if (noise_case.has_per_input_noise)
-                        train_data.sig2_f_grad_vec =
-                                noise_var_ref_vec.subvec(1, train_data.f_grad_train_ndimwder_ntrainwder_mat.n_rows);
+                        train_data.sig2_f_grad =
+                                noise_var_ref_vec.subvec(1, train_data.f_grad_train_nder_ntrainwder_mat.n_rows);
 
                     gpflash::HpVal hp_val_struct;
                     hp_val_struct.hp_gamma_vec = hp_gamma_vec;
                     hp_val_struct.hp_kern_extra_vec = kernel_case.make_hp_kern_extra_vec(n_dim);
                     const bool is_noise_free = arma::all(noise_var_ref_vec == 0.0);
                     if (!is_noise_free) hp_val_struct.hp_sig2_k = hp_sig2_k;
-                    if (noise_case.sig2_f_val < 0.0) hp_val_struct.hp_sig2_f_val = noise_case.hp_sig2_f_val;
-                    if (noise_case.sig2_f_grad < 0.0) hp_val_struct.hp_sig2_f_grad = noise_case.hp_sig2_f_grad;
+                    if (noise_case.sig2_f_val.is_estimated()) hp_val_struct.hp_sig2_f_val = noise_case.hp_sig2_f_val;
+                    if (noise_case.sig2_f_grad.is_estimated()) hp_val_struct.hp_sig2_f_grad = noise_case.hp_sig2_f_grad;
 
                     gpflash::ModelOptions model_opts;
                     gpflash_test::set_kernel_and_mean_model(
@@ -278,9 +279,7 @@ bool test_dense_mll(const KernelCase& kernel_case) {
                                 max_solve_err,
                                 calc_max_abs_diff(mll_result.hp_beta_vec, mll_ref.hp_beta_vec)
                                         / arma::norm(mll_ref.hp_beta_vec, "inf"));
-                    if (mll_result.hp_sig2_k_from_closed_form)
-                        max_solve_err =
-                                calc_max_err(max_solve_err, calc_rel_diff(mll_result.hp_sig2_k, mll_ref.hp_sig2_k));
+                    max_solve_err = calc_max_err(max_solve_err, calc_rel_diff(mll_result.hp_sig2_k, mll_ref.hp_sig2_k));
                     max_eta_err = calc_max_err(max_eta_err, std::fabs(mll_result.kmat_eta / mll_ref.eta - 1.0));
                     ++n_case;
                 }
@@ -305,15 +304,16 @@ gpflash::detail::KernelAssembly build_assembly(
     // A mirror passes through the origin, so a symmetry model's points are not centered.
     arma::vec x_center_vec(X_ndim_ntrain_mat.n_rows, arma::fill::zeros);
     if (kernel_case.mirror_sign_vec.is_empty()) x_center_vec = arma::median(X_ndim_ntrain_mat, 1);
+    gpflash::ModelOptions model_opts;
+    model_opts.cond_max = kCondMax;
+    model_opts.symmetry_spec = kernel_case.make_symmetry_spec(X_ndim_ntrain_mat.n_rows);
     return gpflash::detail::build_kern_assembly(
             kernel_case.kern_fun,
             X_ndim_ntrain_mat,
             x_center_vec,
-            hp_gamma_vec,
-            kernel_case.make_hp_kern_extra_vec(X_ndim_ntrain_mat.n_rows),
-            kernel_case.make_symmetry_spec(X_ndim_ntrain_mat.n_rows),
-            kCondMax,
-            EigMaxUbMethod::Gershgorin,
+            gpflash::detail::build_hp_val(
+                    hp_gamma_vec, kernel_case.make_hp_kern_extra_vec(X_ndim_ntrain_mat.n_rows), /*hp_sig2_k=*/1.0),
+            model_opts,
             /*n_post_cond_obs_max=*/0,
             gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/true),
             /*eval_grad=*/false,
@@ -475,8 +475,8 @@ bool test_parallel_paths(const KernelCase& kernel_case, const bool is_partial) {
                 symmetry_spec,
                 kern_common_mirror_packed_vec);
     };
-    const gpflash::detail::KernTermHpGrad sweep_serial = sweep_at_threads(1);
-    const gpflash::detail::KernTermHpGrad sweep_threaded = sweep_at_threads(4);
+    const gpflash::detail::KernHpGrad sweep_serial = sweep_at_threads(1).kern_hp_grad;
+    const gpflash::detail::KernHpGrad sweep_threaded = sweep_at_threads(4).kern_hp_grad;
     const double sweep_diff = std::max(
             calc_max_abs_diff(sweep_threaded.d_mll_d_hp_gamma_vec, sweep_serial.d_mll_d_hp_gamma_vec),
             calc_max_abs_diff(sweep_threaded.d_mll_d_hp_kern_extra_vec, sweep_serial.d_mll_d_hp_kern_extra_vec));
@@ -537,6 +537,10 @@ bool test_noise_in_precon(const KernelCase& kernel_case) {
     noise_var_vec.fill(sig2_f_grad);
     noise_var_vec.elem(arma::regspace<arma::uvec>(0, n_row_per_point, noise_var_vec.n_elem - 1)).zeros();
 
+    gpflash::ModelOptions model_opts;
+    model_opts.kernel_spec = kernel_case.kern_fun.kernel_id();
+    model_opts.cond_max = kCondMax;
+
     double cond_ratio_max = 0.0;
     double diag_err = 0.0;
     for (const double hp_gamma : {1.0, 1e-2, 1e-3}) {
@@ -544,11 +548,11 @@ bool test_noise_in_precon(const KernelCase& kernel_case) {
                 kernel_case.kern_fun,
                 X_ndim_ntrain_mat,
                 arma::median(X_ndim_ntrain_mat, 1),
-                arma::vec(hp_gamma * arma::ones<arma::vec>(n_dim)),
-                kernel_case.make_hp_kern_extra_vec(X_ndim_ntrain_mat.n_rows),
-                gpflash::SymmetrySpec(),
-                kCondMax,
-                EigMaxUbMethod::Gershgorin,
+                gpflash::detail::build_hp_val(
+                        hp_gamma * arma::ones<arma::vec>(n_dim),
+                        kernel_case.make_hp_kern_extra_vec(X_ndim_ntrain_mat.n_rows),
+                        /*hp_sig2_k=*/1.0),
+                model_opts,
                 /*n_post_cond_obs_max=*/0,
                 gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/true),
                 /*eval_grad=*/false,
@@ -565,21 +569,19 @@ bool test_noise_in_precon(const KernelCase& kernel_case) {
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = X_ndim_ntrain_mat;
     train_data.f_val_train_vec = arma::sin(X_ndim_ntrain_mat.row(0)).t();
-    train_data.f_grad_train_ndimwder_ntrainwder_mat = arma::cos(X_ndim_ntrain_mat);
+    train_data.f_grad_train_nder_ntrainwder_mat = arma::cos(X_ndim_ntrain_mat);
     train_data.sig2_f_val = sig2_f_val;
     train_data.sig2_f_grad = sig2_f_grad;
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = hp_gamma_vec;
     hp_val_struct.hp_kern_extra_vec = kernel_case.make_hp_kern_extra_vec(n_dim);
     hp_val_struct.hp_sig2_k = hp_sig2_k;
-    gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = kernel_case.kern_fun.kernel_id();
     model_opts.cond_max = kCondMaxLargeEta;
     const NoiseCase noise_case = {"both fixed", sig2_f_val, sig2_f_grad, -1.0, -1.0, false};
     const MllRef mll_ref = calc_mll_ref(
             kernel_case,
             X_ndim_ntrain_mat,
-            build_f_data_vec(train_data.f_val_train_vec, train_data.f_grad_train_ndimwder_ntrainwder_mat),
+            build_f_data_vec(train_data.f_val_train_vec, train_data.f_grad_train_nder_ntrainwder_mat),
             hp_gamma_vec,
             hp_sig2_k,
             build_noise_var_ref_vec(noise_case, n_dim, n_train),
@@ -612,8 +614,8 @@ bool test_mll_grad_vs_fd(const KernelCase& kernel_case) {
     const std::vector<NoiseCase> noise_cases = {
             {"both zero", 0.0, 0.0, -1.0, -1.0, false},
             {"both fixed", 0.02, 0.03, -1.0, -1.0, false},
-            {"both estimated", -1.0, -1.0, 0.04, 0.05, false},
-            {"mixed", -1.0, 0.03, 0.04, -1.0, false},
+            {"both estimated", gpflash::NoiseSpec::estimated(), gpflash::NoiseSpec::estimated(), 0.04, 0.05, false},
+            {"mixed", gpflash::NoiseSpec::estimated(), 0.03, 0.04, -1.0, false},
             {"per input", 0.02, 0.0, -1.0, -1.0, false, true},
     };
     const std::vector<DerCase> der_cases = {
@@ -644,17 +646,20 @@ bool test_mll_grad_vs_fd(const KernelCase& kernel_case) {
                         train_data.sig2_f_val = noise_case.sig2_f_val;
                         train_data.sig2_f_grad = noise_case.sig2_f_grad;
                         if (noise_case.has_per_input_noise)
-                            train_data.sig2_f_grad_vec =
+                            train_data.sig2_f_grad =
                                     build_noise_var_ref_vec(noise_case, n_dim, n_train)
-                                            .subvec(1, train_data.f_grad_train_ndimwder_ntrainwder_mat.n_rows);
+                                            .subvec(1, train_data.f_grad_train_nder_ntrainwder_mat.n_rows);
 
                         gpflash::HpVal hp_val_struct;
                         hp_val_struct.hp_gamma_vec = gamma_scale * kernel_case.make_gamma_vec(n_dim);
                         hp_val_struct.hp_kern_extra_vec = kernel_case.make_hp_kern_extra_vec(n_dim);
-                        const bool is_noise_free = noise_case.sig2_f_val == 0.0 && noise_case.sig2_f_grad == 0.0;
+                        const bool is_noise_free =
+                                noise_case.sig2_f_val.is_default() && noise_case.sig2_f_grad.is_default();
                         if (!is_noise_free) hp_val_struct.hp_sig2_k = 1.7;
-                        if (noise_case.sig2_f_val < 0.0) hp_val_struct.hp_sig2_f_val = noise_case.hp_sig2_f_val;
-                        if (noise_case.sig2_f_grad < 0.0) hp_val_struct.hp_sig2_f_grad = noise_case.hp_sig2_f_grad;
+                        if (noise_case.sig2_f_val.is_estimated())
+                            hp_val_struct.hp_sig2_f_val = noise_case.hp_sig2_f_val;
+                        if (noise_case.sig2_f_grad.is_estimated())
+                            hp_val_struct.hp_sig2_f_grad = noise_case.hp_sig2_f_grad;
 
                         gpflash::ModelOptions model_opts;
                         gpflash_test::set_kernel_and_mean_model(
@@ -724,11 +729,11 @@ bool test_mll_grad_vs_fd(const KernelCase& kernel_case) {
                             add_err(mll_hp_grad.d_mll_d_hp_sig2_k,
                                     hp_val_struct.hp_sig2_k,
                                     [](auto& hp_val, const double val) { hp_val.hp_sig2_k = val; });
-                        if (noise_case.sig2_f_val < 0.0)
+                        if (noise_case.sig2_f_val.is_estimated())
                             add_err(mll_hp_grad.d_mll_d_hp_sig2_f_val,
                                     hp_val_struct.hp_sig2_f_val,
                                     [](auto& hp_val, const double val) { hp_val.hp_sig2_f_val = val; });
-                        if (noise_case.sig2_f_grad < 0.0)
+                        if (noise_case.sig2_f_grad.is_estimated())
                             add_err(mll_hp_grad.d_mll_d_hp_sig2_f_grad,
                                     hp_val_struct.hp_sig2_f_grad,
                                     [](auto& hp_val, const double val) { hp_val.hp_sig2_f_grad = val; });
@@ -771,13 +776,12 @@ bool test_equivalent_inputs() {
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = make_points(n_dim, n_train);
     train_data.f_val_train_vec = make_points(1, n_train).t() + 0.4;
-    train_data.f_grad_train_ndimwder_ntrainwder_mat = make_points(n_dim, n_train) - 0.2;
+    train_data.f_grad_train_nder_ntrainwder_mat = make_points(n_dim, n_train) - 0.2;
     train_data.sig2_f_grad = 0.03;
     gpflash::TrainingData explicit_data = train_data;
     explicit_data.n_train_w_der = n_train;
-    explicit_data.n_dim_w_der = n_dim;
-    explicit_data.sig2_f_grad = 0.0;
-    explicit_data.sig2_f_grad_vec = {0.03, 0.03};
+    explicit_data.n_der = n_dim;
+    explicit_data.sig2_f_grad = {0.03, 0.03};
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = gpflash_test::make_gamma_vec(n_dim);
     hp_val_struct.hp_sig2_k = 1.7;
@@ -803,7 +807,7 @@ bool test_unsupported_inputs() {
     gpflash::TrainingData refused_data;
     refused_data.X_ndim_ntrain_mat = {{0.0, 0.0, 0.0}, {0.2, 0.4, 0.7}};
     refused_data.f_val_train_vec = {1.0, 2.0, 3.0};
-    refused_data.f_grad_train_ndimwder_ntrainwder_mat = {{1.0, 2.0, 3.0}, {4.0, 5.0, 6.0}};
+    refused_data.f_grad_train_nder_ntrainwder_mat = {{1.0, 2.0, 3.0}, {4.0, 5.0, 6.0}};
     gpflash::HpVal refused_hp_val_struct;
     refused_hp_val_struct.hp_gamma_vec = {1.0, 1.0};
     refused_hp_val_struct.hp_sig2_k = 1.0;
@@ -822,7 +826,7 @@ bool test_unsupported_inputs() {
     for (const KernelId kernel_id : {KernelId::Matern32, KernelId::Linear, KernelId::Quadratic}) {
         const KernelBase& kern_fun = gpflash::kernel::kernel_by_id(kernel_id);
         gpflash::ModelOptions model_opts;
-        model_opts.kernel_id = kernel_id;
+        model_opts.kernel_spec = kernel_id;
         gpflash::HpVal hp_val_struct = refused_hp_val_struct;
         hp_val_struct.hp_kern_extra_vec = arma::ones<arma::vec>(kern_fun.n_hp_kern_extra(n_dim));
         is_kernels_refused = is_kernels_refused && is_refused_everywhere(model_opts, hp_val_struct);
@@ -833,7 +837,7 @@ bool test_unsupported_inputs() {
     bool is_on_plane_refused = true;
     for (const bool is_even_symmetry : {true, false}) {
         gpflash::ModelOptions symmetry_opts;
-        symmetry_opts.kernel_id = KernelId::SqExp;
+        symmetry_opts.kernel_spec = KernelId::SqExp;
         symmetry_opts.symmetry_spec.mirror_sign_vec = {-1.0, 1.0};
         symmetry_opts.symmetry_spec.is_even_symmetry = is_even_symmetry;
         symmetry_opts.has_mean_model_constant = is_even_symmetry;
@@ -845,7 +849,7 @@ bool test_unsupported_inputs() {
                 && rejects([&] { gpflash::select_hp_with_max_mll(refused_data, optz_opts); });
         if (is_even_symmetry) {
             gpflash::TrainingData value_only_data = refused_data;
-            value_only_data.f_grad_train_ndimwder_ntrainwder_mat.reset();
+            value_only_data.f_grad_train_nder_ntrainwder_mat.reset();
             is_on_plane_refused = is_on_plane_refused && gpflash_test::accepts([&] {
                                       gpflash::eval_mll(value_only_data, refused_hp_val_struct, symmetry_opts);
                                   });
@@ -855,7 +859,7 @@ bool test_unsupported_inputs() {
     // Periodic repeats the plane every half period, hp_gamma x_flipped = 1 / 2: there a derivative across it vanishes
     // too.
     gpflash::ModelOptions periodic_opts;
-    periodic_opts.kernel_id = KernelId::Periodic;
+    periodic_opts.kernel_spec = KernelId::Periodic;
     periodic_opts.symmetry_spec.mirror_sign_vec = {-1.0, 1.0};
     gpflash::HpVal periodic_hp_val_struct = refused_hp_val_struct;
     periodic_hp_val_struct.hp_kern_extra_vec = {1.0, 1.0};
@@ -873,7 +877,7 @@ bool test_unsupported_inputs() {
     on_plane_data.X_ndim_ntrain_mat = {{0.6, 0.0, 0.0}, {0.2, 0.4, 0.7}};
     on_plane_data.f_val_train_vec = {1.0, 2.0, 3.0};
     gpflash::ModelOptions even_opts;
-    even_opts.kernel_id = KernelId::SqExp;
+    even_opts.kernel_spec = KernelId::SqExp;
     even_opts.symmetry_spec.mirror_sign_vec = {-1.0, 1.0};
     gpflash::TrainingData first_point_data = on_plane_data;
     set_f_grad_train({"first point", 1, 0}, arma::ones<arma::mat>(n_dim, 3), first_point_data);
@@ -896,17 +900,17 @@ bool test_unsupported_inputs() {
     gpflash::TrainingData small_data;
     small_data.X_ndim_ntrain_mat = {{0.1, 0.5, 0.9}, {0.2, 0.4, 0.7}};
     small_data.f_val_train_vec = {1.0, 2.0, 3.0};
-    small_data.f_grad_train_ndimwder_ntrainwder_mat = {{1.0, 2.0, 3.0}, {4.0, 5.0, 6.0}};
+    small_data.f_grad_train_nder_ntrainwder_mat = {{1.0, 2.0, 3.0}, {4.0, 5.0, 6.0}};
     gpflash::HpVal hp_val_struct;
     hp_val_struct.hp_gamma_vec = {1.0, 1.0};
 
     gpflash::TrainingData bad_shape_data = small_data;
-    bad_shape_data.f_grad_train_ndimwder_ntrainwder_mat = arma::ones<arma::mat>(2, 2);
+    bad_shape_data.f_grad_train_nder_ntrainwder_mat = arma::ones<arma::mat>(2, 2);
     const bool is_shape_refused =
             rejects([&] { gpflash::eval_mll(bad_shape_data, hp_val_struct, gpflash::ModelOptions()); });
 
     gpflash::TrainingData non_finite_data = small_data;
-    non_finite_data.f_grad_train_ndimwder_ntrainwder_mat(0, 1) = arma::datum::nan;
+    non_finite_data.f_grad_train_nder_ntrainwder_mat(0, 1) = arma::datum::nan;
     const bool is_non_finite_refused =
             rejects([&] { gpflash::eval_mll(non_finite_data, hp_val_struct, gpflash::ModelOptions()); });
 

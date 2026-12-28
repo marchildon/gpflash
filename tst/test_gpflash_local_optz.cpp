@@ -2,10 +2,12 @@
 // known solution, so bounds, algorithms, the projected-gradient optimality and the evaluation budget are checked
 // independently of any GP; and the LocalOptzResult postcondition, which GPFLASH_CHECK compiles out of a release
 // build, so this is the only thing that drives its reject paths.
+#include <algorithm>
 #include <armadillo>
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/optimization/local_optz/LocalOptzResult.hpp"  // LocalOptzResult, check_local_optz_result
@@ -90,7 +92,7 @@ static bool run_backend_case() {
     std::string failed_algorithm_names;
     for (const NumericalOptzAlgorithm numerical_optz_algorithm : numerical_optz_algorithm_list) {
         OptzOptions optz_opts_algorithm = optz_opts;
-        optz_opts_algorithm.numerical_optz_algorithm = numerical_optz_algorithm;
+        optz_opts_algorithm.local_optz.algorithm = numerical_optz_algorithm;
         const LocalOptzResult local_optz_result_interior = run_local_optz(
                 make_quadratic(center_interior_vec), arma::vec{0.0, 0.0}, lb_vec, ub_vec, optz_opts_algorithm);
         const LocalOptzResult local_optz_result_bound = run_local_optz(
@@ -141,7 +143,7 @@ static bool run_backend_case() {
 
     // (5) The evaluation budget is a stop reason of its own, not a failure.
     OptzOptions optz_opts_budget = optz_opts;
-    optz_opts_budget.max_evals = 2;
+    optz_opts_budget.local_optz.max_evals = 2;
     const LocalOptzResult local_optz_result_budget =
             run_local_optz(make_quadratic(center_interior_vec), arma::vec{0.0, 0.0}, lb_vec, ub_vec, optz_opts_budget);
     const bool budget_ok = local_optz_result_budget.stop_reason == OptzStopReason::EvalBudgetSpent
@@ -159,6 +161,50 @@ static bool run_backend_case() {
             pass ? "PASS" : "*** FAIL ***");
 
     return pass;
+}
+
+// A solver that breaks down numerically must not lose what it found. SLSQP does on 1e8 x0 x1^2 with x0 >= 0, from most
+// starts, though which ones depends on rounding. So for every start: a result is the best point evaluated, within
+// max_evals, and a failure is raised only where no point was lower than the start.
+static bool test_solver_breakdown(const char* name) {
+    const arma::vec lb_vec = {0.0, -10.0};
+    const arma::vec ub_vec = {arma::datum::inf, arma::datum::inf};
+    bool results_ok = true;
+    int n_returned = 0;
+    int n_failed = 0;
+    for (const int max_evals : {500, 3}) {
+        OptzOptions optz_opts;
+        optz_opts.local_optz.max_evals = max_evals;
+        for (const double x0 : {0.05, 0.1, 0.5, 1.0, 3.0}) {
+            for (const double x1 : {-5.0, -1.0, 0.5, 1.0, 4.0}) {
+                std::vector<double> objective_val_vec;
+                const auto calc_objective = [&](const arma::vec& x_vec, arma::vec* grad_vec_out) -> double {
+                    if (grad_vec_out) *grad_vec_out = {1e8 * x_vec(1) * x_vec(1), 2e8 * x_vec(0) * x_vec(1)};
+                    objective_val_vec.push_back(1e8 * x_vec(0) * x_vec(1) * x_vec(1));
+                    return objective_val_vec.back();
+                };
+                const auto calc_lowest_val = [&] {
+                    return *std::min_element(objective_val_vec.begin(), objective_val_vec.end());
+                };
+                try {
+                    const LocalOptzResult local_optz_result =
+                            detail::run_local_optz(calc_objective, arma::vec{x0, x1}, lb_vec, ub_vec, optz_opts);
+                    ++n_returned;
+                    results_ok = results_ok && local_optz_result.objective_val == calc_lowest_val()
+                            && local_optz_result.n_eval == static_cast<int>(objective_val_vec.size())
+                            && local_optz_result.n_eval <= max_evals
+                            && calc_objective(local_optz_result.ln_hp_vec, nullptr) == local_optz_result.objective_val;
+                } catch (const ErrorNumericalFailure&) {
+                    ++n_failed;
+                    results_ok = results_ok && calc_lowest_val() == objective_val_vec.front();
+                }
+            }
+        }
+    }
+
+    char detail[kDetailLen];
+    std::snprintf(detail, sizeof(detail), "results_ok=%d returned=%d failed=%d", results_ok, n_returned, n_failed);
+    return report(name, results_ok, detail);
 }
 
 // The postcondition every backend result must satisfy.
@@ -231,6 +277,7 @@ int main() {
     std::printf("== GpFlash local optimization ==\n");
     bool ok = true;
     ok &= run_backend_case();
+    ok &= test_solver_breakdown("solver_breakdown");
     ok &= test_local_optz_result_checks("local_optz_result_checks");
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
 

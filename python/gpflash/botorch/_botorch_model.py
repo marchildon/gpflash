@@ -33,12 +33,20 @@ from ..torch import eval_joint_post, eval_post
 from ._default_optz_opts import make_botorch_default_optz_opts
 from ._model_base import BaseModelState, GpFlashModelMixin, calc_observation_noise_tensor
 from ._tensors import (
+    IndexLike,
+    NoiseVarRequest,
+    calc_column_scale_vec,
     check_input_transform_fixed,
+    check_train_grad_tensors,
     check_train_tensors,
     is_noise_var_estimated,
     make_train_data,
-    to_sig2_f_val_request,
+    to_idx_w_der_vec,
+    to_noise_var_request,
 )
+
+# The kernel's hyperparameters: HpVal's vectors, each held in a buffer of the same name.
+_KERNEL_HP_NAMES = ("hp_gamma_vec", "hp_kern_extra_vec", "hp_kern_weight_vec")
 
 # The noise the likelihood shows after a noise-free fit, since Positive() cannot hold 0.
 _NOISE_FREE_LIKELIHOOD_NOISE = 1e-300
@@ -48,12 +56,21 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
     """A single-output BoTorch model whose fit and posterior are GpFlash's.
 
     optz_opts, copied, configures GpFlash's fit, with any of its kernels, mean models and priors. It defaults to
-    make_botorch_default_optz_opts(n_dim), BoTorch's default SingleTaskGP, so that Ax, which passes no optz_opts, fits
-    the same model with either. train_Yvar, if given, is a known noise variance for each point. add_cov_nugget adds
-    GpFlash's conditioning nugget to the joint covariance of several points, so that its Cholesky succeeds; clear it for
-    the exact covariance. Fit with fit_gpytorch_mll(ExactMarginalLogLikelihood(model.likelihood, model)), which calls
-    custom_fit; a refit starts from the current hyperparameters. GP is a base class only because the MLL requires one,
-    and GPyTorchModel because BoTorch's cache_root (qLogNEI's default) supports only its subclasses.
+    BoTorch's default SingleTaskGP, make_botorch_default_optz_opts(n_dim). train_Yvar, if given, is a known noise
+    variance for each point. add_cov_nugget adds GpFlash's conditioning nugget to the joint covariance of several
+    points, so that its Cholesky succeeds; clear it for the exact covariance. Fit with
+    fit_gpytorch_mll(ExactMarginalLogLikelihood(model.likelihood, model)), which calls custom_fit; a refit starts from
+    the current hyperparameters. GP is a base class only because the MLL requires one, and GPyTorchModel because
+    BoTorch's cache_root (qLogNEI's default) supports only its subclasses.
+
+    train_Y_grad, (n_train_w_der, n_der), makes the model gradient-enhanced: the gradients of train_Y at the points
+    idx_train_w_der_vec, rows of train_X, in the inputs idx_dim_w_der_vec, its columns, both counted from 0 and in any
+    order. Without a list they are at the first n_train_w_der points, or in the first n_der inputs. They are in the
+    units of train_X and train_Y, and scaled with the transforms, each of which must then only scale and shift, as
+    Normalize and Standardize do. train_Y_grad_var is their known noise variance, one value or (n_der); None, as for
+    train_Yvar, estimates one, in the transformed space. The kernel must support gradients: sq_exp, matern_5_2,
+    rat_quad, periodic, or a sum of products of them. The posterior is of the values, and new observations are values
+    too.
 
     share_common_points, for speed, evaluates the leading rows every batch shares, such as qLogNEI's baseline, once, and
     gives their gradient, summed over the batches, to the first batch's rows. That is exact when the rows are one
@@ -77,12 +94,26 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
         outcome_transform: OutcomeTransform | _DefaultType | None = DEFAULT,
         input_transform: InputTransform | None = None,
         *,
+        train_Y_grad: Tensor | None = None,
+        train_Y_grad_var: Tensor | None = None,
+        idx_train_w_der_vec: IndexLike | None = None,
+        idx_dim_w_der_vec: IndexLike | None = None,
         optz_opts: _core.OptzOptions | None = None,
         add_cov_nugget: bool = True,
         share_common_points: bool = True,
     ) -> None:
         super().__init__()
         check_train_tensors(train_X, train_Y, type(self).__name__)
+        self._idx_train_w_der_vec = to_idx_w_der_vec(idx_train_w_der_vec, train_X.shape[0], "idx_train_w_der_vec")
+        self._idx_dim_w_der_vec = to_idx_w_der_vec(idx_dim_w_der_vec, train_X.shape[1], "idx_dim_w_der_vec")
+        check_train_grad_tensors(
+            train_X,
+            train_Y_grad,
+            train_Y_grad_var,
+            self._idx_train_w_der_vec,
+            self._idx_dim_w_der_vec,
+            type(self).__name__,
+        )
         check_input_transform_fixed(input_transform, type(self).__name__)
         n_dim = train_X.shape[-1]
 
@@ -100,6 +131,8 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
         self._has_transformed_inputs = True
         self._train_Y = train_Y.detach().clone()
         self._train_Yvar = None if train_Yvar is None else train_Yvar.detach().clone()
+        self._train_Y_grad = None if train_Y_grad is None else train_Y_grad.detach().clone()
+        self._train_Y_grad_var = None if train_Y_grad_var is None else train_Y_grad_var.detach().clone()
         if outcome_transform is DEFAULT:
             outcome_transform = Standardize(m=1)
         if outcome_transform is not None:
@@ -109,20 +142,25 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
         # GPyTorch model's does, so Ax can load one fit's state into a model of more data.
         self.X_train_mat = X_train_mat.detach().clone()  # (n_train, n_dim)
         self._set_train_targets(train_Y, train_Yvar)
+        self._set_train_grad_targets()
 
         self._optz_opts = (
             _core.OptzOptions(optz_opts) if optz_opts is not None else make_botorch_default_optz_opts(n_dim)
         )
         self._add_cov_nugget = add_cov_nugget
         self._share_common_points = share_common_points
-        n_hp_kern_extra = _core.n_hp_kern_extra(self._optz_opts.model_options.kernel_id, n_dim)
         # The fitted hyperparameters, NaN until a fit or load_state_dict sets them.
-        self.register_buffer("hp_gamma_vec", torch.full((n_dim,), float("nan"), dtype=torch.float64))
-        self.register_buffer("hp_kern_extra_vec", torch.full((n_hp_kern_extra,), float("nan"), dtype=torch.float64))
+        self._register_kernel_hp_buffers(n_dim)
         self.register_buffer("hp_sig2_k", torch.tensor(float("nan"), dtype=torch.float64))
         # The noise variance: the fit's estimate, the one given, or the mean of those given per point, which is what
         # observation_noise=True adds at new points, as SingleTaskGP's fixed-noise likelihood does.
         self.register_buffer("hp_sig2_f_val", torch.tensor(float("nan"), dtype=torch.float64))
+        # The gradients' noise variance, in state_dict only where the fit estimates it.
+        self.register_buffer(
+            "hp_sig2_f_grad",
+            torch.tensor(float("nan"), dtype=torch.float64),
+            persistent=is_noise_var_estimated(self._sig2_f_grad_request),
+        )
         # For ExactMarginalLogLikelihood, which requires a likelihood, to show the fitted noise variance, and for
         # BoTorch's leave-one-out (forward). In float64, as GPyTorch's default float32 would round the noise variance.
         self.likelihood = GaussianLikelihood(noise_constraint=Positive()).to(torch.float64)
@@ -130,6 +168,17 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
         self._mll_optz_result: _core.MllOptzResult | None = None
         self._train_point_keys: frozenset[bytes] | None = None  # the training points' bytes, for _count_common_points
         self._base_model_state: BaseModelState | None = None  # for _conditioning_state
+
+    def _register_kernel_hp_buffers(self, n_dim: int) -> None:
+        """Register a buffer for each vector of _KERNEL_HP_NAMES, at the length the model's kernel needs."""
+        kernel_spec = self._optz_opts.model_options.kernel_spec
+        n_hp_gamma = _core.calc_idx_dim_of_hp_gamma_vec(kernel_spec, n_dim).size
+        n_hp_kern_extra = _core.n_hp_kern_extra(kernel_spec, n_dim)
+        n_hp_kern_weight = kernel_spec.n_term() - 1  # none for one kernel
+        for name, n_hp in zip(_KERNEL_HP_NAMES, (n_hp_gamma, n_hp_kern_extra, n_hp_kern_weight), strict=True):
+            # One kernel's state_dict leaves the weights out, so that it still loads one saved by an earlier release.
+            is_saved = name != "hp_kern_weight_vec" or n_hp_kern_weight > 0
+            self.register_buffer(name, torch.full((n_hp,), float("nan"), dtype=torch.float64), persistent=is_saved)
 
     @property
     def batch_shape(self) -> torch.Size:
@@ -149,8 +198,32 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
 
     @property
     def covar_module(self) -> _KernelScales:
-        """The length scales, where Ax's feature_importances reads them."""
-        return _KernelScales(self.hp_gamma_vec)
+        """The length scale of each input, where Ax's feature_importances reads it."""
+        return _KernelScales(self._calc_hp_gamma_ndim_vec())
+
+    def _calc_hp_gamma_ndim_vec(self) -> Tensor:
+        """One inverse length scale per input, (n_dim): hp_gamma_vec itself for one kernel.
+
+        In a sum of products an input may have several, or none. Its value is then
+        sqrt(sum_t w_t sum_f hp_gamma_tf^2 / sum_t w_t), over the factors f of term t that read the input. Where every
+        factor is squared exponential or rational quadratic, one such kernel with these values has the same curvature at
+        zero distance. An input that only the mean model reads gets 0."""
+        kernel_spec = self._optz_opts.model_options.kernel_spec
+        if not kernel_spec.is_sum_of_products():
+            return self.hp_gamma_vec
+        n_dim = self.X_train_mat.shape[-1]
+        weight_vec = torch.cat((torch.ones(1, dtype=torch.float64), self.hp_kern_weight_vec))  # (n_term)
+        weight_share_vec = weight_vec / weight_vec.sum()
+        weight_of_hp_gamma_vec = torch.cat(
+            [
+                weight_share_vec[factor.idx_term].expand(factor.idx_dim_vec.size or n_dim)  # empty: every input
+                for factor in kernel_spec.kern_factor_vec()
+            ]
+        )
+        idx_dim_vec = torch.as_tensor(_core.calc_idx_dim_of_hp_gamma_vec(kernel_spec, n_dim).astype(np.int64))
+        hp_gamma_sq_ndim_vec = torch.zeros(n_dim, dtype=torch.float64)
+        hp_gamma_sq_ndim_vec.index_add_(0, idx_dim_vec, weight_of_hp_gamma_vec * self.hp_gamma_vec**2)
+        return hp_gamma_sq_ndim_vec.sqrt()
 
     def _apply(self, fn: Any, recurse: bool = True) -> GpFlashBoTorchModel:
         """Refuse a move to another dtype or device (to(), float(), cuda()) before any buffer changes."""
@@ -165,19 +238,60 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
     def _set_train_targets(self, train_Y: Tensor, train_Yvar: Tensor | None) -> None:
         """Store the transformed values, (n_train, 1), and their noise variances: what GpFlash fits."""
         self.f_val_train_vec = train_Y.detach().squeeze(-1).clone()  # (n_train)
-        self._sig2_f_val_request = to_sig2_f_val_request(train_Yvar)
+        self._sig2_f_val_request = to_noise_var_request(train_Yvar, "train_Yvar")
+
+    def _set_train_grad_targets(self) -> None:
+        """Store the gradients of the transformed values in the transformed inputs, and their noise variances: with
+        X_t = a X + b and Y_t = c Y + d, dY_t/dX_t = (c / a) dY/dX."""
+        self.f_grad_train_mat: Tensor | None = None  # (n_train_w_der, n_der)
+        self._sig2_f_grad_request: NoiseVarRequest = 0.0
+        if self._train_Y_grad is None:
+            return
+        n_der = self._train_Y_grad.shape[-1]
+        grad_scale_vec = torch.ones(n_der, dtype=torch.float64)
+        outcome_transform = getattr(self, "outcome_transform", None)
+        if outcome_transform is not None:
+            was_training = outcome_transform.training
+            outcome_transform.eval()  # with the statistics it has, learning none
+            grad_scale_vec = grad_scale_vec * calc_column_scale_vec(
+                lambda Y: outcome_transform(Y, X=self.X_train_mat)[0], self._train_Y, "outcome transform"
+            )
+            outcome_transform.train(was_training)
+        if hasattr(self, "input_transform"):
+            x_scale_vec = calc_column_scale_vec(
+                self.input_transform.preprocess_transform, self._original_train_inputs, "input transform"
+            )
+            idx_dim_w_der_vec = np.arange(n_der) if self._idx_dim_w_der_vec is None else self._idx_dim_w_der_vec
+            grad_scale_vec = grad_scale_vec / x_scale_vec[idx_dim_w_der_vec]
+        self.f_grad_train_mat = self._train_Y_grad * grad_scale_vec
+        sig2_f_grad_vec = None if self._train_Y_grad_var is None else self._train_Y_grad_var * grad_scale_vec**2
+        self._sig2_f_grad_request = to_noise_var_request(sig2_f_grad_vec, "train_Y_grad_var")
 
     def _train_data(self) -> _core.TrainingData:
-        return make_train_data(self.X_train_mat, self.f_val_train_vec, self._sig2_f_val_request)
+        return make_train_data(
+            self.X_train_mat,
+            self.f_val_train_vec,
+            self._sig2_f_val_request,
+            self.f_grad_train_mat,
+            self._sig2_f_grad_request,
+            self._idx_train_w_der_vec,
+            self._idx_dim_w_der_vec,
+        )
 
     def custom_fit(self, mll: MarginalLogLikelihood, **kwargs: Any) -> MarginalLogLikelihood:
         """Fit with GpFlash. fit_gpytorch_mll calls this, and its optimizer arguments are ignored."""
         train_data = self._train_data()
         # Start from the current hyperparameters, a previous fit's or those load_state_dict loaded (as in Ax's refits),
         # as fit_gpytorch_mll does for a GPyTorch model. Use the default start when there are none, or when this fit
-        # estimates the noise variance and the buffer holds a noise-free fit's 0.
+        # estimates a noise variance and its buffer holds a noise-free fit's 0.
         optz_opts = self._optz_opts
-        is_noise_var_valid_start = not is_noise_var_estimated(self._sig2_f_val_request) or self.hp_sig2_f_val > 0.0
+        is_noise_var_valid_start = all(
+            not is_noise_var_estimated(noise_var_request) or hp_sig2_noise > 0.0
+            for noise_var_request, hp_sig2_noise in (
+                (self._sig2_f_val_request, self.hp_sig2_f_val),
+                (self._sig2_f_grad_request, self.hp_sig2_f_grad),
+            )
+        )
         if torch.isfinite(self.hp_sig2_k) and is_noise_var_valid_start:
             optz_opts = _core.OptzOptions(optz_opts)
             optz_opts.hp_val_init_struct = self._hp_val_struct_from_buffers()
@@ -192,9 +306,11 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
 
     def _set_hp_buffers(self, hp_val_struct: _core.HpVal) -> None:
         with torch.no_grad():
-            self.hp_gamma_vec.copy_(torch.as_tensor(np.asarray(hp_val_struct.hp_gamma_vec)))
-            self.hp_kern_extra_vec.copy_(torch.as_tensor(np.asarray(hp_val_struct.hp_kern_extra_vec)))
+            for name in _KERNEL_HP_NAMES:
+                getattr(self, name).copy_(torch.as_tensor(getattr(hp_val_struct, name)))
             self.hp_sig2_k.fill_(hp_val_struct.hp_sig2_k)
+            if is_noise_var_estimated(self._sig2_f_grad_request):
+                self.hp_sig2_f_grad.fill_(hp_val_struct.hp_sig2_f_grad)
         self._set_sig2_f_val_buffer(self._fitted_sig2_f_val(hp_val_struct))
 
     def _set_sig2_f_val_buffer(self, sig2_f_val: float) -> None:
@@ -237,6 +353,7 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
                 train_Y, train_Yvar = outcome_transform(self._train_Y, self._train_Yvar, X=self.X_train_mat)
             outcome_transform.train(was_training)
             self._set_train_targets(train_Y, train_Yvar)
+        self._set_train_grad_targets()
         if not is_noise_var_estimated(self._sig2_f_val_request):
             # The loaded buffer holds the other model's known noise variance; this model's is set as a fit sets it.
             self._set_sig2_f_val_buffer(self._known_sig2_f_val())
@@ -246,13 +363,15 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
         return result
 
     def _hp_val_struct_from_buffers(self) -> _core.HpVal:
-        """The hyperparameter buffers as GpFlash's HpVal, the noise variance only where the fit estimates it."""
+        """The hyperparameter buffers as GpFlash's HpVal, each noise variance only where the fit estimates it."""
         hp_val_struct = _core.HpVal()
-        hp_val_struct.hp_gamma_vec = self.hp_gamma_vec.cpu().numpy()
-        hp_val_struct.hp_kern_extra_vec = self.hp_kern_extra_vec.cpu().numpy()
+        for name in _KERNEL_HP_NAMES:
+            setattr(hp_val_struct, name, getattr(self, name).numpy())
         hp_val_struct.hp_sig2_k = self.hp_sig2_k.item()
         if is_noise_var_estimated(self._sig2_f_val_request):
             hp_val_struct.hp_sig2_f_val = self.hp_sig2_f_val.item()
+        if is_noise_var_estimated(self._sig2_f_grad_request):
+            hp_val_struct.hp_sig2_f_grad = self.hp_sig2_f_grad.item()
         return hp_val_struct
 
     def _require_gp_posterior(self) -> _core.GpPosterior:
@@ -329,9 +448,15 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
         or noise. Not differentiable. BoTorch's efficient leave-one-out (loo_cv, and Ax's cross-validation through it)
         reads it at the training points, with the likelihood adding the noise, and matches GpFlash's
         GpPosterior.calc_leave_one_out up to the nugget. Refused for a known noise variance per point, which the
-        likelihood, holding their mean, cannot add: Ax then falls back to its per-fold cross-validation, and
-        calc_leave_one_out on GpFlash's posterior gives the leave-one-out directly."""
-        if not isinstance(self._sig2_f_val_request, float):
+        likelihood, holding their mean, cannot add (Ax then falls back to its per-fold cross-validation), and for a
+        gradient-enhanced model, whose gradients BoTorch's leave-one-out would leave out. calc_leave_one_out on
+        GpFlash's posterior gives the leave-one-out of both."""
+        if self.f_grad_train_mat is not None:
+            raise UnsupportedError(
+                f"{type(self).__name__}.forward: BoTorch's leave-one-out, which reads this prior, would leave out the "
+                "gradients in the training data. Use GpFlash's own, gp_posterior().calc_leave_one_out()."
+            )
+        if isinstance(self._sig2_f_val_request, np.ndarray):
             raise UnsupportedError(
                 f"{type(self).__name__}.forward: the likelihood holds the mean of the known noise variances given per "
                 "point, so BoTorch's leave-one-out, which adds the likelihood's noise to this prior, would use the "
@@ -339,7 +464,7 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
             )
         if x.dim() != 2:
             raise ValueError(f"{type(self).__name__}.forward takes x of shape (n, d); got {tuple(x.shape)}.")
-        prior_result = self._require_gp_posterior().eval_prior(x.detach().cpu().contiguous().numpy().T)
+        prior_result = self._require_gp_posterior().eval_prior(x.detach().cpu().contiguous().numpy())
         return MultivariateNormal(
             torch.as_tensor(prior_result.mean_prior_vec, dtype=torch.float64, device=x.device),
             DenseLinearOperator(torch.as_tensor(prior_result.cov_prior_mat, dtype=torch.float64, device=x.device)),
@@ -403,15 +528,15 @@ class GpFlashBoTorchModel(GpFlashModelMixin, GPyTorchModel, GP, FantasizeMixin):
 
 
 class _KernelScales:
-    """The lengthscale, (1, n_dim) = 1 / hp_gamma_vec, the one kernel attribute Ax's feature_importances reads. Not a
-    kernel."""
+    """The lengthscale, (1, n_dim) = 1 / hp_gamma_ndim_vec, the one kernel attribute Ax's feature_importances reads. Not
+    a kernel."""
 
-    def __init__(self, hp_gamma_vec: Tensor) -> None:
-        self._hp_gamma_vec = hp_gamma_vec
+    def __init__(self, hp_gamma_ndim_vec: Tensor) -> None:
+        self._hp_gamma_ndim_vec = hp_gamma_ndim_vec
 
     @property
     def lengthscale(self) -> Tensor:
-        return (1.0 / self._hp_gamma_vec).unsqueeze(0)
+        return (1.0 / self._hp_gamma_ndim_vec).unsqueeze(0)
 
 
 def _eval_joint_post_shared(

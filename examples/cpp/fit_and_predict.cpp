@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstdio>
 
-#include "gpflash/optimization/HpOptimizer.hpp"
+#include "gpflash/GpFlash.hpp"
 
 namespace {
 
@@ -23,7 +23,7 @@ int main() {
     train_data.X_ndim_ntrain_mat = arma::randu<arma::mat>(n_dim, n_train);
     train_data.f_val_train_vec =
             eval_target(train_data.X_ndim_ntrain_mat) + noise_stddev * arma::randn<arma::vec>(n_train);
-    train_data.sig2_f_val = -1.0;  // negative: estimate the noise variance
+    train_data.sig2_f_val = gpflash::NoiseSpec::estimated();  // unknown, so the fit estimates it
 
     // The Matern 5/2 kernel and a constant mean, unless OptzOptions::model_options says otherwise.
     const gpflash::MllOptzResult mll_optz_result = gpflash::select_hp_with_max_mll(train_data, gpflash::OptzOptions());

@@ -139,8 +139,8 @@ bool test_kern_grad_vs_fd(const gpflash::kernel::KernelBase& kern_fun, const cha
             gpflash::SymmetrySpec{},
             arma::vec{});
     // Every kernel with extras here has a unit diagonal, so the pair term is the whole extras gradient.
-    const arma::vec& d_mll_d_hp_kern_extra_vec = kern_term_hp_grad.d_mll_d_hp_kern_extra_vec;
-    arma::vec d_mll_d_hp_gamma_vec = kern_term_hp_grad.d_mll_d_hp_gamma_vec;
+    const arma::vec& d_mll_d_hp_kern_extra_vec = kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_kern_extra_vec;
+    arma::vec d_mll_d_hp_gamma_vec = kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_gamma_vec;
     d_mll_d_hp_gamma_vec += gpflash::detail::calc_kern_diag_hp_grad_vec(
             kern_fun.calc_d_kern_diag_d_hp_gamma_mat(hp_grad_inputs),
             gpflash::detail::calc_psi_diag_vec(lin_sol_vec, grad_fixture.Sigma_inv_mat_lower),
@@ -261,7 +261,7 @@ bool test_inside_parallel(const char* name) {
                        /*idx_active_row=*/0,
                        gpflash::SymmetrySpec{},
                        arma::vec{})
-                .d_mll_d_hp_gamma_vec;
+                .kern_hp_grad.d_mll_d_hp_gamma_vec;
     };
     const arma::vec serial_vec = calc_grad_vec();
 

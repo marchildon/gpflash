@@ -13,19 +13,19 @@
 #include <armadillo>  // arma::vec
 #include <cstring>    // std::memcpy
 #include <exception>  // std::exception_ptr, a setup error held until the processes agree
-#include <memory>     // std::unique_ptr, std::make_unique, for the objective built inside that hold
+#include <memory>     // std::shared_ptr, and std::unique_ptr for the objectives built inside that hold
 #include <string>     // the agreed error message
 #include <utility>    // std::move
+#include <vector>     // one objective per optimization run at once
 
 #include "gpflash/core/Errors.hpp"                               // ErrorPeerFailure
 #include "gpflash/core/ParallelContext.hpp"                      // ParallelContext, the processes a fit runs on
 #include "gpflash/core/Platform.hpp"                             // GPFLASH_CHECK
 #include "gpflash/inputs/ModelOptions.hpp"                       // ModelOptions
-#include "gpflash/inputs/SymmetrySpec.hpp"                       // SymmetrySpec, check_symmetry_applies
+#include "gpflash/inputs/SymmetrySpec.hpp"                       // check_symmetry_applies
 #include "gpflash/inputs/TrainingData.hpp"                       // TrainingData, check_training_data
 #include "gpflash/kernels/KernelBase.hpp"                        // KernelBase
-#include "gpflash/kernels/KernelDispatch.hpp"                    // kernel_by_id
-#include "gpflash/mean/MeanModel.hpp"                            // calc_least_squares_residual_var
+#include "gpflash/kernels/ModelKernel.hpp"                       // make_model_kernel
 #include "gpflash/optimization/MllOptzObjective.hpp"             // MllOptzObjective
 #include "gpflash/optimization/MllOptzResult.hpp"                // MllOptzResult, check_mll_optz_result
 #include "gpflash/optimization/multistart/MultistartResult.hpp"  // MultistartResult
@@ -41,6 +41,16 @@ namespace gpflash {
 
 namespace detail {
 
+// One of TrainingData's noise fields, folded into hash_val.
+inline arma::u64 add_noise_spec_hash(const NoiseSpec& noise_spec, arma::u64 hash_val) {
+    const arma::u64 is_estimated = noise_spec.is_estimated() ? 1u : 0u;
+    const double sig2 = noise_spec.sig2();
+    const arma::vec& sig2_vec = noise_spec.sig2_vec();
+    hash_val = cache::detail::fnv1a_bytes(&is_estimated, sizeof(is_estimated), hash_val);
+    hash_val = cache::detail::fnv1a_bytes(&sig2, sizeof(sig2), hash_val);
+    return cache::detail::fnv1a_bytes(sig2_vec.memptr(), sig2_vec.n_elem * sizeof(double), hash_val);
+}
+
 // Every field, shape included, folded into one value the processes sharing a fit can compare. Not a cache key; it
 // only borrows the cache's hash. Unlike calc_posterior_input_hash, the gradient data fields are folded in whether or
 // not there is gradient data: no stored file compares against this value, so it need not equal an earlier release's.
@@ -54,21 +64,19 @@ inline arma::u64 calc_training_data_hash(const TrainingData& train_data) {
     hash_val = cache::detail::fnv1a_bytes(
             train_data.f_val_train_vec.memptr(), train_data.f_val_train_vec.n_elem * sizeof(double), hash_val);
 
-    hash_val = cache::detail::fnv1a_bytes(&train_data.sig2_f_val, sizeof(train_data.sig2_f_val), hash_val);
-    hash_val = cache::detail::fnv1a_bytes(
-            train_data.sig2_f_val_vec.memptr(), train_data.sig2_f_val_vec.n_elem * sizeof(double), hash_val);
+    hash_val = add_noise_spec_hash(train_data.sig2_f_val, hash_val);
 
-    const arma::mat& f_grad_mat = train_data.f_grad_train_ndimwder_ntrainwder_mat;
+    const arma::mat& f_grad_mat = train_data.f_grad_train_nder_ntrainwder_mat;
     hash_val = cache::detail::fnv1a_bytes(f_grad_mat.memptr(), f_grad_mat.n_elem * sizeof(double), hash_val);
-    // The counts in force, since asking for every derivative by 0 or by the maximum is the same data.
-    const KernMatRowLayout kern_mat_row_layout = make_kern_mat_row_layout(train_data);
+    // The counts in force and the lists, so that every way to ask for the same derivatives is the same data.
+    const KernMatRowLayout kern_mat_row_layout = make_row_layout_without_lists(train_data);
     const arma::u64 n_train_w_der = static_cast<arma::u64>(kern_mat_row_layout.n_train_w_der);
-    const arma::u64 n_dim_w_der = static_cast<arma::u64>(kern_mat_row_layout.n_dim_w_der);
+    const arma::u64 n_der = static_cast<arma::u64>(kern_mat_row_layout.n_der);
     hash_val = cache::detail::fnv1a_bytes(&n_train_w_der, sizeof(n_train_w_der), hash_val);
-    hash_val = cache::detail::fnv1a_bytes(&n_dim_w_der, sizeof(n_dim_w_der), hash_val);
-    hash_val = cache::detail::fnv1a_bytes(
-            train_data.sig2_f_grad_vec.memptr(), train_data.sig2_f_grad_vec.n_elem * sizeof(double), hash_val);
-    return cache::detail::fnv1a_bytes(&train_data.sig2_f_grad, sizeof(train_data.sig2_f_grad), hash_val);
+    hash_val = cache::detail::fnv1a_bytes(&n_der, sizeof(n_der), hash_val);
+    hash_val = cache::detail::add_idx_w_der_vec_hash(train_data.idx_train_w_der_vec, hash_val);
+    hash_val = cache::detail::add_idx_w_der_vec_hash(train_data.idx_dim_w_der_vec, hash_val);
+    return add_noise_spec_hash(train_data.sig2_f_grad, hash_val);
 }
 
 // The mean model degrees and their count in one value the processes sharing a fit can compare, as given rather than
@@ -81,6 +89,14 @@ inline arma::u64 calc_mean_model_degree_hash(const arma::uvec& mean_model_degree
     return cache::detail::fnv1a_bytes(mean_model_degree_u64_vec.memptr(), n_degree * sizeof(arma::u64), hash_val);
 }
 
+// The mean model's products and given weights in one value the processes sharing a fit can compare.
+inline arma::u64 calc_mean_model_extras_hash(const ModelOptions& model_opts) {
+    return cache::detail::add_mean_model_extras_hash(
+            model_opts.mean_model_power_ndim_nterm_mat,
+            model_opts.hp_beta_fixed_vec,
+            cache::detail::fnv1a_offset_basis);
+}
+
 // A double's bits as an integer, so it can pass through an agreement check that takes only integers.
 inline arma::u64 to_bit_pattern(const double double_val) {
     static_assert(sizeof(double) == sizeof(arma::u64), "A double must fill the integer exactly.");
@@ -91,15 +107,14 @@ inline arma::u64 to_bit_pattern(const double double_val) {
     return bits_val;
 }
 
-// A fixed-value vector (OptzOptions::hp_gamma_fixed_vec, hp_kern_extra_fixed_vec) as given, length included, in one
-// value the processes sharing a fit can compare. Every negative entry means free, so all of them hash as one.
-inline arma::u64 calc_hp_fixed_vec_hash(const arma::vec& hp_fixed_vec) {
-    const arma::u64 n_hp_fixed_entry = hp_fixed_vec.n_elem;
-    arma::u64 hash_val = cache::detail::fnv1a_bytes(&n_hp_fixed_entry, sizeof(n_hp_fixed_entry));
-    for (const double hp_fixed_val : hp_fixed_vec) {
-        const double hp_fixed_hashed_val = (hp_fixed_val < 0.0) ? -1.0 : hp_fixed_val;
-        hash_val = cache::detail::fnv1a_bytes(&hp_fixed_hashed_val, sizeof(hp_fixed_hashed_val), hash_val);
-    }
+// A vector of options such as OptzOptions::hp_gamma.fixed_val_vec or its idx_fixed_vec, as given, length included, in
+// one value the processes sharing a fit can compare.
+template <class ElemType>
+arma::u64 calc_option_vec_hash(const arma::Col<ElemType>& option_vec) {
+    const arma::u64 n_option_entry = option_vec.n_elem;
+    arma::u64 hash_val = cache::detail::fnv1a_bytes(&n_option_entry, sizeof(n_option_entry));
+    for (const ElemType option_val : option_vec)
+        hash_val = cache::detail::fnv1a_bytes(&option_val, sizeof(option_val), hash_val);
 
     return hash_val;
 }
@@ -168,8 +183,7 @@ inline MllOptzResult build_mll_optz_result(
 }  // namespace detail
 
 // ── Public interface ─────────────────────────────────────────────────────────
-// The kernel comes from optz_opts.model_options.kernel_id: the objective resolves it once and holds it for
-// every evaluation, so a fit costs one switch rather than one per evaluation.
+// The kernel is that of optz_opts.model_options.
 //
 // parallel_context is the processes the independent optimizations are spread over, and defaults to every process
 // the program has. A fit is a collective over them: all must call it, none may skip it, and all must pass the same
@@ -187,7 +201,9 @@ inline MllOptzResult select_hp_with_max_mll(
     // A process that differs on one of these model options, on a fixed value or on the priors, need not change any
     // collective's size, so the search's count comparisons cannot be relied on to see it.
     parallel_context.check_same_on_every_process(
-            static_cast<arma::u64>(optz_opts.model_options.kernel_id), "the kernel id", caller);
+            cache::detail::add_kernel_spec_hash(optz_opts.model_options.kernel_spec, cache::detail::fnv1a_offset_basis),
+            "ModelOptions::kernel_spec",
+            caller);
     parallel_context.check_same_on_every_process(
             detail::to_bit_pattern(optz_opts.model_options.cond_max), "ModelOptions::cond_max", caller);
     parallel_context.check_same_on_every_process(
@@ -207,29 +223,35 @@ inline MllOptzResult select_hp_with_max_mll(
             "ModelOptions::mean_model_degree_vec",
             caller);
     parallel_context.check_same_on_every_process(
+            detail::calc_mean_model_extras_hash(optz_opts.model_options),
+            "ModelOptions::mean_model_power_ndim_nterm_mat or hp_beta_fixed_vec",
+            caller);
+    parallel_context.check_same_on_every_process(
             static_cast<arma::u64>(optz_opts.model_options.mean_model_eig_max_ub_method),
             "ModelOptions::mean_model_eig_max_ub_method",
             caller);
-    // Every negative hp_sig2_k_fixed means free, so all of them compare as one.
-    parallel_context.check_same_on_every_process(
-            detail::to_bit_pattern(detail::is_hp_sig2_k_fixed(optz_opts) ? optz_opts.hp_sig2_k_fixed : -1.0),
-            "OptzOptions::hp_sig2_k_fixed",
-            caller);
-    parallel_context.check_same_on_every_process(
-            detail::calc_hp_fixed_vec_hash(optz_opts.hp_gamma_fixed_vec), "OptzOptions::hp_gamma_fixed_vec", caller);
-    parallel_context.check_same_on_every_process(
-            detail::calc_hp_fixed_vec_hash(optz_opts.hp_kern_extra_fixed_vec),
-            "OptzOptions::hp_kern_extra_fixed_vec",
-            caller);
+    for (const HpBlock hp_block : all_hp_blocks()) {
+        const HpBlockOptions& hp_block_opts = detail::select_hp_block_options(optz_opts, hp_block);
+        parallel_context.check_same_on_every_process(
+                detail::calc_option_vec_hash(hp_block_opts.fixed_val_vec),
+                detail::to_hp_block_field_name(hp_block, "fixed_val_vec").c_str(),
+                caller);
+        parallel_context.check_same_on_every_process(
+                detail::calc_option_vec_hash(hp_block_opts.idx_fixed_vec),
+                detail::to_hp_block_field_name(hp_block, "idx_fixed_vec").c_str(),
+                caller);
+    }
     parallel_context.check_same_on_every_process(detail::calc_hp_prior_hash(optz_opts), "the priors", caller);
     parallel_context.check_same_on_every_process(
             static_cast<arma::u64>(optz_opts.x_spread_method), "OptzOptions::x_spread_method", caller);
     parallel_context.check_same_on_every_process(
-            detail::calc_hp_fixed_vec_hash(optz_opts.x_scale_vec), "OptzOptions::x_scale_vec", caller);
+            detail::calc_option_vec_hash(optz_opts.x_scale_vec), "OptzOptions::x_scale_vec", caller);
 
     // Steps 1 and 2 are local, so a process can raise in them alone. Held until every process has finished them,
     // since its peers would otherwise wait for it in the search's first collective.
     std::unique_ptr<const detail::MllOptzObjective> optz_objective_ptr;
+    // One more per further optimization run at once, since each evaluates in a buffer of its own.
+    std::vector<std::unique_ptr<const detail::MllOptzObjective>> further_optz_objective_ptr_vec;
     OptzRegion optz_region;
     std::exception_ptr setup_error_ptr;
     try {
@@ -238,7 +260,9 @@ inline MllOptzResult select_hp_with_max_mll(
         // objective checks the mean model options as it builds the basis; the other options are checked after it,
         // since its layout says which ones this fit reads.
         detail::check_training_data(train_data, caller);
-        const kernel::KernelBase& kern_fun = kernel::kernel_by_id(optz_opts.model_options.kernel_id);
+        const std::shared_ptr<const kernel::KernelBase> kern_fun_ptr = kernel::make_model_kernel(
+                optz_opts.model_options.kernel_spec, static_cast<int>(train_data.X_ndim_ntrain_mat.n_rows));
+        const kernel::KernelBase& kern_fun = *kern_fun_ptr;
         detail::check_symmetry_applies(
                 optz_opts.model_options.symmetry_spec,
                 train_data.X_ndim_ntrain_mat,
@@ -255,10 +279,7 @@ inline MllOptzResult select_hp_with_max_mll(
         // scale off the gradient data.
         double f_val_train_residual_var = 0.0;
         if (optz_opts.scale_variance_bounds_by_residual_var)
-            f_val_train_residual_var = mean::detail::calc_least_squares_residual_var(
-                    detail::build_f_val_row_basis_mat(optz_objective_ptr->mll_train_inputs()),
-                    train_data.f_val_train_vec,
-                    optz_opts.model_options.has_mean_model_constant);
+            f_val_train_residual_var = detail::calc_f_val_residual_var(optz_objective_ptr->mll_train_inputs());
         optz_region = detail::build_optz_region(
                 train_data,
                 optz_objective_ptr->mll_train_inputs().x_center_vec,
@@ -266,8 +287,13 @@ inline MllOptzResult select_hp_with_max_mll(
                 optz_opts,
                 kern_fun.calc_optz_seeding(train_data.X_ndim_ntrain_mat),
                 optz_objective_ptr->hp_optz_layout(),
+                kern_fun.calc_idx_dim_of_hp_gamma_vec(static_cast<int>(train_data.X_ndim_ntrain_mat.n_rows)),
                 caller,
                 optz_objective_ptr->x_spread_vec());
+        const int n_ind_optz_at_once = detail::calc_n_ind_optz_at_once(optz_opts, parallel_context);
+        for (int i_objective = 1; i_objective < n_ind_optz_at_once; ++i_objective)
+            further_optz_objective_ptr_vec.push_back(
+                    std::make_unique<const detail::MllOptzObjective>(train_data, optz_opts, caller));
     } catch (...) {
         setup_error_ptr = std::current_exception();
     }
@@ -289,13 +315,13 @@ inline MllOptzResult select_hp_with_max_mll(
     const detail::MllOptzObjective& optz_objective = *optz_objective_ptr;
 
     // 3. The search, then the fit.
+    std::vector<detail::ObjectiveFun> objective_fun_vec = {optz_objective.objective_fun()};
+    for (const auto& further_optz_objective_ptr : further_optz_objective_ptr_vec)
+        objective_fun_vec.push_back(further_optz_objective_ptr->objective_fun());
     MultistartResult multistart_result = detail::run_multistart(
-            optz_region,
-            optz_objective.hp_optz_layout(),
-            optz_objective.objective_fun(),
-            optz_opts,
-            parallel_context,
-            caller);
+            optz_region, optz_objective.hp_optz_layout(), objective_fun_vec, optz_opts, parallel_context, caller);
+    objective_fun_vec.clear();
+    further_optz_objective_ptr_vec.clear();  // their buffers, before the last evaluation
     MllOptzResult mll_optz_result =
             detail::build_mll_optz_result(optz_objective, optz_region, std::move(multistart_result));
 

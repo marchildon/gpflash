@@ -12,31 +12,35 @@ a built posterior to a file so a later run can load it and skip the factorizatio
   parity;
 - optionally the lower triangle of the Cholesky factor, which the variance needs and which dominates the file's
   size. A posterior loaded from a mean-only file serves the mean and throws if asked for a variance. With the factor
-  and mean model weights, also `L_Sigma^-1 Basis`, `n_train` by `n_basis`, which the mean model variance
+  and solved mean model weights, also `L_Sigma^-1 Basis`, `n_train` by `n_basis`, which the mean model variance
   (`PosteriorOptions::include_mean_model_var`) reads; the load forms the factor of the weights' Gram matrix from it.
   A file of format 1.0, or one saved again from such a file, lacks it, and `CacheInfo::has_mean_model_var_data` says
   which;
-- a record of the fit: its kernel, input hash and MLL, the noise variance (or the per-point variances, when those were
-  given), the noise variance on the gradient data (or one per input), how many points and inputs have derivatives,
-  `cond_max`, both `EigMaxUbMethod` choices and the kernel and mean model nuggets they sized, `n_post_cond_obs_max`,
-  and whether each noise variance was estimated; a file of a lower format reads the newer of these as 0. The mean and
-  variance never read the record; the joint posterior reads `cond_max`, a load reads the noise record and the reserve,
-  and conditioning reads the kernel nugget and the noise. `print_cache_info` reports it, and a re-save keeps it;
+- a record of the fit: its kernel (or the terms of a sum of products of kernels), input hash and MLL, the noise
+  variance (or the per-point variances, when those were given), the noise variance on the gradient data (or one per
+  input), how many points and inputs have derivatives, `cond_max`, both `EigMaxUbMethod` choices and the kernel and
+  mean model nuggets they sized, `n_post_cond_obs_max`, and whether each noise variance was estimated; a file of a
+  lower format reads the newer of these as 0. `PosteriorModelInfo.hpp` says which queries read the record.
+  `print_cache_info` reports it, and a re-save keeps it;
 - an optional free-text `note`, for recording where the training data came from. The data itself is not stored.
 
 The format is HDF5: a small header and one named array per quantity. `CacheLayout.hpp` defines the names and the
 header, `Hdf5Store.hpp` does the I/O. Read from Python, matrices appear transposed, since Armadillo is column-major
 and HDF5 row-major, and the factor is one vector, its lower triangle column by column. `calc_default_cache_path`
-names a file after the kernel and the training set's shape.
+names a file after the kernel and the training set's shape. `KernelTermEncoding.hpp` says how the terms of a sum of
+products of kernels are written as integers.
 
 ## Matching a file to a fit
 
-Each file carries a hash of everything the factorization depends on: the arguments of `calc_input_hash` in
-`CacheInputHash.hpp`, when positive, `n_post_cond_obs_max`, and the gradients of the target function and their noise,
-which `calc_posterior_input_hash` folds in only when there are any, so a gradient-free file's hash does not change.
+Each file carries a hash of everything the factorization depends on, `calc_posterior_input_hash` in
+`CacheInputHash.hpp`. `n_post_cond_obs_max` joins it only when positive, and the gradients of the target function and
+their noise only when there are any, so a gradient-free file's hash does not change.
+The mean model's products and given weights, and the terms and weights of a sum of products of kernels, join it the
+same way.
 The counts of points and inputs with derivatives join it only when some derivative is missing, so asking for all of
-them by 0 or by the largest count gives the same hash. The note is not among them. A loader holding the fit's inputs
-recomputes the hash and refuses the file if it differs.
+them by 0 or by the largest count gives the same hash. The lists of them, `idx_train_w_der_vec` and
+`idx_dim_w_der_vec`, join it only where they are not simply the first ones in order, which the counts already say. The
+note is not among them. A loader holding the fit's inputs recomputes the hash and refuses the file if it differs.
 
 From format 1.2 a file also carries a hash of its own contents, the header, the note and every array, which every
 load recomputes, so a value changed after the save is refused even where it passes every other check. A file of an

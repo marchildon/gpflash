@@ -23,7 +23,6 @@
 //                         the data as partial gradients: its queries and its leave-one-out; also after a cache round
 //                         trip that keeps the reserve
 //   11) leave_one_out     each point's residual, variance and nugget against the dense form without all of its rows
-//   12) unsupported       sample paths are refused, since they read one row per training point
 //
 // Each runs for the kernels that fit gradients and for symmetry models, with every derivative, those of some points,
 // those in some inputs, and some of both, except mean_model_var for an odd symmetry model, which has no constant. Every
@@ -73,7 +72,7 @@ constexpr double kTolBatch = 1e-11;  // the batch and single paths reassociate t
 constexpr double kTolMeanOnly = 1e-11;
 
 // The noise variance of the derivatives in each of the two inputs, which make_post_inputs gives the data where it is
-// asked for sig2_f_grad = kNoisePerInput. No case here estimates its noise, so no negative value means anything else.
+// asked for sig2_f_grad = kNoisePerInput, a value no variance takes.
 const arma::vec kSig2FGradPerInputVec = {0.01, 0.03};
 constexpr double kNoisePerInput = -1.0;
 
@@ -102,8 +101,8 @@ PostInputs make_post_inputs(
     gpflash_test::set_f_grad_train(der_case, post_inputs.F_grad_ndim_ntrain_mat, post_inputs.train_data);
     post_inputs.train_data.sig2_f_val = sig2_f_val;
     if (sig2_f_grad == kNoisePerInput)
-        post_inputs.train_data.sig2_f_grad_vec =
-                kSig2FGradPerInputVec.head(post_inputs.train_data.f_grad_train_ndimwder_ntrainwder_mat.n_rows);
+        post_inputs.train_data.sig2_f_grad =
+                kSig2FGradPerInputVec.head(post_inputs.train_data.f_grad_train_nder_ntrainwder_mat.n_rows);
     else
         post_inputs.train_data.sig2_f_grad = sig2_f_grad;
     post_inputs.hp_val_struct.hp_gamma_vec = kernel_case.make_gamma_vec(n_dim);
@@ -117,7 +116,7 @@ PostInputs make_post_inputs(
 
 std::string make_test_name(const char* test_label, const KernelCase& kernel_case, const DerCase& der_case) {
     const std::string name = std::string(test_label) + ": " + kernel_case.label;
-    return der_case.n_train_w_der > 0 || der_case.n_dim_w_der > 0 ? name + ", " + der_case.label : name;
+    return der_case.n_train_w_der > 0 || der_case.n_der > 0 ? name + ", " + der_case.label : name;
 }
 
 // Points away from the training points, so no x' - x_i is near zero.
@@ -140,18 +139,18 @@ class DenseModel {
         const arma::mat K_full_mat = arma::symmatl(build_K_mat(kernel_case, X_ndim_ntrain_mat_, hp_gamma_vec_));
         const arma::uword n_row_full = K_full_mat.n_rows;
 
-        const bool has_per_input_noise = !post_inputs.train_data.sig2_f_grad_vec.is_empty();
+        const bool has_per_input_noise = post_inputs.train_data.sig2_f_grad.has_sig2_vec();
         arma::vec noise_var_vec(n_row_full);
         arma::vec basis_vec(n_row_full, arma::fill::zeros);
         for (arma::uword idx_row = 0; idx_row < n_row_full; ++idx_row) {
             const arma::uword idx_row_in_blk = idx_row % n_row_per_point;
             if (idx_row_in_blk == 0) {
-                noise_var_vec(idx_row) = post_inputs.train_data.sig2_f_val;
+                noise_var_vec(idx_row) = post_inputs.train_data.sig2_f_val.sig2();
                 basis_vec(idx_row) = 1.0;
             } else if (has_per_input_noise) {
                 noise_var_vec(idx_row) = kSig2FGradPerInputVec(idx_row_in_blk - 1);
             } else {
-                noise_var_vec(idx_row) = post_inputs.train_data.sig2_f_grad;
+                noise_var_vec(idx_row) = post_inputs.train_data.sig2_f_grad.sig2();
             }
         }
         const arma::mat K_mat = K_full_mat.submat(idx_kept_row_vec_, idx_kept_row_vec_);
@@ -296,7 +295,7 @@ bool test_training_point(const KernelCase& kernel_case, const DerCase& der_case)
         const gpflash::PosteriorResult post_result = posterior.eval(x_post_vec, post_opts);
         max_err = calc_max_err(
                 max_err, calc_rel_diff(post_result.mean_post_vec(0), post_inputs.train_data.f_val_train_vec(i_train)));
-        const arma::mat& f_grad_train_mat = post_inputs.train_data.f_grad_train_ndimwder_ntrainwder_mat;
+        const arma::mat& f_grad_train_mat = post_inputs.train_data.f_grad_train_nder_ntrainwder_mat;
         if (i_train < f_grad_train_mat.n_cols)
             max_err = calc_max_err(
                     max_err,
@@ -432,7 +431,7 @@ bool test_cache(const KernelCase& kernel_case, const DerCase& der_case, const do
                     == loaded_result.d_var_post_d_x_post_ndim_npost_mat));
 
     gpflash::TrainingData other_data = post_inputs.train_data;
-    other_data.f_grad_train_ndimwder_ntrainwder_mat(0, 0) += 1e-3;
+    other_data.f_grad_train_nder_ntrainwder_mat(0, 0) += 1e-3;
     const auto load_verified = [&](const gpflash::TrainingData& train_data) {
         return gpflash::load_posterior_verified(path, train_data, post_inputs.hp_val_struct, post_inputs.model_opts);
     };
@@ -442,12 +441,11 @@ bool test_cache(const KernelCase& kernel_case, const DerCase& der_case, const do
     // for by 0 or by the largest count.
     const gpflash::cache::CacheInfo cache_info = gpflash::cache::peek_info(path);
     gpflash::TrainingData explicit_data = post_inputs.train_data;
-    explicit_data.n_train_w_der = static_cast<int>(explicit_data.f_grad_train_ndimwder_ntrainwder_mat.n_cols);
-    explicit_data.n_dim_w_der = static_cast<int>(explicit_data.f_grad_train_ndimwder_ntrainwder_mat.n_rows);
-    const arma::vec& sig2_f_grad_vec = post_inputs.train_data.sig2_f_grad_vec;
+    explicit_data.n_train_w_der = static_cast<int>(explicit_data.f_grad_train_nder_ntrainwder_mat.n_cols);
+    explicit_data.n_der = static_cast<int>(explicit_data.f_grad_train_nder_ntrainwder_mat.n_rows);
+    const arma::vec& sig2_f_grad_vec = post_inputs.train_data.sig2_f_grad.sig2_vec();
     bool is_model_kept = cache_info.n_train_w_der == explicit_data.n_train_w_der
-            && cache_info.n_dim_w_der == explicit_data.n_dim_w_der
-            && cache_info.has_sig2_f_grad_vec == !sig2_f_grad_vec.is_empty()
+            && cache_info.n_der == explicit_data.n_der && cache_info.has_sig2_f_grad_vec == !sig2_f_grad_vec.is_empty()
             && arma::approx_equal(cache_info.post_model_info.sig2_f_grad_vec, sig2_f_grad_vec, "absdiff", 0.0)
             && !rejects([&] { load_verified(post_inputs.train_data); })
             && !rejects([&] { load_verified(explicit_data); });
@@ -712,7 +710,7 @@ bool test_mean_grad_only(const KernelCase& kernel_case, const DerCase& der_case)
     exact_inputs.hp_val_struct.hp_gamma_vec *= 3.0;
     const gpflash::GpPosterior exact_posterior =
             gpflash::make_posterior(exact_inputs.train_data, exact_inputs.hp_val_struct, exact_inputs.model_opts);
-    const arma::mat& f_grad_train_mat = exact_inputs.train_data.f_grad_train_ndimwder_ntrainwder_mat;
+    const arma::mat& f_grad_train_mat = exact_inputs.train_data.f_grad_train_nder_ntrainwder_mat;
     const arma::mat train_grad_mat =
             exact_posterior.eval(exact_inputs.train_data.X_ndim_ntrain_mat, grad_opts)
                     .d_mean_post_d_x_post_ndim_npost_mat.submat(0, 0, arma::size(f_grad_train_mat));
@@ -937,7 +935,7 @@ bool test_conditioning(const KernelCase& kernel_case, const DerCase& der_case) {
             gpflash::TrainingData obs_data;
             obs_data.X_ndim_ntrain_mat = X_obs_mat.cols(i_first, i_last);
             obs_data.f_val_train_vec = f_obs_vec.subvec(i_first, i_last);
-            obs_data.sig2_f_val_vec = sig2_obs_vec.subvec(i_first, i_last);
+            obs_data.sig2_f_val = sig2_obs_vec.subvec(i_first, i_last);
             return obs_data;
         };
         const auto condition = [&](const gpflash::GpPosterior& posterior) {
@@ -951,8 +949,7 @@ bool test_conditioning(const KernelCase& kernel_case, const DerCase& der_case) {
         const int n_train = static_cast<int>(all_data.X_ndim_ntrain_mat.n_cols);
         all_data.X_ndim_ntrain_mat = arma::join_horiz(all_data.X_ndim_ntrain_mat, X_obs_mat);
         all_data.f_val_train_vec = arma::join_cols(all_data.f_val_train_vec, f_obs_vec) - hp_beta;
-        all_data.sig2_f_val_vec = arma::join_cols(arma::vec(0.02 * arma::ones<arma::vec>(n_train)), sig2_obs_vec);
-        all_data.sig2_f_val = 0.0;
+        all_data.sig2_f_val = arma::join_cols(arma::vec(0.02 * arma::ones<arma::vec>(n_train)), sig2_obs_vec);
         all_data.n_train_w_der = der_case.n_train_w_der > 0 ? der_case.n_train_w_der : n_train;
         gpflash::ModelOptions zero_mean_opts = post_inputs.model_opts;
         zero_mean_opts.has_mean_model_constant = false;
@@ -978,10 +975,12 @@ bool test_conditioning(const KernelCase& kernel_case, const DerCase& der_case) {
                     leave_one_out_err,
                     calc_max_abs_diff(leave_one_out_result.var_post_vec, ref_leave_one_out_result.var_post_vec));
             // The noise record: the training's one variance, then each observation's own.
-            is_record_right =
-                    is_record_right
+            is_record_right = is_record_right
                     && arma::approx_equal(
-                            cond_posterior.post_model_info().sig2_f_val_vec, all_data.sig2_f_val_vec, "absdiff", 0.0);
+                                      cond_posterior.post_model_info().sig2_f_val_vec,
+                                      all_data.sig2_f_val.sig2_vec(),
+                                      "absdiff",
+                                      0.0);
         }
     }
     char detail[gpflash_test::kDetailLen];
@@ -1025,16 +1024,6 @@ bool test_leave_one_out(const KernelCase& kernel_case, const DerCase& der_case) 
 
 }  // namespace
 
-// 12) The paths read one row per training point, where a gradient-enhanced one may own several.
-bool test_unsupported(const KernelCase& kernel_case, const DerCase& der_case) {
-    const std::string name = make_test_name("unsupported", kernel_case, der_case);
-    const PostInputs post_inputs = make_post_inputs(kernel_case, der_case, 0.02, 0.03);
-    const gpflash::GpPosterior posterior =
-            gpflash::make_posterior(post_inputs.train_data, post_inputs.hp_val_struct, post_inputs.model_opts);
-    const bool is_paths_refused = rejects([&] { posterior.make_sample_paths(2); });
-    return report(name.c_str(), is_paths_refused);
-}
-
 int main() {
     std::printf("== GpFlash gradient-enhanced posterior ==\n");
     bool ok = true;
@@ -1060,7 +1049,6 @@ int main() {
                 ok &= test_mean_model_var(kernel_case, der_case);  // an odd model has no constant
             ok &= test_conditioning(kernel_case, der_case);
             ok &= test_leave_one_out(kernel_case, der_case);
-            ok &= test_unsupported(kernel_case, der_case);
         }
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
 

@@ -14,51 +14,26 @@
  */
 #pragma once
 
-#include <cstddef>  // std::ptrdiff_t
-
-#include "gpflash/core/Platform.hpp"                             // GPFLASH_RESTRICT
-#include "gpflash/kernels/inner_product/KernelInnerProduct.hpp"  // KernelInnerProduct
+#include "gpflash/kernels/inner_product/KernelInnerProduct.hpp"  // KernelInnerProduct, XDOT_INNER_PROD_OFFSET
 
 namespace gpflash {
 namespace kernel {
 
-class Quadratic final : public KernelInnerProduct {
+struct QuadraticProfile {
+    explicit QuadraticProfile(const double* /*hp_kern_extra_ptr*/) {}
+
+    static double calc_k(const double xdot_inner_prod) {
+        return (xdot_inner_prod + XDOT_INNER_PROD_OFFSET) * (xdot_inner_prod + XDOT_INNER_PROD_OFFSET);
+    }
+    static double calc_common_rdot(const double xdot_inner_prod) {
+        return 2.0 * (xdot_inner_prod + XDOT_INNER_PROD_OFFSET);
+    }
+};
+
+class Quadratic final : public KernelInnerProduct<QuadraticProfile> {
    public:
     const char* kernel_name() const override { return "quadratic"; }
     KernelId kernel_id() const override { return KernelId::Quadratic; }
-    bool is_kern_diag_unity() const override { return false; }  // k(x, x) = (||xdot_vec||^2 + XDOT_INNER_PROD_OFFSET)^2
-
-    void calc_kern_val_inplace(
-            double* GPFLASH_RESTRICT xdot_inner_prod_ptr,
-            const std::ptrdiff_t n_elem,
-            const double* /*hp_kern_extra_ptr*/) const override {
-        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) {
-            const double base = xdot_inner_prod_ptr[i_elem] + XDOT_INNER_PROD_OFFSET;
-            xdot_inner_prod_ptr[i_elem] = base * base;
-        }
-    }
-
-    void calc_kern_val_and_common_rdot_inplace(
-            double* GPFLASH_RESTRICT xdot_inner_prod_ptr,
-            const std::ptrdiff_t n_elem,
-            const double* /*hp_kern_extra_ptr*/,
-            double* GPFLASH_RESTRICT kern_common_rdot_ptr_out) const override {
-        for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) {
-            const double base = xdot_inner_prod_ptr[i_elem] + XDOT_INNER_PROD_OFFSET;
-            kern_common_rdot_ptr_out[i_elem] = 2.0 * base;
-            xdot_inner_prod_ptr[i_elem] = base * base;
-        }
-    }
-
-    double calc_kern_diag_val(const double xdot_sq_norm, const double* /*hp_kern_extra_ptr*/) const override {
-        const double base = xdot_sq_norm + XDOT_INNER_PROD_OFFSET;
-        return base * base;
-    }
-
-    arma::vec calc_kern_diag_val_vec(
-            const arma::vec& xdot_sq_norm_vec, const double* /*hp_kern_extra_ptr*/) const override {
-        return arma::square(xdot_sq_norm_vec + XDOT_INNER_PROD_OFFSET);
-    }
 };
 
 }  // namespace kernel

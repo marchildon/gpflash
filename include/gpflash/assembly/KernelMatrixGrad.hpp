@@ -80,8 +80,8 @@ inline KernTermHpGrad calc_kern_term_hp_grad(
     const double parity_sign = symmetry_spec.parity_sign();
 
     KernTermHpGrad kern_term_hp_grad;
-    arma::vec& d_mll_d_hp_gamma_vec = kern_term_hp_grad.d_mll_d_hp_gamma_vec;
-    arma::vec& d_mll_d_hp_kern_extra_vec = kern_term_hp_grad.d_mll_d_hp_kern_extra_vec;
+    arma::vec& d_mll_d_hp_gamma_vec = kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_gamma_vec;
+    arma::vec& d_mll_d_hp_kern_extra_vec = kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_kern_extra_vec;
     d_mll_d_hp_gamma_vec.zeros(n_dim);
     d_mll_d_hp_kern_extra_vec.zeros(n_hp_kern_extra);
 
@@ -170,16 +170,17 @@ inline KernTermHpGrad calc_kern_term_hp_grad(
                         i_col + 1,
                         n_train,
                         A_col_ptr,
+                        /*mirror_sign_ptr=*/nullptr,
                         d_mll_d_hp_gamma_local_ptr,
                         d_mll_d_hp_kern_extra_local_ptr);
                 if (has_symmetry)
-                    kern_fun.add_hp_grad_contribution_mirrored(
+                    kern_fun.add_hp_grad_contribution(
                             hp_grad_inputs,
                             i_col,
                             i_col + 1,
                             n_train,
                             A_mirror_col_ptr,
-                            symmetry_spec.mirror_sign_vec,
+                            symmetry_spec.mirror_sign_vec.memptr(),
                             d_mll_d_hp_gamma_local_ptr,
                             d_mll_d_hp_kern_extra_local_ptr);
             }
@@ -306,7 +307,7 @@ inline KernTermHpGrad calc_kern_term_hp_grad_with_f_grad(
                     static_cast<int>(idx_point_i),
                     static_cast<int>(idx_point_j),
                     kern_mat_row_layout);
-            kern_fun.add_hp_grad_contribution_mirrored_with_f_grad(
+            kern_fun.add_hp_grad_contribution_with_f_grad(
                     hp_grad_inputs,
                     static_cast<int>(idx_point_i),
                     static_cast<int>(idx_point_j),
@@ -314,7 +315,7 @@ inline KernTermHpGrad calc_kern_term_hp_grad_with_f_grad(
                     factors.kern_common_rdot,
                     factors.kern_common_rdot2,
                     factors.kern_common_rdot3,
-                    symmetry_spec.mirror_sign_vec,
+                    symmetry_spec.mirror_sign_vec.memptr(),
                     contraction_scratch_ptr,
                     d_mll_d_hp_gamma_local_ptr,
                     d_mll_d_hp_kern_extra_local_ptr);
@@ -347,19 +348,20 @@ inline KernTermHpGrad calc_kern_term_hp_grad_with_f_grad(
                     idx_point_col + 1,
                     n_train,
                     A_col_ptr,
+                    /*mirror_sign_ptr=*/nullptr,
                     d_mll_d_hp_gamma_local_ptr,
                     d_mll_d_hp_kern_extra_local_ptr);
             if (!has_symmetry) return;
             fill_A_col(
                     parity_sign,
                     kern_common_mirror_packed_vec.memptr() + calc_packed_lower_offset(idx_point_col, n_train) + 1);
-            kern_fun.add_hp_grad_contribution_mirrored(
+            kern_fun.add_hp_grad_contribution(
                     hp_grad_inputs,
                     idx_point_col,
                     idx_point_col + 1,
                     n_train,
                     A_col_ptr,
-                    symmetry_spec.mirror_sign_vec,
+                    symmetry_spec.mirror_sign_vec.memptr(),
                     d_mll_d_hp_gamma_local_ptr,
                     d_mll_d_hp_kern_extra_local_ptr);
         };
@@ -428,6 +430,7 @@ inline KernTermHpGrad calc_kern_term_hp_grad_with_f_grad(
                         kern_common_rdot_ptr[i_below],
                         kern_common_rdot2_ptr[i_below],
                         kern_common_rdot3,
+                        /*mirror_sign_ptr=*/nullptr,
                         contraction_scratch_ptr,
                         d_mll_d_hp_gamma_local_ptr,
                         d_mll_d_hp_kern_extra_local_ptr);
@@ -437,18 +440,18 @@ inline KernTermHpGrad calc_kern_term_hp_grad_with_f_grad(
     }
 
     KernTermHpGrad kern_term_hp_grad;
-    kern_term_hp_grad.d_mll_d_hp_gamma_vec.zeros(n_dim);
-    kern_term_hp_grad.d_mll_d_hp_kern_extra_vec.zeros(n_hp_kern_extra);
+    kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_gamma_vec.zeros(n_dim);
+    kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_kern_extra_vec.zeros(n_hp_kern_extra);
     for (int i_point_col_chunk = 0; i_point_col_chunk < n_point_col_chunk; ++i_point_col_chunk) {
-        kern_term_hp_grad.d_mll_d_hp_gamma_vec +=
+        kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_gamma_vec +=
                 d_mll_d_hp_gamma_ncolstride_npointcolchunk_mat.col(i_point_col_chunk).head(n_dim);
         if (n_hp_kern_extra > 0)
-            kern_term_hp_grad.d_mll_d_hp_kern_extra_vec +=
+            kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_kern_extra_vec +=
                     d_mll_d_hp_kern_extra_ncolstride_npointcolchunk_mat.col(i_point_col_chunk).head(n_hp_kern_extra);
     }
     // The sweep covered the blocks below the diagonal, and the transposed block above contracts to the same value.
-    kern_term_hp_grad.d_mll_d_hp_gamma_vec *= 2.0;
-    kern_term_hp_grad.d_mll_d_hp_kern_extra_vec *= 2.0;
+    kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_gamma_vec *= 2.0;
+    kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_kern_extra_vec *= 2.0;
 
     gather_active_row_factors_with_f_grad(
             Sigma_inv_mat_lower, idx_K_corr_max_abs_row_sum, kern_mat_row_layout, kern_term_hp_grad);

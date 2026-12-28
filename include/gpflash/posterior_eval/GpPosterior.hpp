@@ -14,12 +14,14 @@
 #pragma once
 
 #include <armadillo>
+#include <memory>  // std::shared_ptr
 #include <string>
 #include <utility>  // std::move
+#include <vector>
 
 #include "gpflash/core/Platform.hpp"                        // GPFLASH_HAVE_POSTERIOR_CACHE
 #include "gpflash/inputs/ModelOptions.hpp"                  // ModelOptions
-#include "gpflash/kernels/KernelDispatch.hpp"               // kernel_by_id
+#include "gpflash/kernels/ModelKernel.hpp"                  // make_model_kernel
 #include "gpflash/posterior_cache/PosteriorContents.hpp"    // cache::PosteriorContents
 #include "gpflash/posterior_cache/PosteriorModelInfo.hpp"   // cache::PosteriorModelInfo
 #include "gpflash/posterior_cache/PosteriorPrecompute.hpp"  // PosteriorPrecompute
@@ -46,26 +48,33 @@ class GpPosterior {
     explicit GpPosterior(gpflash::cache::PosteriorContents post_contents)
             : post_precompute_(std::move(post_contents.post_precompute)),
               post_model_info_(std::move(post_contents.post_model_info)) {
-        // The model info first, which refuses a kernel id kern_fun() cannot look up.
+        // The model info first, which refuses a kernel id that names no kernel.
         cache::check_posterior_model_info(post_model_info_, "GpPosterior");
+        kern_fun_ptr_ =
+                kernel::make_model_kernel(post_model_info_.kernel_spec, post_precompute_.kern_mat_row_layout.n_dim);
         gpflash::detail::check_posterior_precompute(kern_fun(), post_precompute_, "GpPosterior");
     }
 
     // ── Queries ──────────────────────────────────────────────────────────────
-    // One kernel lookup per call, outside the per-point loops. PosteriorOptions::check_query_finite says what a point
-    // that is not finite gives.
+    // PosteriorOptions::check_query_finite says what a point that is not finite gives.
     PosteriorResult eval(const arma::vec& x_post_vec, const PosteriorOptions& post_opts = {}) const {
         if (!post_opts.check_query_finite && !x_post_vec.is_finite())
-            return gpflash::detail::eval_precompute_non_finite_as_nan(
-                    kern_fun(), post_precompute_, arma::mat(x_post_vec), post_opts);
-        return gpflash::detail::eval_precompute(kern_fun(), post_precompute_, x_post_vec, post_opts);
+            return add_noise(
+                    gpflash::detail::eval_precompute_non_finite_as_nan(
+                            kern_fun(), post_precompute_, arma::mat(x_post_vec), post_opts),
+                    post_opts);
+        return add_noise(
+                gpflash::detail::eval_precompute(kern_fun(), post_precompute_, x_post_vec, post_opts), post_opts);
     }
 
     PosteriorResult eval(const arma::mat& X_ndim_npost_mat, const PosteriorOptions& post_opts = {}) const {
         if (!post_opts.check_query_finite)
-            return gpflash::detail::eval_precompute_non_finite_as_nan(
-                    kern_fun(), post_precompute_, X_ndim_npost_mat, post_opts);
-        return gpflash::detail::eval_precompute(kern_fun(), post_precompute_, X_ndim_npost_mat, post_opts);
+            return add_noise(
+                    gpflash::detail::eval_precompute_non_finite_as_nan(
+                            kern_fun(), post_precompute_, X_ndim_npost_mat, post_opts),
+                    post_opts);
+        return add_noise(
+                gpflash::detail::eval_precompute(kern_fun(), post_precompute_, X_ndim_npost_mat, post_opts), post_opts);
     }
 
     // The joint posterior of each group of points, (n_dim, n_joint, n_group) (JointPosterior.hpp). The result points
@@ -74,7 +83,7 @@ class GpPosterior {
             const arma::cube& X_ndim_njoint_ngroup_cube,
             const JointPosteriorOptions& joint_post_opts = JointPosteriorOptions()) const {
         return JointPosteriorEval(
-                kern_fun(), post_precompute_, X_ndim_njoint_ngroup_cube, post_model_info_.cond_max, joint_post_opts);
+                kern_fun(), post_precompute_, X_ndim_njoint_ngroup_cube, post_model_info_, joint_post_opts);
     }
 
     // The same with (n_dim, n_shared) shared points leading every group. Their blocks are computed once, so a set every
@@ -88,7 +97,7 @@ class GpPosterior {
                 post_precompute_,
                 X_shared_ndim_nshared_mat,
                 X_ndim_njoint_ngroup_cube,
-                post_model_info_.cond_max,
+                post_model_info_,
                 joint_post_opts);
     }
 
@@ -103,7 +112,7 @@ class GpPosterior {
                 post_precompute_,
                 X_shared_ndim_nshared_nset_cube,
                 X_ndim_njoint_ngroup_cube,
-                post_model_info_.cond_max,
+                post_model_info_,
                 joint_post_opts);
     }
 
@@ -115,9 +124,10 @@ class GpPosterior {
     }
 
     // ── Samples ──────────────────────────────────────────────────────────────
-    // n_sample samples of the target function at each group of (n_dim, n_joint, n_group) points, joint within a group,
-    // (n_joint, n_sample, n_group) (PosteriorSample.hpp). The same seed gives the same standard normals on every
-    // platform, so the samples agree up to rounding.
+    // n_sample samples of the target function, or of new measurements of it with PosteriorSampleOptions::include_noise,
+    // at each group of (n_dim, n_joint, n_group) points, joint within a group, (n_joint, n_sample, n_group)
+    // (PosteriorSample.hpp). The same seed gives the same standard normals on every platform, so the samples agree up
+    // to rounding.
     arma::cube calc_sample_post_cube(
             const arma::cube& X_ndim_njoint_ngroup_cube,
             const int n_sample,
@@ -179,12 +189,12 @@ class GpPosterior {
     // ── Sample paths ─────────────────────────────────────────────────────────
     // n_path functions drawn from the posterior, each evaluable anywhere with its gradient (PosteriorSamplePaths.hpp).
     // The same seed gives the same paths on every platform, up to rounding. For a kernel with a spectral draw
-    // (KernelBase::draw_spectral_var): the squared exponential, Matern and rational quadratic kernels.
+    // (KernelBase::draw_spectral_var), every one but linear and quadratic, and for a sum of products of those.
     PosteriorSamplePaths make_sample_paths(
             const int n_path,
             const arma::u64 seed = 0,
             const SamplePathOptions& sample_path_opts = SamplePathOptions()) const {
-        return PosteriorSamplePaths(kern_fun(), post_precompute_, n_path, seed, sample_path_opts);
+        return PosteriorSamplePaths(kern_fun_ptr_, post_precompute_, post_model_info_, n_path, seed, sample_path_opts);
     }
 
     // ── Leave-one-out and the prior ──────────────────────────────────────────
@@ -213,8 +223,8 @@ class GpPosterior {
     GpPosterior condition_on_observations(const TrainingData& obs_data) const {
         gpflash::detail::check_conditioning_inputs(
                 kern_fun(), post_precompute_, post_model_info_, obs_data, "GpPosterior::condition_on_observations");
-        const arma::uword n_capacity_min =
-                static_cast<arma::uword>(post_precompute_.n_row()) + obs_data.X_ndim_ntrain_mat.n_cols;
+        const arma::uword n_capacity_min = static_cast<arma::uword>(post_precompute_.kern_mat_row_layout.n_row())
+                + obs_data.X_ndim_ntrain_mat.n_cols;
         GpPosterior cond_posterior(gpflash::cache::PosteriorContents{
                 gpflash::detail::copy_with_factor_capacity(post_precompute_, n_capacity_min), post_model_info_});
         cond_posterior.condition_on_observations_inplace(obs_data);
@@ -233,10 +243,11 @@ class GpPosterior {
     int n_cond_obs() const { return post_precompute_.n_cond_obs; }
 
     // ── Shapes ───────────────────────────────────────────────────────────────
-    int n_train() const { return post_precompute_.n_train; }
-    int n_dim() const { return post_precompute_.n_dim; }
+    int n_train() const { return post_precompute_.kern_mat_row_layout.n_train; }
+    int n_dim() const { return post_precompute_.kern_mat_row_layout.n_dim; }
 
-    // Rows the kernel evaluates on. Equal to n_dim except under a feature map, where Periodic doubles it.
+    // Rows the kernel evaluates on: n_dim, or 2 n_dim for Periodic, whose feature map doubles it. A sum of products of
+    // kernels adds up its factors' rows, each over the inputs that factor reads.
     int n_feature() const { return post_precompute_.n_feature; }
 
     // ── Hyperparameters for the model ────────────────────────────────────────
@@ -244,8 +255,9 @@ class GpPosterior {
 
     // Empty for a kernel with no extra hyperparameters.
     const arma::vec& hp_kern_extra_vec() const { return post_precompute_.hp_kern_extra_vec; }
+    const arma::vec& hp_kern_weight_vec() const { return post_precompute_.hp_kern_weight_vec; }
 
-    // The mean model weights, one per basis function, solved in closed form at fit time rather than supplied.
+    // The mean model weights, one per basis function, solved in closed form at fit time unless given.
     const arma::vec& hp_beta_vec() const { return post_precompute_.hp_beta_vec; }
 
     // The mean model, whose basis hp_beta_vec multiplies in basis(x)'s column order.
@@ -257,7 +269,8 @@ class GpPosterior {
     // v = Sigma^-1 (f_data_train - Basis hp_beta_vec), (n_row), so mean(x) = basis(x)^T hp_beta_vec + hp_sig2_k k_*^T
     // v, with k_* the kernel's correlation between the training rows and f(x), and Sigma the training covariance with
     // its nugget and noise. Gradient-enhanced, the row of each point's value is followed by those of its derivatives,
-    // if it has any, in the units of x (KernMatRowLayout.hpp). Conditioning on observations appends their rows.
+    // if it has any, in the units of x (KernMatRowLayout.hpp). The points with derivatives come first, in the order of
+    // TrainingData::idx_train_w_der_vec where it is given. Conditioning on observations appends their rows.
     const arma::vec& lin_sol_sigma_residual_vec() const { return post_precompute_.lin_sol_sigma_residual_vec; }
 
     // ── What this posterior can answer ───────────────────────────────────────
@@ -266,25 +279,28 @@ class GpPosterior {
 
     // Whether the variance can include the mean model variance (PosteriorOptions::include_mean_model_var). False for
     // one without the variance data, conditioned on observations since its build, or loaded from a cache file of
-    // format 1.0 or saved again from one; true with no mean model weights, which leave that variance zero.
+    // format 1.0 or saved again from one; true with no solved mean model weights, which leave that variance zero.
     bool has_mean_model_var_data() const { return post_precompute_.has_mean_model_var_data(); }
 
     // ── Provenance ───────────────────────────────────────────────────────────
-    // Which fit produced this. Its kernel id selects the kernel every query evaluates, the joint posterior and samples
-    // read cond_max, conditioning reads kmat_eta and the noise record, and a re-save stamps the new file with it.
+    // Which fit produced this. Its kernel_spec selects the kernel every query evaluates, PosteriorModelInfo.hpp says
+    // what else reads it, and a re-save stamps the new file with it.
     const cache::PosteriorModelInfo& post_model_info() const { return post_model_info_; }
 
-    // The kernel the fit used, and the one every query above evaluates.
-    kernel::KernelId kernel_id() const { return post_model_info_.kernel_id; }
+    // The kernel the fit used, and the one every query above evaluates; kernel_name names it.
+    const KernelSpec& kernel_spec() const { return post_model_info_.kernel_spec; }
+    std::string kernel_name() const { return kern_fun().kernel_name(); }
 
     // The model options the fit used, as far as the posterior records them: the kernel, the mean model, the symmetry,
     // cond_max and both eigenvalue bounds. A field the record leaves unset, as a file of format 1.0 may, keeps its
     // default.
     ModelOptions model_options() const {
         ModelOptions model_opts;
-        model_opts.kernel_id = post_model_info_.kernel_id;
+        model_opts.kernel_spec = post_model_info_.kernel_spec;
         model_opts.has_mean_model_constant = post_precompute_.mean_model.has_constant;
         model_opts.mean_model_degree_vec = post_precompute_.mean_model.degree_vec;
+        model_opts.mean_model_power_ndim_nterm_mat = post_precompute_.mean_model.power_ndim_nterm_mat;
+        if (post_precompute_.mean_model.has_fixed_weights) model_opts.hp_beta_fixed_vec = post_precompute_.hp_beta_vec;
         model_opts.symmetry_spec = post_precompute_.symmetry_spec;
         if (post_model_info_.cond_max > 0.0) model_opts.cond_max = post_model_info_.cond_max;
         if (post_model_info_.kmat_eig_max_ub_method != EigMaxUbMethod::End)
@@ -311,7 +327,15 @@ class GpPosterior {
 #endif
 
    private:
-    const kernel::KernelBase& kern_fun() const { return kernel::kernel_by_id(post_model_info_.kernel_id); }
+    const kernel::KernelBase& kern_fun() const { return *kern_fun_ptr_; }
+
+    // The noise variance added to a query's variances, for PosteriorOptions::include_noise.
+    PosteriorResult add_noise(PosteriorResult posterior_result, const PosteriorOptions& post_opts) const {
+        if (post_opts.include_noise)
+            posterior_result.var_post_vec += gpflash::detail::calc_new_measurement_noise_var(
+                    post_model_info_, "PosteriorOptions::include_noise", "GpPosterior::eval");
+        return posterior_result;
+    }
 
     // A matrix as a one-slice cube, a view of the same memory: one group of points, or of its standard normals.
     static arma::cube as_one_group_cube(const arma::mat& mat) {
@@ -326,6 +350,7 @@ class GpPosterior {
 
     gpflash::detail::PosteriorPrecompute post_precompute_;
     cache::PosteriorModelInfo post_model_info_;
+    std::shared_ptr<const kernel::KernelBase> kern_fun_ptr_;  // never changed, so copies of the posterior share it
 };
 
 #if GPFLASH_HAVE_POSTERIOR_CACHE

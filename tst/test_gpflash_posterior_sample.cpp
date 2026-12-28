@@ -48,7 +48,7 @@ gpflash::GpPosterior make_test_posterior(const bool is_odd_symmetry = false) {
     hp_val_struct.hp_gamma_vec = {0.9, 0.7};
     hp_val_struct.hp_sig2_k = 1.8;
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = KernelId::Matern52;
+    model_opts.kernel_spec = KernelId::Matern52;
     model_opts.mean_model_degree_vec = {1};
     if (is_odd_symmetry) {
         model_opts.symmetry_spec.mirror_sign_vec = {-1.0, 1.0};

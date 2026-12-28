@@ -14,6 +14,7 @@
 #include "gpflash/core/StringFormat.hpp"                   // to_formatted_string
 #include "gpflash/inputs/KernMatRowLayout.hpp"             // KernMatRowLayout, make_kern_mat_row_layout
 #include "gpflash/inputs/SymmetrySpec.hpp"                 // SymmetrySpec, which to_symmetry_kind reads
+#include "gpflash/posterior_cache/KernelTermEncoding.hpp"  // calc_n_stored_kern_term
 #include "gpflash/posterior_cache/PosteriorModelInfo.hpp"  // PosteriorModelInfo, its checker and its summary
 
 namespace gpflash {
@@ -39,20 +40,25 @@ struct CacheInfo {
     // False for a mean-only cache file.
     bool has_variance_data = false;
     // Whether the file holds L_Sigma^-1 Basis, which the mean model variance reads. False for a file without the
-    // variance data or without mean model weights, and for one of format 1.0 or saved again from one. It says what
-    // the file holds: GpPosterior::has_mean_model_var_data() is true with no weights, which leave that variance zero.
+    // variance data or without solved mean model weights, and for one of format 1.0 or saved again from one. It says
+    // what the file holds: GpPosterior::has_mean_model_var_data() is true with none solved, which leaves that variance
+    // zero.
     bool has_mean_model_var_data = false;
 
     // The model's size, so the cost of a refit is readable without loading the arrays.
     int n_train = 0;
     int n_dim = 0;      // a query point's dimension
-    int n_feature = 0;  // rows the kernel evaluates on, which a feature map raises above n_dim
+    int n_feature = 0;  // rows the kernel evaluates on, as GpPosterior::n_feature
     // Whether the model is gradient-enhanced. A file of a minor version before 1.2 has no such slot and reads as false.
     bool has_f_grad = false;
     // The points and the inputs with derivatives, as counted by KernMatRowLayout: both 0 for a gradient-free model, and
     // n_train and n_dim from a gradient-enhanced file of format 1.2.
     int n_train_w_der = 0;
-    int n_dim_w_der = 0;
+    int n_der = 0;
+    // Whether the file lists the points or the inputs with derivatives, as TrainingData does, because they are not the
+    // first ones. Both are false in a file of a minor version before 1.4.
+    bool has_idx_train_w_der_vec = false;
+    bool has_idx_dim_w_der_vec = false;
 
     // The writing GpFlash release, for diagnostics only: never compared on load.
     int version_major = 0;
@@ -67,16 +73,24 @@ struct CacheInfo {
     // The fitted signal variance, which the load path reads from here rather than recomputing.
     double hp_sig2_k = 0.0;
 
+    // The terms of a sum of products of kernels, held in post_model_info.kernel_spec; 0 for one kernel, as in a file
+    // of a minor version before 1.4.
+    int n_kern_term = 0;
+
     // The mean model's constant column; its degrees are stored with the arrays.
     bool has_mean_model_constant = true;
+    // The mean model's products of powers, and whether its weights were given rather than solved. Both are 0 in a file
+    // of a minor version before 1.4.
+    int n_mean_model_term = 0;
+    bool has_fixed_mean_model_weights = false;
 
     SymmetryKind symmetry_kind = SymmetryKind::None;  // the mirror itself is stored with the arrays
 
     std::string note;  // whatever the writer passed to save_precompute; empty when none
 
-    // The rows of the saved model's Sigma.
+    // The rows of the saved model's Sigma: how many, not which points and inputs they are of, which the arrays hold.
     KernMatRowLayout kern_mat_row_layout() const {
-        return gpflash::detail::make_kern_mat_row_layout(n_train, n_dim, n_train_w_der, n_dim_w_der);
+        return gpflash::detail::make_kern_mat_row_layout(n_train, n_dim, n_train_w_der, n_der);
     }
 };
 
@@ -87,6 +101,12 @@ inline void check_cache_info(const CacheInfo& cache_info, const char* caller) {
     gpflash::detail::check_non_negative_count(
             cache_info.format_minor_version, "CacheInfo::format_minor_version", caller);
     gpflash::detail::check_positive_count(cache_info.n_train, "CacheInfo::n_train", caller);
+    gpflash::detail::check_non_negative_count(cache_info.n_mean_model_term, "CacheInfo::n_mean_model_term", caller);
+    if (cache_info.n_kern_term != detail::calc_n_stored_kern_term(cache_info.post_model_info.kernel_spec))
+        throw ErrorInvalidInput(
+                gpflash::detail::error_prefix(caller, "CacheInfo::n_kern_term") + " is "
+                + std::to_string(cache_info.n_kern_term) + ", but PosteriorModelInfo::kernel_spec holds "
+                + std::to_string(detail::calc_n_stored_kern_term(cache_info.post_model_info.kernel_spec)) + ".");
     if (cache_info.has_mean_model_var_data && !cache_info.has_variance_data)
         throw ErrorInvalidInput(
                 gpflash::detail::error_prefix(caller, "CacheInfo::has_mean_model_var_data")
@@ -115,7 +135,9 @@ inline void check_cache_info(const CacheInfo& cache_info, const char* caller) {
                 cache_info.post_model_info.is_sig2_f_grad_estimated, "PosteriorModelInfo::is_sig2_f_grad_estimated");
         refuse_without_f_grad(cache_info.has_sig2_f_grad_vec, "CacheInfo::has_sig2_f_grad_vec");
         refuse_without_f_grad(cache_info.n_train_w_der != 0, "CacheInfo::n_train_w_der");
-        refuse_without_f_grad(cache_info.n_dim_w_der != 0, "CacheInfo::n_dim_w_der");
+        refuse_without_f_grad(cache_info.n_der != 0, "CacheInfo::n_der");
+        refuse_without_f_grad(cache_info.has_idx_train_w_der_vec, "CacheInfo::has_idx_train_w_der_vec");
+        refuse_without_f_grad(cache_info.has_idx_dim_w_der_vec, "CacheInfo::has_idx_dim_w_der_vec");
     } else {
         const auto check_count_w_der = [caller](const int count, const int count_max, const char* field_name) {
             if (count < 1 || count > count_max)
@@ -124,7 +146,7 @@ inline void check_cache_info(const CacheInfo& cache_info, const char* caller) {
                         + "; expected 1 to " + std::to_string(count_max) + ".");
         };
         check_count_w_der(cache_info.n_train_w_der, cache_info.n_train, "CacheInfo::n_train_w_der");
-        check_count_w_der(cache_info.n_dim_w_der, cache_info.n_dim, "CacheInfo::n_dim_w_der");
+        check_count_w_der(cache_info.n_der, cache_info.n_dim, "CacheInfo::n_der");
     }
     // The derivatives' flag and vector agree too, and the vector has one variance per input with derivatives.
     if (cache_info.has_sig2_f_grad_vec != !cache_info.post_model_info.sig2_f_grad_vec.is_empty())
@@ -134,7 +156,7 @@ inline void check_cache_info(const CacheInfo& cache_info, const char* caller) {
     if (cache_info.has_sig2_f_grad_vec) {
         gpflash::detail::check_vec_len(
                 cache_info.post_model_info.sig2_f_grad_vec,
-                static_cast<arma::uword>(cache_info.n_dim_w_der),
+                static_cast<arma::uword>(cache_info.n_der),
                 "PosteriorModelInfo::sig2_f_grad_vec",
                 caller);
         if (cache_info.post_model_info.is_sig2_f_grad_estimated)
@@ -217,7 +239,7 @@ inline std::string to_f_grad_summary_string(const CacheInfo& cache_info) {
     if (!cache_info.kern_mat_row_layout().has_every_der())
         count_str = to_formatted_string(
                 "%d of %d inputs at %d of %d points",
-                cache_info.n_dim_w_der,
+                cache_info.n_der,
                 cache_info.n_dim,
                 cache_info.n_train_w_der,
                 cache_info.n_train);
@@ -244,6 +266,8 @@ inline std::string to_summary_string(const CacheInfo& cache_info, const std::str
             "  variance data       %s\n"
             "  mean model var data %s\n"
             "  mean model constant %s\n"
+            "  mean model products %d\n"
+            "  mean model weights  %s\n"
             "  symmetry            %s\n"
             "  signal variance     %.6g\n"
             "  written by GpFlash  %d.%d.%d\n"
@@ -258,6 +282,8 @@ inline std::string to_summary_string(const CacheInfo& cache_info, const std::str
             cache_info.has_variance_data ? "yes (mean, variance, both gradients)" : "no (mean and its gradient only)",
             cache_info.has_mean_model_var_data ? "yes" : "no",
             cache_info.has_mean_model_constant ? "yes" : "no",
+            cache_info.n_mean_model_term,
+            cache_info.has_fixed_mean_model_weights ? "given" : "solved",
             detail::to_symmetry_name(cache_info.symmetry_kind),
             cache_info.hp_sig2_k,
             cache_info.version_major,

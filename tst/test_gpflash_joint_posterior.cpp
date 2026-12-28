@@ -36,11 +36,12 @@
 #include <random>
 #include <string>
 
+#include "GpFlashKernelReference.hpp"
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/kernels/KernelDispatch.hpp"          // kernel_by_id
 #include "gpflash/posterior_build/PosteriorBuild.hpp"  // make_posterior
 #include "gpflash/posterior_eval/GpPosterior.hpp"      // GpPosterior, JointPosteriorEval
-#include "gpflash/training/EvalMllDispatch.hpp"        // eval_mll, for the reference's nugget
+#include "gpflash/training/EvalMll.hpp"                // eval_mll, for the reference's nugget
 
 using gpflash::kernel::KernelId;
 using gpflash_test::draw_normal;
@@ -129,7 +130,7 @@ JointCase make_joint_case(
     test_case.hp_val_struct.hp_gamma_vec = {0.72, 0.81, 0.65};
     test_case.hp_val_struct.hp_kern_extra_vec = arma::vec(1.3 * arma::ones<arma::vec>(kern_fun.n_hp_kern_extra(kNdim)));
     test_case.hp_val_struct.hp_sig2_k = 2.7;
-    test_case.model_opts.kernel_id = model_case.kernel_id;
+    test_case.model_opts.kernel_spec = model_case.kernel_id;
     test_case.model_opts.mean_model_degree_vec = {1};
     if (model_case.symmetry_kind != SymmetryKind::None) {
         test_case.model_opts.symmetry_spec.mirror_sign_vec = {-1.0, 1.0, 1.0};
@@ -201,7 +202,7 @@ double calc_grad_fd_rel_err(const gpflash::GpPosterior& posterior, const arma::c
                                                    .d_obj_d_x_post_ndim_njoint_ngroup_cube;
     const gpflash::JointPosteriorOptions no_grad_opts =
             make_joint_post_opts(/*keep_grad_data=*/false, /*add_cov_nugget=*/true);
-    const double fd_step = calc_fd_step(posterior.kernel_id());
+    const double fd_step = calc_fd_step(posterior.kernel_spec().kernel_id());
     arma::cube d_obj_d_x_post_fd_cube(arma::size(d_obj_d_x_post_cube));
     for (arma::uword i_elem = 0; i_elem < X_cube.n_elem; ++i_elem) {
         arma::cube X_step_cube = X_cube;
@@ -218,26 +219,19 @@ double calc_grad_fd_rel_err(const gpflash::GpPosterior& posterior, const arma::c
 
 // ── 1) The dense reference ───────────────────────────────────────────────────
 
-// The squared exponential written out, and under a symmetry model k_sym(x, y) = k(x, y) + parity_sign k(x, y_mirror),
-// y_mirror being y with the signs of its flipped dimensions reversed.
+// The squared exponential, and under a symmetry model k_sym(x, y) = k(x, y) + parity_sign k(x, y_mirror), y_mirror
+// being y with the signs of its flipped dimensions reversed.
 arma::mat calc_sq_exp_kern_mat(
         const arma::mat& A_ndim_na_mat,
         const arma::mat& B_ndim_nb_mat,
         const arma::vec& hp_gamma_vec,
         const gpflash::SymmetrySpec& symmetry_spec) {
-    auto calc_sq_exp_val = [&](const arma::vec& a_vec, const arma::vec& b_vec) {
-        const arma::vec rdot_vec = hp_gamma_vec % (a_vec - b_vec);
-        return std::exp(-0.5 * arma::dot(rdot_vec, rdot_vec));
-    };
-    arma::mat K_na_nb_mat(A_ndim_na_mat.n_cols, B_ndim_nb_mat.n_cols);
-    for (arma::uword i_a = 0; i_a < A_ndim_na_mat.n_cols; ++i_a)
-        for (arma::uword i_b = 0; i_b < B_ndim_nb_mat.n_cols; ++i_b) {
-            K_na_nb_mat(i_a, i_b) = calc_sq_exp_val(A_ndim_na_mat.col(i_a), B_ndim_nb_mat.col(i_b));
-            if (symmetry_spec.is_on())
-                K_na_nb_mat(i_a, i_b) += symmetry_spec.parity_sign()
-                        * calc_sq_exp_val(A_ndim_na_mat.col(i_a),
-                                          symmetry_spec.mirror_sign_vec % B_ndim_nb_mat.col(i_b));
-        }
+    arma::mat K_na_nb_mat = gpflash_test::calc_kmat_ref(KernelId::SqExp, A_ndim_na_mat, B_ndim_nb_mat, hp_gamma_vec);
+    if (symmetry_spec.is_on()) {
+        const arma::mat B_mirror_ndim_nb_mat = B_ndim_nb_mat.each_col() % symmetry_spec.mirror_sign_vec;
+        K_na_nb_mat += symmetry_spec.parity_sign()
+                * gpflash_test::calc_kmat_ref(KernelId::SqExp, A_ndim_na_mat, B_mirror_ndim_nb_mat, hp_gamma_vec);
+    }
     return K_na_nb_mat;
 }
 
@@ -263,7 +257,7 @@ bool test_cov_vs_dense(const char* name, const SymmetryKind symmetry_kind, const
     const arma::mat& X_train_mat = test_case.train_data.X_ndim_ntrain_mat;
     const arma::mat K_train_mat = calc_kern_mat(X_train_mat, X_train_mat);
     const arma::mat Sigma_mat = hp_sig2_k * (K_train_mat + kmat_eta * arma::diagmat(K_train_mat.diag()))
-            + (symmetry_spec.is_on() ? 1.0 + kmat_eta : 1.0) * test_case.train_data.sig2_f_val
+            + (symmetry_spec.is_on() ? 1.0 + kmat_eta : 1.0) * test_case.train_data.sig2_f_val.sig2()
                     * arma::eye(kNtrain, kNtrain);
     const arma::mat Sigma_inv_mat = arma::inv_sympd(Sigma_mat);
     // An odd model has no mean model, so its prior mean is zero.
@@ -614,7 +608,7 @@ bool test_shared_points_match_copies(
     // Independently of the copies: central differences, each shared point moved in every group at once.
     const gpflash::JointPosteriorOptions no_grad_opts =
             make_joint_post_opts(/*keep_grad_data=*/false, /*add_cov_nugget=*/true);
-    const double fd_step = calc_fd_step(posterior.kernel_id());
+    const double fd_step = calc_fd_step(posterior.kernel_spec().kernel_id());
     arma::mat d_obj_d_x_shared_fd_mat(kNdim, n_shared);
     for (arma::uword i_elem = 0; i_elem < X_shared_mat.n_elem; ++i_elem) {
         arma::mat X_step_mat = X_shared_mat;

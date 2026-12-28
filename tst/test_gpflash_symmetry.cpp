@@ -13,6 +13,7 @@
 #include <random>
 #include <string>
 
+#include "GpFlashKernelReference.hpp"
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/assembly/SymmetryMatrix.hpp"
 #include "gpflash/inputs/SymmetrySpec.hpp"
@@ -22,7 +23,7 @@
 #include "gpflash/posterior_build/PosteriorBuild.hpp"  // make_posterior, load_posterior_verified
 #include "gpflash/posterior_cache/CacheInputHash.hpp"  // calc_posterior_input_hash
 #include "gpflash/posterior_eval/GpPosterior.hpp"
-#include "gpflash/training/EvalMllDispatch.hpp"
+#include "gpflash/training/EvalMll.hpp"
 #if GPFLASH_HAVE_POSTERIOR_CACHE
 #include "gpflash/posterior_cache/PosteriorCache.hpp"  // peek_info
 #endif
@@ -61,41 +62,6 @@ arma::mat calc_symmetry_kmat_lower(
             kern_common_rdot_mirror_packed_vec_out,
             K_sym_mat_lower);
     return K_sym_mat_lower;
-}
-
-// One cosine-free closed form, the squared exponential on a scaled squared distance.
-double calc_sq_exp(const double rdot_sq_norm) { return std::exp(-0.5 * rdot_sq_norm); }
-
-// k(x_a, x_b) from each base kernel's closed form in raw inputs, independent of the library's feature maps.
-double calc_kern_ref(
-        const gpflash::kernel::KernelId kernel_id,
-        const arma::vec& x_a_vec,
-        const arma::vec& x_b_vec,
-        const arma::vec& hp_gamma_vec,
-        const arma::vec& hp_kern_extra_vec) {
-    double rdot_sq_norm = 0.0, amplitude_sin_sq_sum = 0.0;
-    for (arma::uword i_dim = 0; i_dim < hp_gamma_vec.n_elem; ++i_dim) {
-        const double r_dim = x_a_vec(i_dim) - x_b_vec(i_dim);
-        const double rdot_dim = hp_gamma_vec(i_dim) * r_dim;
-        rdot_sq_norm += rdot_dim * rdot_dim;
-        if (kernel_id == gpflash::kernel::KernelId::Periodic) {
-            const double sin_theta = std::sin(arma::datum::pi * rdot_dim);
-            amplitude_sin_sq_sum += hp_kern_extra_vec(i_dim) * hp_kern_extra_vec(i_dim) * sin_theta * sin_theta;
-        }
-    }
-
-    double kern_val = calc_sq_exp(rdot_sq_norm);
-    if (kernel_id == gpflash::kernel::KernelId::Matern52) {
-        const double sqrt5_rdot_norm = std::sqrt(5.0 * rdot_sq_norm);
-        kern_val = (1.0 + sqrt5_rdot_norm + sqrt5_rdot_norm * sqrt5_rdot_norm / 3.0) * std::exp(-sqrt5_rdot_norm);
-    } else if (kernel_id == gpflash::kernel::KernelId::RatQuad) {
-        const double hp_rho = hp_kern_extra_vec(0);
-        kern_val = std::pow(1.0 + rdot_sq_norm / (2.0 * hp_rho), -hp_rho);
-    } else if (kernel_id == gpflash::kernel::KernelId::Periodic) {
-        kern_val = std::exp(-2.0 * amplitude_sin_sq_sum);
-    }
-
-    return kern_val;
 }
 
 // The base kernels these tests run a symmetry model on: one with each kind of extras, and Matern52, the default kernel.
@@ -177,10 +143,14 @@ bool test_kmat_vs_closed_form(
     arma::uword idx_packed = 0;
     for (int i_col = 0; i_col < n_train; ++i_col) {
         for (int i_row = i_col; i_row < n_train; ++i_row) {
-            const double kern_base = calc_sq_exp(
-                    calc_mirrored_sq_dist(X_ndim_ntrain_mat, i_row, i_col, hp_gamma_vec, no_mirror_sign_vec));
-            const double kern_mirror = calc_sq_exp(calc_mirrored_sq_dist(
-                    X_ndim_ntrain_mat, i_row, i_col, hp_gamma_vec, symmetry_spec.mirror_sign_vec));
+            const double kern_base = gpflash_test::calc_kern_val_ref(
+                    gpflash::kernel::KernelId::SqExp,
+                    calc_mirrored_sq_dist(X_ndim_ntrain_mat, i_row, i_col, hp_gamma_vec, no_mirror_sign_vec),
+                    /*hp_kern_extra_ptr=*/nullptr);
+            const double kern_mirror = gpflash_test::calc_kern_val_ref(
+                    gpflash::kernel::KernelId::SqExp,
+                    calc_mirrored_sq_dist(X_ndim_ntrain_mat, i_row, i_col, hp_gamma_vec, symmetry_spec.mirror_sign_vec),
+                    /*hp_kern_extra_ptr=*/nullptr);
             const double kern_sym_ref = kern_base + parity_sign * kern_mirror;
 
             const double kern_err = std::fabs(K_sym_mat_lower(i_row, i_col) - kern_sym_ref);
@@ -292,7 +262,7 @@ bool test_rejects_degenerate_spec(const char* name) {
     hp_val_struct.hp_gamma_vec = arma::vec{1.0, 1.0};
     hp_val_struct.hp_sig2_k = 1.0;
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = gpflash::kernel::KernelId::SqExp;
+    model_opts.kernel_spec = gpflash::kernel::KernelId::SqExp;
     model_opts.symmetry_spec = no_flip_spec;
     const bool eval_mll_rejects_no_flip =
             gpflash_test::rejects([&] { gpflash::eval_mll(train_data, hp_val_struct, model_opts); });
@@ -336,7 +306,7 @@ bool test_mll_hp_grad_vs_fd(
     const gpflash::TrainingData train_data =
             gpflash_test::make_train_data(X_ndim_ntrain_mat, f_val_train_vec, sig2_f_val);
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = kernel_id;
+    model_opts.kernel_spec = kernel_id;
     model_opts.cond_max = 1.0e3;
     model_opts.symmetry_spec.mirror_sign_vec = arma::vec{1.0, -1.0, -1.0};
     model_opts.symmetry_spec.is_even_symmetry = is_even_symmetry;
@@ -347,7 +317,7 @@ bool test_mll_hp_grad_vs_fd(
         model_opts.mean_model_degree_vec = arma::uvec{0, 1, 0};
     }
     const double parity_sign = is_even_symmetry ? 1.0 : -1.0;
-    const bool is_noise_free = gpflash::detail::classify_noise_request(sig2_f_val) == gpflash::NoiseRequest::NoiseFree;
+    const bool is_noise_free = sig2_f_val == 0.0;
     const double hp_sig2_k = is_noise_free ? 1.0 : 2.3;
     // Several periods across these points curve the periodic MLL enough that the step's truncation error exceeds the
     // tolerance, and a tenth of the step clears it.
@@ -413,7 +383,7 @@ bool test_posterior_vs_dense_reference(
     hp_val_struct.hp_kern_extra_vec = hp_kern_extra_vec;
     hp_val_struct.hp_sig2_k = hp_sig2_k;
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = kernel_id;
+    model_opts.kernel_spec = kernel_id;
     model_opts.cond_max = 1.0e6;
     model_opts.symmetry_spec.mirror_sign_vec = mirror_sign_vec;
     model_opts.symmetry_spec.is_even_symmetry = is_even_symmetry;
@@ -434,8 +404,10 @@ bool test_posterior_vs_dense_reference(
     // mirror is applied to the raw point, so no feature map is re-derived through the code under test.
     const auto calc_kern_sym = [&](const arma::vec& x_a_vec, const arma::vec& x_b_vec) {
         const arma::vec x_b_mirrored_vec = mirror_sign_vec % x_b_vec;
-        const double kern_base = calc_kern_ref(kernel_id, x_a_vec, x_b_vec, hp_gamma_vec, hp_kern_extra_vec);
-        const double kern_mirror = calc_kern_ref(kernel_id, x_a_vec, x_b_mirrored_vec, hp_gamma_vec, hp_kern_extra_vec);
+        const double kern_base =
+                gpflash_test::calc_kmat_ref(kernel_id, x_a_vec, x_b_vec, hp_gamma_vec, hp_kern_extra_vec)(0, 0);
+        const double kern_mirror = gpflash_test::calc_kmat_ref(
+                kernel_id, x_a_vec, x_b_mirrored_vec, hp_gamma_vec, hp_kern_extra_vec)(0, 0);
         return kern_base + parity_sign * kern_mirror;
     };
 
@@ -549,7 +521,7 @@ bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId ker
     hp_val_struct.hp_kern_extra_vec = make_hp_kern_extra_vec(kernel_id, n_dim);
     hp_val_struct.hp_sig2_k = 1.7;
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = kernel_id;
+    model_opts.kernel_spec = kernel_id;
     model_opts.symmetry_spec.mirror_sign_vec = {1.0, -1.0, 1.0};
     model_opts.symmetry_spec.is_even_symmetry = is_even_symmetry;
     // The odd model's one mean model weight is on x_1, the flipped dimension's odd power.
@@ -600,7 +572,7 @@ bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId ker
                                        hp_val_struct,
                                        model_opts,
                                        /*n_post_cond_obs_max=*/0,
-                                       train_data.sig2_f_val,
+                                       train_data.sig2_f_val.sig2(),
                                        /*sig2_f_grad=*/0.0)
             != gpflash::cache::calc_posterior_input_hash(
                                        kernel_id,
@@ -609,7 +581,7 @@ bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId ker
                                        hp_val_struct,
                                        model_opts_other_parity,
                                        /*n_post_cond_obs_max=*/0,
-                                       train_data.sig2_f_val,
+                                       train_data.sig2_f_val.sig2(),
                                        /*sig2_f_grad=*/0.0);
 
     // Without a mirror the parity is never read, so it must not reach the hash either: a request that drops the mirror
@@ -625,7 +597,7 @@ bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId ker
                                                       hp_val_struct,
                                                       model_opts_no_mirror,
                                                       /*n_post_cond_obs_max=*/0,
-                                                      train_data.sig2_f_val,
+                                                      train_data.sig2_f_val.sig2(),
                                                       /*sig2_f_grad=*/0.0)
             == gpflash::cache::calc_posterior_input_hash(
                                                       kernel_id,
@@ -634,7 +606,7 @@ bool test_cache_round_trip(const char* name, const gpflash::kernel::KernelId ker
                                                       hp_val_struct,
                                                       model_opts_no_mirror_flag_flipped,
                                                       /*n_post_cond_obs_max=*/0,
-                                                      train_data.sig2_f_val,
+                                                      train_data.sig2_f_val.sig2(),
                                                       /*sig2_f_grad=*/0.0);
     const gpflash::cache::SymmetryKind expected_symmetry_kind =
             is_even_symmetry ? gpflash::cache::SymmetryKind::Even : gpflash::cache::SymmetryKind::Odd;
@@ -687,7 +659,7 @@ bool test_posterior_grad_vs_fd(
     hp_val_struct.hp_kern_extra_vec = make_hp_kern_extra_vec(kernel_id, n_dim);
     hp_val_struct.hp_sig2_k = 1.7;
     gpflash::ModelOptions model_opts;
-    model_opts.kernel_id = kernel_id;
+    model_opts.kernel_spec = kernel_id;
     model_opts.cond_max = 1.0e6;
     // Two flipped dimensions and one preserved, so a sign applied to the wrong set cannot pass.
     model_opts.symmetry_spec.mirror_sign_vec = arma::vec{1.0, -1.0, -1.0};
@@ -782,7 +754,7 @@ bool test_fit_end_to_end(const char* name) {
     const gpflash::TrainingData train_data =
             gpflash_test::make_train_data(X_ndim_ntrain_mat, f_val_train_vec, /*sig2_f_val=*/0.0);
     gpflash::OptzOptions optz_opts;
-    optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::Matern52;
+    optz_opts.model_options.kernel_spec = gpflash::kernel::KernelId::Matern52;
     optz_opts.model_options.symmetry_spec.mirror_sign_vec = arma::vec{1.0, -1.0};
     optz_opts.model_options.symmetry_spec.is_even_symmetry = true;  // matching the data above
 
@@ -852,11 +824,11 @@ bool test_rejects_unsupported_base_kernel(const char* name) {
     const gpflash::TrainingData train_data = gpflash_test::make_train_data(
             X_ndim_ntrain_mat, arma::vec(X_ndim_ntrain_mat.n_cols, arma::fill::ones), /*sig2_f_val=*/0.0);
     gpflash::OptzOptions optz_opts;
-    optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::Linear;
+    optz_opts.model_options.kernel_spec = gpflash::kernel::KernelId::Linear;
     optz_opts.model_options.symmetry_spec = symmetry_spec;
     const bool fit_rejects_linear =
             gpflash_test::rejects([&] { gpflash::select_hp_with_max_mll(train_data, optz_opts); });
-    optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::SqExp;
+    optz_opts.model_options.kernel_spec = gpflash::kernel::KernelId::SqExp;
     optz_opts.model_options.symmetry_spec = wrong_len_spec;
     const bool fit_rejects_wrong_len =
             gpflash_test::rejects([&] { gpflash::select_hp_with_max_mll(train_data, optz_opts); });
@@ -923,7 +895,7 @@ bool test_rejects_training_point_on_mirror_plane(const char* name) {
     const gpflash::TrainingData train_data = gpflash_test::make_train_data(
             X_on_plane_mat, arma::vec(X_on_plane_mat.n_cols, arma::fill::ones), /*sig2_f_val=*/0.0);
     gpflash::OptzOptions optz_opts;
-    optz_opts.model_options.kernel_id = gpflash::kernel::KernelId::SqExp;
+    optz_opts.model_options.kernel_spec = gpflash::kernel::KernelId::SqExp;
     optz_opts.model_options.symmetry_spec = odd_spec;
     optz_opts.model_options.has_mean_model_constant = false;
     const bool fit_rejects_on = gpflash_test::rejects([&] { gpflash::select_hp_with_max_mll(train_data, optz_opts); });
@@ -933,7 +905,7 @@ bool test_rejects_training_point_on_mirror_plane(const char* name) {
     const auto build_and_condition_agree =
             [&](const gpflash::kernel::KernelId kernel_id, const double x_refused, const double x_accepted) {
                 gpflash::ModelOptions model_opts;
-                model_opts.kernel_id = kernel_id;
+                model_opts.kernel_spec = kernel_id;
                 model_opts.symmetry_spec = odd_spec;
                 model_opts.has_mean_model_constant = false;
                 gpflash::HpVal hp_val_struct;

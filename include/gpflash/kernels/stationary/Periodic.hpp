@@ -4,13 +4,14 @@
 #include <armadillo>    // arma::mat, arma::vec
 #include <cmath>        // std::cos, std::sin
 #include <cstddef>      // std::ptrdiff_t
+#include <random>       // std::mt19937_64, for draw_spectral_var
 #include <type_traits>  // std::true_type
 
-#include "gpflash/core/Errors.hpp"                    // gpflash::ErrorInvalidInput
 #include "gpflash/core/Platform.hpp"                  // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD_REDUCTION
 #include "gpflash/kernels/HpGradInputs.hpp"           // HpGradInputs
 #include "gpflash/kernels/KernelStationaryFGrad.hpp"  // KernelStationaryFGrad
-#include "gpflash/kernels/SqExpLoops.hpp"             // SqExpLoops
+#include "gpflash/kernels/ProfileLoops.hpp"           // ProfileLoops
+#include "gpflash/kernels/SqExpProfile.hpp"           // SqExpProfile
 
 namespace gpflash {
 namespace kernel {
@@ -179,18 +180,27 @@ struct PeriodicHrTerms {
     }
 
     // hr_vec at r_vec = x' - x_i is linear in ydot', so hr_vec . lin_sol_der = ydot' . b_i, and ydot_i . b_i = 0.
-    static void fill_mean_post_b(
-            const int n_dim,
-            const int n_dim_w_der,
-            const double* ydot_train_ptr,
-            const double* hp_gamma_ptr,
-            const double* lin_sol_der_ptr,
-            double* b_ptr) {
-        for (int i_dim = 0; i_dim < n_dim; ++i_dim) {
-            const double scaled_lin_sol_der =
-                    i_dim < n_dim_w_der ? calc_phase_per_r(hp_gamma_ptr[i_dim]) * lin_sol_der_ptr[i_dim] : 0.0;
-            b_ptr[i_dim] = -scaled_lin_sol_der * ydot_train_ptr[n_dim + i_dim];
-            b_ptr[n_dim + i_dim] = scaled_lin_sol_der * ydot_train_ptr[i_dim];
+    GPFLASH_SIMD_CLONES static void fill_mean_post_b(
+            const arma::mat& Ydot_npoint_nfeature_mat,
+            const arma::vec& hp_gamma_vec,
+            const int i_dim,
+            const double* GPFLASH_RESTRICT lin_sol_der_ptr,
+            const std::ptrdiff_t lin_sol_stride,
+            const std::ptrdiff_t n_point_w_der,
+            double* b_ptr_out,
+            const std::ptrdiff_t feature_stride) {
+        const arma::uword idx_cos = static_cast<arma::uword>(i_dim);
+        const arma::uword idx_sin = hp_gamma_vec.n_elem + idx_cos;
+        const double phase_per_r = calc_phase_per_r(hp_gamma_vec(idx_cos));
+        const double* GPFLASH_RESTRICT ydot_cos_ptr = Ydot_npoint_nfeature_mat.colptr(idx_cos);
+        const double* GPFLASH_RESTRICT ydot_sin_ptr = Ydot_npoint_nfeature_mat.colptr(idx_sin);
+        double* GPFLASH_RESTRICT b_cos_ptr = b_ptr_out + static_cast<std::ptrdiff_t>(idx_cos) * feature_stride;
+        double* GPFLASH_RESTRICT b_sin_ptr = b_ptr_out + static_cast<std::ptrdiff_t>(idx_sin) * feature_stride;
+        GPFLASH_OMP_SIMD
+        for (std::ptrdiff_t i_point = 0; i_point < n_point_w_der; ++i_point) {
+            const double scaled_lin_sol_der = phase_per_r * lin_sol_der_ptr[i_point * lin_sol_stride];
+            b_cos_ptr[i_point] = -scaled_lin_sol_der * ydot_sin_ptr[i_point];
+            b_sin_ptr[i_point] = scaled_lin_sol_der * ydot_cos_ptr[i_point];
         }
     }
     // sum_i q_i hr_l, of which each term is a product of the query and the point: q_sum is not read.
@@ -210,9 +220,10 @@ struct PeriodicHrTerms {
 // k = exp(-2 sum_d hp_amplitude_d^2 sin^2(theta_d)),   theta_d = pi hp_gamma_d r_d,   r_d = x_id - x_jd.
 //
 // In raw x that sum is no function of the scaled distance. Placing each coordinate on a circle of radius
-// hp_amplitude_d, at the per-point phase 2 pi hp_gamma_d x_d, makes it one: k = exp(-0.5 ||rdot_vec||^2), so the loops
-// are the squared exponential's. The feature map and the derivatives through it (PeriodicHrTerms) are the kernel's own.
-class Periodic final : public SqExpLoops<KernelStationaryFGrad<PeriodicHrTerms>> {
+// hp_amplitude_d, at the per-point phase 2 pi hp_gamma_d x_d, makes it one: k = exp(-0.5 ||rdot_vec||^2), so the
+// formulas are the squared exponential's. The feature map and the derivatives through it (PeriodicHrTerms) are the
+// kernel's own.
+class Periodic final : public ProfileLoops<KernelStationaryFGrad<PeriodicHrTerms>, SqExpProfile> {
    public:
     const char* kernel_name() const override { return "periodic"; }
     KernelId kernel_id() const override { return KernelId::Periodic; }
@@ -224,17 +235,16 @@ class Periodic final : public SqExpLoops<KernelStationaryFGrad<PeriodicHrTerms>>
         return arma::join_cols(arma::ones<arma::vec>(mirror_sign_vec.n_elem), mirror_sign_vec);
     }
 
+    // On the circles this is the squared exponential, whose lambda is 1.
+    double draw_spectral_var(std::mt19937_64& /*rng*/, const double* /*hp_kern_extra_ptr*/) const override {
+        return 1.0;
+    }
+
     // One amplitude per input dimension.
     int n_hp_kern_extra(const int n_dim_input) const override { return n_dim_input; }
 
-    // Two feature axes per input dimension, so the input width is half the evaluation width.
-    int calc_n_dim_input(const int n_feature) const override {
-        if (n_feature < 0 || n_feature % 2 != 0)
-            throw gpflash::ErrorInvalidInput(
-                    "gpflash::kernel::Periodic::calc_n_dim_input: the evaluation dimension must be "
-                    "nonnegative and even, with one cosine and one sine axis per input dimension.");
-        return n_feature / 2;
-    }
+    // One cosine and one sine axis per input dimension.
+    int calc_n_feature(const int n_dim_input) const override { return 2 * n_dim_input; }
 
     // ── Seeding this kernel's fit ─────────────────────────────────────────────
     // hp_gamma is an inverse period and the MLL is multimodal in it, so the shared start 1 / stddev(X_d) is
@@ -328,44 +338,35 @@ class Periodic final : public SqExpLoops<KernelStationaryFGrad<PeriodicHrTerms>>
             const int idx_a,
             const int idx_b_begin,
             const int idx_b_end,
-            const double* GPFLASH_RESTRICT A_ptr,
-            double* GPFLASH_RESTRICT d_mll_d_hp_gamma_ptr,
-            double* GPFLASH_RESTRICT d_mll_d_hp_kern_extra_ptr) const override {
-        add_hp_gamma_and_amplitude_grad_contribution</*kHasMirror=*/false>(
-                hp_grad_inputs,
-                idx_a,
-                idx_b_begin,
-                idx_b_end,
-                A_ptr,
-                nullptr,
-                d_mll_d_hp_gamma_ptr,
-                d_mll_d_hp_kern_extra_ptr);
-    }
-
-    // The same at the pair (x_a, S x_b), for the mirrored term of a symmetry model. Negating x_bl keeps its cosine
-    // and negates its sine, so only the sine and the separation take the sign.
-    void add_hp_grad_contribution_mirrored(
-            const HpGradInputs& hp_grad_inputs,
-            const int idx_a,
-            const int idx_b_begin,
-            const int idx_b_end,
-            const double* GPFLASH_RESTRICT A_ptr,
-            const arma::vec& mirror_sign_vec,
-            double* GPFLASH_RESTRICT d_mll_d_hp_gamma_ptr,
-            double* GPFLASH_RESTRICT d_mll_d_hp_kern_extra_ptr) const override {
-        add_hp_gamma_and_amplitude_grad_contribution</*kHasMirror=*/true>(
-                hp_grad_inputs,
-                idx_a,
-                idx_b_begin,
-                idx_b_end,
-                A_ptr,
-                mirror_sign_vec.memptr(),
-                d_mll_d_hp_gamma_ptr,
-                d_mll_d_hp_kern_extra_ptr);
+            const double* A_ptr,
+            const double* mirror_sign_ptr,
+            double* d_mll_d_hp_gamma_ptr,
+            double* d_mll_d_hp_kern_extra_ptr) const override {
+        if (mirror_sign_ptr)
+            add_hp_gamma_and_amplitude_grad_contribution</*kHasMirror=*/true>(
+                    hp_grad_inputs,
+                    idx_a,
+                    idx_b_begin,
+                    idx_b_end,
+                    A_ptr,
+                    mirror_sign_ptr,
+                    d_mll_d_hp_gamma_ptr,
+                    d_mll_d_hp_kern_extra_ptr);
+        else
+            add_hp_gamma_and_amplitude_grad_contribution</*kHasMirror=*/false>(
+                    hp_grad_inputs,
+                    idx_a,
+                    idx_b_begin,
+                    idx_b_end,
+                    A_ptr,
+                    nullptr,
+                    d_mll_d_hp_gamma_ptr,
+                    d_mll_d_hp_kern_extra_ptr);
     }
 
    private:
-    // Both sums over [idx_b_begin, idx_b_end), the second point mirrored where kHasMirror is set. The mirror is a
+    // Both sums over [idx_b_begin, idx_b_end), the second point mirrored where kHasMirror is set: negating x_bl keeps
+    // its cosine and negates its sine, so only the sine and the separation take the sign. The mirror is a
     // template parameter so the unmirrored path carries none of its arithmetic.
     template <bool kHasMirror>
     GPFLASH_SIMD_CLONES static void add_hp_gamma_and_amplitude_grad_contribution(

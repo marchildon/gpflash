@@ -9,7 +9,7 @@ each struct documents its fields.
 
 | Entry point | Kernel from |
 | --- | --- |
-| `select_hp_with_max_mll(train_data, optz_opts)` | `optz_opts.model_options.kernel_id`, resolved once per fit |
+| `select_hp_with_max_mll(train_data, optz_opts)` | `optz_opts.model_options.kernel_spec`, resolved once per fit |
 | `make_posterior_from_fit(train_data, mll_optz_result)` | the result's `ModelOptions`, so the model matches the fit's |
 | `fit_and_make_posterior(train_data, optz_opts)` | as the fit; the whole path in one call |
 
@@ -29,28 +29,18 @@ Each directory depends only on the ones below it.
 
 ## What is searched
 
-`hp_gamma` and `hp_kern_extra` are searched except for the components `OptzOptions::hp_gamma_fixed_vec` and
-`hp_kern_extra_fixed_vec` fix; which variances are follows the sign of `TrainingData::sig2_f_val`, as the package
-README's [Model conventions](../../../README.md#model-conventions) tabulates, or a positive entry of
-`TrainingData::sig2_f_val_vec`, which is known noise, and `OptzOptions::hp_sig2_k_fixed`, which takes `hp_sig2_k` out
-of the search. `TrainingData::sig2_f_grad`, the noise variance on the gradients of the target function, selects its
-block (`Sig2FGrad`) by the same sign rule; its bounds and start are `OptzOptions::hp_sig2_f_grad_lb`, `_ub` and
-`_init`, scaled by the mean square of the gradient data, since rescaling the inputs moves it and not the values'
-residual variance. Every searched parameter is positive and is searched in log space.
+Each block of hyperparameters has one `HpBlockOptions` in `OptzOptions`. `hp_gamma`, `hp_kern_extra` and, for a sum of
+kernels, `hp_kern_weight` are always searched, except for the components that `fixed_val_vec` fixes. Which variances are
+searched follows the noise that `TrainingData` gives, as the package README's [Model
+conventions](../../../README.md#model-conventions) tabulates. Every searched parameter is positive and is searched in
+log space.
 
-**Fixed values.** `hp_sig2_k_fixed`, `hp_gamma_fixed_vec` and `hp_kern_extra_fixed_vec` hold hyperparameters at given
-absolute values, such as a previous fit's, without searching them. A fixed-value vector is empty by default, which fixes
-nothing; otherwise it has one entry per component, or one broadcast over the block, as the bounds do, and an entry > 0
-fixes its component while one < 0 leaves it free. A fixed component takes no entry in the flat vector, so the bounds,
-the start, the kernel's seeding, the Latin-hypercube samples and the priors cover the searched components only; the fit's
-`hp_val_struct` carries the fixed values, and `HpAtBound` reports a fixed component as not at a bound. On noise-free
-data `eval_mll` solves `hp_sig2_k` in closed form, so to reproduce a fit with `hp_sig2_k_fixed` pass it
-`hold_hp_sig2_k = MllOptzResult::is_hp_sig2_k_fixed()`. A fully
-fixed block's bounds and start are not read; with only some components fixed, their entries must still be valid
-positive values, which are ignored. A fixed `hp_kern_extra` component is ignored for a kernel with no extras. The noise
-variances have no fixed-value option, since `TrainingData::sig2_f_val > 0` or `sig2_f_val_vec`, and `sig2_f_grad > 0`,
-already give them as known. A fit that would search nothing, every `hp_gamma` component fixed with no other
-hyperparameter left, is refused: `eval_mll` and `make_posterior` evaluate the model at given hyperparameters directly.
+**Fixed values.** `fixed_val_vec` holds hyperparameters at given values, such as a previous fit's: one per component, or
+a single one for the whole block. `idx_fixed_vec` limits it to the components it lists, so
+`hp_gamma.idx_fixed_vec = {0}` with `hp_gamma.fixed_val_vec = {2.0}` fixes the first alone. A fixed component takes no
+entry in the flat vector, so nothing in the search covers it; the fit's `hp_val_struct` holds its value. To reproduce a
+fit with `hp_sig2_k.fixed_val_vec` on noise-free data, pass `eval_mll` its
+`is_hp_sig2_k_fixed = MllOptzResult::is_hp_sig2_k_fixed()`. A fit with nothing left to search is refused.
 
 `HpOptzLayout` lays the flat vector out as one contiguous block per `HpBlock`, holding a vector block's searched
 components in increasing order; an unsearched block has width 0.
@@ -59,22 +49,24 @@ Append to `HpBlock`, never insert: a recorded fit is sliced back against these o
 `hp_kern_extra` is bounded, seeded and reported as one block of whatever width the kernel declares, so a new
 kernel hyperparameter needs no optimizer change.
 
+In a sum of products of kernels, `hp_gamma` has an entry for each input of each factor, and an option given per input,
+such as `x_scale_vec`, applies to every entry of that input. The copies of a repeated term or factor start apart, since
+equal ones would have equal gradients and stay equal. A `periodic` kernel often needs several starts (`n_ind_optz`), as
+one can miss the period.
+
 ## Priors
 
-`OptzOptions::hp_gamma_prior`, `hp_sig2_k_prior` and `hp_sig2_f_val_prior` each put a prior on every component of their
-block; the first is on the length scale `1 / hp_gamma` (the period, for `Periodic`). `HpPrior::kind` is the
-distribution, GPyTorch's four with the same parameters: `LogNormal` (`ln_mean`, `ln_stddev`), `Gamma` (`concentration`,
-`rate`), `HalfCauchy` (`scale`) and `Normal` (`mean`, `stddev`), the last untruncated at 0, as GPyTorch's is. A `Gamma`
-with `concentration < 1` is unbounded as the quantity goes to 0, so the fit can run to the bound where the quantity is
-smallest, a variance's lower bound or `hp_gamma`'s upper bound, as GPyTorch's does.
-`hp_sig2_f_grad`, the noise variance on the gradients of the target function, takes no prior, as the kernel's extras
-take none. With one set on a searched block, the fit maximizes `ln p(f_data_train | hp) + ln p(hp)`, the log posterior
-of the hyperparameters up to a constant. A density is that of the quantity itself, with no Jacobian term for the log-space search, and in
-absolute units, never scaled by the residual variance. Priors shape only the fit; the posterior built from it does not
-read them. With noise-free data `hp_sig2_k` is solved in closed form, which ignores a prior, so a prior on it is
-refused there; a fixed `hp_sig2_k` (`hp_sig2_k_fixed`) is not searched, so its prior is not read either, and
-`hp_gamma_prior` covers the `hp_gamma` components `hp_gamma_fixed_vec` leaves free.
-`MllOptzResult::mll()` is the MLL alone; `ln_prior_val` and `mll_plus_ln_prior()` give the rest.
+With a prior on a searched block, the fit maximizes the log posterior of the hyperparameters up to a constant,
+`ln p(f_data_train | hp) + ln p(hp)`.
+
+- A block's `prior` applies to each of its components, in absolute units. The one for `hp_gamma` is
+  `OptzOptions::length_scale_prior`, on the length scale `1 / hp_gamma` (the period, for `Periodic`).
+- `HpPrior` has GPyTorch's four distributions: `log_normal(ln_mean, ln_stddev)`, `gamma(concentration, rate)`,
+  `half_cauchy(scale)` and `normal(mean, stddev)`, the last untruncated at 0. The densities are those of the quantity
+  itself, without a Jacobian term for the search in log space.
+- A gamma prior with `concentration < 1` is unbounded as the quantity goes to 0, so the fit can end at a bound.
+- A prior on `hp_sig2_k` is refused where noise-free data gives it in closed form.
+- `MllOptzResult::mll()` is the MLL alone; `ln_prior_val` and `mll_plus_ln_prior()` give the rest.
 
 **Spaces.** `OptzOptions`, `OptzSeeding` and every error message speak natural space. `build_optz_region` takes the
 logarithm once, after checking the bounds in natural space; from there the search is in log space, and
@@ -83,16 +75,16 @@ logarithm once, after checking the bounds in natural space; from there the searc
 **The spread of the inputs.** With `OptzOptions::x_spread_method` or `x_scale_vec`, `search_space/XSpread.hpp` gives
 each input dimension a spread `s_d`, and the fit searches `hp_gamma_d` relative to it. The kernel reads the inputs only
 through `hp_gamma .* (x - x_center)`, so this is a fit on inputs divided by `s` without dividing them: `OptzRegion`
-reads the `hp_gamma` bounds as multiples of `1 / s_d` and starts at `1 / s_d`, `MllOptzObjective` evaluates
-`hp_gamma_prior` at `ln(hp_gamma_d s_d)`, and `run_local_optz` hands NLopt `ln(hp_gamma_d) + ln(s_d)`, so its relative
-step tolerance does not depend on the units. The point, the gradient, the result and every report stay in natural log
-space and the inputs' units. `OptzRegion::x_spread_vec` and `ln_hp_unit_vec` record the spread; both are empty with
-the option off, which leaves every step as it was.
+reads the `hp_gamma` bounds and `init_val_vec` as multiples of `1 / s_d` and otherwise starts at `1 / s_d`,
+`MllOptzObjective` evaluates `length_scale_prior` at `ln(hp_gamma_d s_d)`, and `run_local_optz` hands NLopt
+`ln(hp_gamma_d) + ln(s_d)`, so its relative step tolerance does not depend on the units. The point, the gradient, the
+result and every report stay in natural log space and the inputs' units. `OptzRegion::x_spread_vec` and `ln_hp_unit_vec`
+record the spread; both are empty with the option off, which leaves every step as it was.
 
 `MllOptzObjective` builds every evaluation's factor in one buffer it owns, and with SLSQP keeps the last value-only
 evaluation's factorization: SLSQP evaluates a point value-only in its line search and then asks for the gradient at
 the same point, which then costs only the gradient stage. Keeping it writes the objective, so one objective serves
-one thread at a time, which is how a fit uses it.
+one thread at a time: a fit that runs several optimizations at once builds one objective for each.
 
 ## The three steps of a fit
 
@@ -114,17 +106,18 @@ Every number below is a judgment, not a derivation. The user-tunable ones and th
 | what | value | where |
 | --- | --- | --- |
 | first start, given | `OptzOptions::hp_val_init_struct` where set, in place of the two rows below; clamped into the constraint box when the bounds are enforced | `OptzRegion.hpp` |
-| first start, `hp_gamma` | `1 / stddev(X_d)`; a constant dimension gives 1; `1 / s_d` with a spread | `OptzRegion.hpp` |
+| first start, `hp_gamma` | `hp_gamma.init_val_vec` where set; else `1 / stddev(X_d)`; a constant dimension gives 1; `1 / s_d` with a spread | `OptzRegion.hpp` |
 | the spread `s_d` | the standard deviation, the 5th to 95th percentile range or the median absolute deviation, the last two divided by their value for a standard normal so each equals the standard deviation for normal points; where it is 0, the standard deviation, then 1 | `XSpread.hpp` |
-| first start, other blocks | the `_init` options. While `scale_variance_bounds_by_residual_var` is set (the default), `hp_sig2_k` and `hp_sig2_f_val` are multiples of the residual variance of `f_val_train` about the mean model's least-squares fit, and `hp_sig2_f_grad` of the mean square of the gradient data; each is absolute where its own scale is zero | `OptzRegion.hpp`, `MeanModel.hpp` |
+| first start, other blocks | their `init_val_vec`. While `scale_variance_bounds_by_residual_var` is set (the default), `hp_sig2_k` and `hp_sig2_f_val` are multiples of the residual variance of `f_val_train` about the mean model's least-squares fit, and `hp_sig2_f_grad` of the mean square of the gradient data; each is absolute where its own scale is zero | `OptzRegion.hpp`, `MeanModel.hpp` |
 | remaining `n_ind_optz - 1` starts | Latin-hypercube points over the sampling box, which is the constraint box unless the kernel narrows it | `RunMultistart.hpp`, `LatinHypercube.hpp` |
 | best start candidate, with `n_sampled_start_candidate` > 0 | the lowest objective, without its gradient, over the first start, the default start and `n_sampled_start_candidate` Latin-hypercube points over the sampling box; a candidate that fails numerically is passed over. Its evaluations count among the solve's | `RunMultistart.hpp` |
 | a start that raises a numerical failure, in its MLL or in the backend | recorded with objective `+inf` as `OptzStopReason::Failed`; the fit stands on the rest, and only every start failing raises | `RunMultistart.hpp` |
+| the solver breaks down numerically after it improved on its start | it searches on from its best point, within the same `max_evals`; where that improves nothing, the best point is the result, as `OptzStopReason::RoundoffLimited`. Before any improvement, it is a numerical failure | `OptimizerNlopt.hpp` |
 | two solves reached the same optimum | log-space distance below `SAME_OPTIMUM_LN_DIST` and objectives within `SAME_OPTIMUM_REL_OBJECTIVE` | `OptimumClusters.hpp` |
 | a hyperparameter is at a bound | within `AT_BOUND_REL_TOL` of the bound's span | `ActiveBounds.hpp` |
 | kernel seeding | a kernel overrides `KernelBase::calc_optz_seeding` to move the start and narrow the sampling box; both are clamped into the constraint box | `kernels/OptzSeeding.hpp` |
 
-`use_multistart` and `n_sampled_start_candidate` are rejected with `use_bounds = false`: the sampling box is the
+`n_ind_optz > 1` and `n_sampled_start_candidate` are rejected with `use_bounds = false`: the sampling box is the
 constraint box, which an unconstrained fit does not enforce. They are rejected together too, since a multistart fit
 samples its own starts. An unconstrained fit starts from `hp_val_init_struct` if set, otherwise the default start, and
 never samples.
@@ -140,7 +133,7 @@ neutral half of the seam; `LocalOptzResult` carries only what the backend sees.
 | `Ccsaq` | `LD_CCSAQ` | a different family, to try if `Sqp` struggles |
 
 Both take the analytic gradient and enforce the box natively. `OptzStopReason` says why a solve stopped; only
-`EvalBudgetSpent` is a reason to raise `max_evals`.
+`EvalBudgetSpent` is a reason to raise `local_optz.max_evals`.
 
 ## Reading the result
 
@@ -161,7 +154,20 @@ each started, then a glossary of the terms.
 
 ## Running the independent optimizations in parallel
 
-The `n_ind_optz` optimizations share nothing until their results are combined, so they can run as MPI processes.
+The `n_ind_optz` optimizations share nothing until their results are combined, so they can run at once: on the threads
+of one process, on MPI processes, or both.
+
+### On threads
+
+`n_ind_optz_at_once` runs that many at once, on one thread each, and no more than there are threads or optimizations.
+The default, 1, runs them one after another, each on every thread. Each further one takes `8 n_row^2` bytes for its
+matrix, 32 MB at 2000 rows, and more for a sum of kernels.
+
+It is usually fastest with as many at once as there are threads. It helps small models most, and any size on many cores;
+a few at once on a few cores can be slower for larger models, as the threads left over are idle. The result can differ
+in the last digits from that of one after another, as a BLAS may round differently on another number of threads.
+
+### On MPI processes
 
 1. Compile with `-DGPFLASH_HAVE_MPI=1` and link an MPI library; without it the build has no MPI code. The program
    initializes MPI; GpFlash asks `MPI_Initialized` and runs single-process if it was not called. Initialize with
@@ -186,8 +192,8 @@ select_hp_with_max_mll(train_data, optz_opts, ParallelContext(MPI_COMM_SELF));  
 ```
 
 A fit is a collective over that context: every process must call it, none may skip it, and all must pass the same
-training data and options. The training data, the model options, the three fixed-value options, the priors, the counts that size
-the collectives and `hypercube_sampling_seed` are compared, and a disagreement raises on every process; the other
+training data and options. The training data, the model options, the fixed-value options, the priors, the counts that
+size the collectives and `hypercube_sampling_seed` are compared, and a disagreement raises on every process; the other
 options are not. A process whose own inputs fail a check, or whose start raises anything but a numerical failure,
 rethrows its error, and every other process raises `ErrorPeerFailure`.
 

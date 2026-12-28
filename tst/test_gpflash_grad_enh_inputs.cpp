@@ -6,7 +6,7 @@
 //    3) basis_grad_rows         the mean model basis's derivative rows for a constant and for degrees 1 and 2, and
 //                               the value rows the optimizer's residual variance reads back
 //    4) training_data_checks    the gradient data's shape and finiteness, and no gradient noise without gradient data
-//    5) select_sig2_f_grad      the gradient noise's sign rule, beside the values' own
+//    5) select_sig2_f_grad      the gradient noise in force, known or estimated
 //    6) sigma_noise_pattern     Sigma's diagonal: sigma_f^2 on the value rows, sigma_f_grad^2 on the derivative rows
 //    7) noise_derivatives       diag(Psi) summed by row kind, d(MLL)/d(sigma_k^2) with V on both row kinds, and
 //                               the noise-free test and check on the two variances
@@ -33,7 +33,7 @@
 #include "gpflash/optimization/search_space/HpOptzLayout.hpp"  // the appended block
 #include "gpflash/optimization/search_space/OptzOptions.hpp"   // check_optz_options
 #include "gpflash/posterior_cache/CacheInputHash.hpp"          // calc_posterior_input_hash
-#include "gpflash/training/EvalMllDispatch.hpp"                // eval_mll
+#include "gpflash/training/EvalMll.hpp"                        // eval_mll
 #include "gpflash/training/EvalVariances.hpp"                  // EvalVariances, is_noise_free
 #include "gpflash/training/MllTrainInputs.hpp"                 // build_f_data_train_vec, build_f_val_row_basis_mat
 
@@ -49,16 +49,16 @@ gpflash::TrainingData make_grad_enh_data() {
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = {{0.1, 0.5, 0.9}, {0.2, 0.4, 0.7}};
     train_data.f_val_train_vec = {1.0, 2.0, 3.0};
-    train_data.f_grad_train_ndimwder_ntrainwder_mat = {{10.0, 20.0, 30.0}, {11.0, 21.0, 31.0}};
+    train_data.f_grad_train_nder_ntrainwder_mat = {{10.0, 20.0, 30.0}, {11.0, 21.0, 31.0}};
     return train_data;
 }
 
 // The same points with one derivative, in the first input, at the first two.
 gpflash::TrainingData make_partial_data() {
     gpflash::TrainingData train_data = make_grad_enh_data();
-    train_data.f_grad_train_ndimwder_ntrainwder_mat = {{10.0, 20.0}};
+    train_data.f_grad_train_nder_ntrainwder_mat = {{10.0, 20.0}};
     train_data.n_train_w_der = 2;
-    train_data.n_dim_w_der = 1;
+    train_data.n_der = 1;
     return train_data;
 }
 
@@ -69,7 +69,7 @@ bool test_row_counts(const char* name) {
             && grad_enh_layout.n_dim == 2 && grad_enh_layout.n_row_per_point_w_der() == 3
             && grad_enh_layout.n_row() == 9;
 
-    train_data.f_grad_train_ndimwder_ntrainwder_mat.reset();
+    train_data.f_grad_train_nder_ntrainwder_mat.reset();
     const KernMatRowLayout grad_free_layout = make_kern_mat_row_layout(train_data);
     const bool is_grad_free_right = !grad_free_layout.has_f_grad() && grad_free_layout.n_row() == 3;
 
@@ -96,7 +96,7 @@ bool test_row_maps(const char* name) {
         kern_mat_row_layout.n_train = n_train;
         kern_mat_row_layout.n_dim = n_dim;
         kern_mat_row_layout.n_train_w_der = counts.first;
-        kern_mat_row_layout.n_dim_w_der = counts.second;
+        kern_mat_row_layout.n_der = counts.second;
 
         int idx_row = 0;
         for (int i_train = 0; i_train < n_train; ++i_train) {
@@ -114,19 +114,23 @@ bool test_row_maps(const char* name) {
 
 bool test_f_data_train_vec(const char* name) {
     const gpflash::TrainingData train_data = make_grad_enh_data();
-    const arma::vec f_data_train_vec = gpflash::detail::build_f_data_train_vec(train_data);
+    const arma::vec f_data_train_vec =
+            gpflash::detail::build_f_data_train_vec(train_data, gpflash::detail::make_kern_mat_row_layout(train_data));
     const arma::vec expected_vec = {1.0, 10.0, 11.0, 2.0, 20.0, 21.0, 3.0, 30.0, 31.0};
     const bool is_grad_enh_right = arma::approx_equal(f_data_train_vec, expected_vec, "absdiff", 0.0);
 
     // Gradient-free: the values themselves.
     gpflash::TrainingData grad_free_data = train_data;
-    grad_free_data.f_grad_train_ndimwder_ntrainwder_mat.reset();
-    const arma::vec grad_free_f_data_vec = gpflash::detail::build_f_data_train_vec(grad_free_data);
+    grad_free_data.f_grad_train_nder_ntrainwder_mat.reset();
+    const arma::vec grad_free_f_data_vec = gpflash::detail::build_f_data_train_vec(
+            grad_free_data, gpflash::detail::make_kern_mat_row_layout(grad_free_data));
     const bool is_grad_free_right =
             arma::approx_equal(grad_free_f_data_vec, train_data.f_val_train_vec, "absdiff", 0.0);
 
+    const gpflash::TrainingData partial_data = make_partial_data();
     const bool is_partial_right = arma::approx_equal(
-            gpflash::detail::build_f_data_train_vec(make_partial_data()),
+            gpflash::detail::build_f_data_train_vec(
+                    partial_data, gpflash::detail::make_kern_mat_row_layout(partial_data)),
             arma::vec{1.0, 10.0, 2.0, 20.0, 3.0},
             "absdiff",
             0.0);
@@ -202,22 +206,22 @@ bool test_training_data_checks(const char* name) {
     const bool rejected[] = {
             rejects([&] {
                 gpflash::TrainingData broken = train_data;
-                broken.f_grad_train_ndimwder_ntrainwder_mat = arma::ones<arma::mat>(2, 2);  // one point short
+                broken.f_grad_train_nder_ntrainwder_mat = arma::ones<arma::mat>(2, 2);  // one point short
                 check_training_data(broken, "test");
             }),
             rejects([&] {
                 gpflash::TrainingData broken = train_data;
-                broken.f_grad_train_ndimwder_ntrainwder_mat = arma::ones<arma::mat>(3, 3);  // one dimension too many
+                broken.f_grad_train_nder_ntrainwder_mat = arma::ones<arma::mat>(3, 3);  // one dimension too many
                 check_training_data(broken, "test");
             }),
             rejects([&] {
                 gpflash::TrainingData broken = train_data;
-                broken.f_grad_train_ndimwder_ntrainwder_mat(1, 2) = arma::datum::nan;
+                broken.f_grad_train_nder_ntrainwder_mat(1, 2) = arma::datum::nan;
                 check_training_data(broken, "test");
             }),
             rejects([&] {
                 gpflash::TrainingData broken = train_data;
-                broken.f_grad_train_ndimwder_ntrainwder_mat(0, 1) = arma::datum::inf;
+                broken.f_grad_train_nder_ntrainwder_mat(0, 1) = arma::datum::inf;
                 check_training_data(broken, "test");
             }),
             rejects([&] {
@@ -227,13 +231,13 @@ bool test_training_data_checks(const char* name) {
             }),
             rejects([&] {
                 gpflash::TrainingData broken = train_data;
-                broken.f_grad_train_ndimwder_ntrainwder_mat.reset();
+                broken.f_grad_train_nder_ntrainwder_mat.reset();
                 broken.sig2_f_grad = 1e-3;  // gradient noise without gradient data
                 check_training_data(broken, "test");
             }),
             rejects([&] {
                 gpflash::TrainingData broken = train_data;
-                broken.sig2_f_val_vec = arma::ones<arma::vec>(9);  // one per row of Sigma, not one per point
+                broken.sig2_f_val = arma::ones<arma::vec>(9);  // one per row of Sigma, not one per point
                 check_training_data(broken, "test");
             }),
     };
@@ -250,48 +254,45 @@ bool test_training_data_checks(const char* name) {
     const bool partial_rejected[] = {
             partial_rejects([](TrainingData& broken) { broken.n_train_w_der = 0; }),  // all, but the matrix has two
             partial_rejects([](TrainingData& broken) { broken.n_train_w_der = 1; }),
-            partial_rejects([](TrainingData& broken) { broken.n_dim_w_der = 2; }),
+            partial_rejects([](TrainingData& broken) { broken.n_der = 2; }),
             partial_rejects([](TrainingData& broken) { broken.n_train_w_der = -1; }),
-            partial_rejects([](TrainingData& broken) { broken.n_dim_w_der = -1; }),
+            partial_rejects([](TrainingData& broken) { broken.n_der = -1; }),
             partial_rejects([](TrainingData& broken) {  // one point more than X has
                 broken.n_train_w_der = 4;
-                broken.f_grad_train_ndimwder_ntrainwder_mat.ones(1, 4);
+                broken.f_grad_train_nder_ntrainwder_mat.ones(1, 4);
             }),
             partial_rejects([](TrainingData& broken) {  // one input more than X has
-                broken.n_dim_w_der = 3;
-                broken.f_grad_train_ndimwder_ntrainwder_mat.ones(3, 2);
+                broken.n_der = 3;
+                broken.f_grad_train_nder_ntrainwder_mat.ones(3, 2);
             }),
             partial_rejects([](TrainingData& broken) {
-                broken.sig2_f_grad_vec = {0.1, 0.2};
+                broken.sig2_f_grad = {0.1, 0.2};
             }),  // one per input of X
-            partial_rejects([](TrainingData& broken) { broken.sig2_f_grad_vec = {-0.1}; }),
-            partial_rejects([](TrainingData& broken) {
-                broken.sig2_f_grad_vec = {0.1};
-                broken.sig2_f_grad = 0.1;
-            }),
+            partial_rejects([](TrainingData& broken) { broken.sig2_f_grad = {-0.1}; }),
+            partial_rejects([](TrainingData& broken) { broken.sig2_f_grad = -0.1; }),
             // Each field that describes the gradient data, without it.
             partial_rejects([](TrainingData& broken) {
-                broken.f_grad_train_ndimwder_ntrainwder_mat.reset();
-                broken.n_dim_w_der = 0;
+                broken.f_grad_train_nder_ntrainwder_mat.reset();
+                broken.n_der = 0;
             }),
             partial_rejects([](TrainingData& broken) {
-                broken.f_grad_train_ndimwder_ntrainwder_mat.reset();
+                broken.f_grad_train_nder_ntrainwder_mat.reset();
                 broken.n_train_w_der = 0;
             }),
             partial_rejects([](TrainingData& broken) {
                 broken = make_grad_enh_data();
-                broken.f_grad_train_ndimwder_ntrainwder_mat.reset();
-                broken.sig2_f_grad_vec = {0.1, 0.1};
+                broken.f_grad_train_nder_ntrainwder_mat.reset();
+                broken.sig2_f_grad = {0.1, 0.1};
             }),
     };
     for (const bool is_rejected : partial_rejected) all_rejected = all_rejected && is_rejected;
     gpflash::TrainingData partial_data = make_partial_data();
-    partial_data.sig2_f_grad_vec = {0.1};
+    partial_data.sig2_f_grad = {0.1};
     const bool partial_accepted = gpflash_test::accepts([&] { check_training_data(partial_data, "test"); });
 
     // Per-point noise stays one variance per point with gradient data.
     gpflash::TrainingData per_point_data = train_data;
-    per_point_data.sig2_f_val_vec = {0.1, 0.2, 0.3};
+    per_point_data.sig2_f_val = {0.1, 0.2, 0.3};
     const bool per_point_accepted = gpflash_test::accepts([&] { check_training_data(per_point_data, "test"); });
     return report(name, accepted && all_rejected && per_point_accepted && partial_accepted);
 }
@@ -306,19 +307,18 @@ bool test_select_sig2_f_grad(const char* name) {
     train_data.sig2_f_grad = 2e-3;
     const bool is_fixed_kept = select_sig2_f_grad(train_data, unset, "test") == 2e-3;
     const bool fixed_with_estimate_rejected = rejects([&] { select_sig2_f_grad(train_data, 5e-3, "test"); });
-    train_data.sig2_f_grad = -1.0;
+    train_data.sig2_f_grad = gpflash::NoiseSpec::estimated();
     const bool is_estimate_read = select_sig2_f_grad(train_data, 5e-3, "test") == 5e-3;
     const bool missing_estimate_rejected = rejects([&] { select_sig2_f_grad(train_data, unset, "test"); });
 
     // Known noise per input leaves nothing to estimate.
-    train_data.sig2_f_grad = 0.0;
-    train_data.sig2_f_grad_vec = {0.1, 0.2};
+    train_data.sig2_f_grad = {0.1, 0.2};
     const bool is_per_input_right = select_sig2_f_grad(train_data, unset, "test") == 0.0
             && rejects([&] { select_sig2_f_grad(train_data, 5e-3, "test"); });
 
     // Without gradient data the variance is 0, and an estimate in the hyperparameters is refused.
     gpflash::TrainingData grad_free_data = make_grad_enh_data();
-    grad_free_data.f_grad_train_ndimwder_ntrainwder_mat.reset();
+    grad_free_data.f_grad_train_nder_ntrainwder_mat.reset();
     const bool is_grad_free_zero = select_sig2_f_grad(grad_free_data, unset, "test") == 0.0;
     const bool grad_free_estimate_rejected = rejects([&] { select_sig2_f_grad(grad_free_data, 5e-3, "test"); });
 
@@ -331,7 +331,7 @@ bool test_sigma_noise_pattern(const char* name) {
     // Two points in two dimensions, three rows each. Off-diagonal entries are untouched, so the buffer starts at zero.
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = arma::zeros<arma::mat>(2, 2);
-    train_data.f_grad_train_ndimwder_ntrainwder_mat = arma::zeros<arma::mat>(2, 2);  // present, so three rows per point
+    train_data.f_grad_train_nder_ntrainwder_mat = arma::zeros<arma::mat>(2, 2);  // present, so three rows per point
     const double eta = 0.5, hp_sig2_k = 2.0, sig2_f_val = 0.1, sig2_f_grad = 0.3;
     const arma::vec noise_var_vec = gpflash::detail::calc_noise_var_vec(train_data, sig2_f_val, sig2_f_grad);
     const arma::vec expected_noise_var_vec = {
@@ -339,14 +339,14 @@ bool test_sigma_noise_pattern(const char* name) {
     const bool is_noise_right = arma::approx_equal(noise_var_vec, expected_noise_var_vec, "absdiff", 0.0);
 
     // A noise variance per point takes sig2_f_val's place on that point's value row.
-    train_data.sig2_f_val_vec = {0.7, 0.9};
+    train_data.sig2_f_val = {0.7, 0.9};
     const arma::vec per_point_noise_var_vec = gpflash::detail::calc_noise_var_vec(train_data, sig2_f_val, sig2_f_grad);
     const bool is_per_point_right =
             arma::approx_equal(per_point_noise_var_vec, arma::vec{0.7, 0.3, 0.3, 0.9, 0.3, 0.3}, "absdiff", 0.0);
 
     // A noise variance per input takes sig2_f_grad's place, and a point without derivatives has its value row alone.
-    train_data.sig2_f_val_vec.reset();
-    train_data.sig2_f_grad_vec = {0.3, 0.4};
+    train_data.sig2_f_val = sig2_f_val;
+    train_data.sig2_f_grad = {0.3, 0.4};
     bool is_per_input_right = arma::approx_equal(
             gpflash::detail::calc_noise_var_vec(train_data, sig2_f_val, 0.0),
             arma::vec{0.1, 0.3, 0.4, 0.1, 0.3, 0.4},
@@ -393,7 +393,7 @@ bool test_noise_derivatives(const char* name) {
     // with the noise of each row (calc_noise_var_vec) on the diagonal of V.
     gpflash::TrainingData train_data;
     train_data.X_ndim_ntrain_mat = arma::zeros<arma::mat>(2, 2);
-    train_data.f_grad_train_ndimwder_ntrainwder_mat = arma::zeros<arma::mat>(2, 2);
+    train_data.f_grad_train_nder_ntrainwder_mat = arma::zeros<arma::mat>(2, 2);
     const arma::vec noise_var_vec = gpflash::detail::calc_noise_var_vec(train_data, 0.5, 0.25);
     const double d_mll_d_hp_sig2_k = gpflash::detail::calc_d_mll_d_hp_sig2_k(1.0, psi_diag_vec, noise_var_vec, 2.0);
     const bool is_sig2_k_right = d_mll_d_hp_sig2_k == -8.5;
@@ -405,9 +405,9 @@ bool test_noise_derivatives(const char* name) {
     const bool is_noisy_with_grad_noise = !gpflash::detail::is_noise_free(train_data, eval_variances);
     eval_variances.sig2_f_grad = 0.0;
     gpflash::TrainingData per_input_data = train_data;
-    per_input_data.sig2_f_grad_vec = {0.0, 0.0};
+    per_input_data.sig2_f_grad = {0.0, 0.0};
     const bool is_noise_free_with_zeros = gpflash::detail::is_noise_free(per_input_data, eval_variances);
-    per_input_data.sig2_f_grad_vec = {0.0, 1e-3};
+    per_input_data.sig2_f_grad = {0.0, 1e-3};
     const bool is_noisy_per_input = !gpflash::detail::is_noise_free(per_input_data, eval_variances);
     eval_variances.sig2_f_grad = -1.0;
     const bool unresolved_rejected = rejects([&] { gpflash::detail::check_eval_variances(eval_variances, "test"); });
@@ -446,10 +446,10 @@ bool test_hp_optz_layout_block(const char* name) {
 
     // The block's bounds and start are checked where it is searched, and ignored where it is not.
     gpflash::OptzOptions bad_bounds_opts;
-    bad_bounds_opts.hp_sig2_f_grad_lb = 1.0;
-    bad_bounds_opts.hp_sig2_f_grad_ub = 1e-3;
+    bad_bounds_opts.hp_sig2_f_grad.lb_vec = 1.0;
+    bad_bounds_opts.hp_sig2_f_grad.ub_vec = 1e-3;
     gpflash::OptzOptions bad_init_opts;
-    bad_init_opts.hp_sig2_f_grad_init = -1.0;
+    bad_init_opts.hp_sig2_f_grad.init_val_vec = -1.0;
     const bool bad_bounds_rejected =
             rejects([&] { gpflash::detail::check_optz_options(bad_bounds_opts, both_layout, "test"); });
     const bool bad_init_rejected =
@@ -496,7 +496,7 @@ bool test_hp_at_bound_report(const char* name) {
 bool test_input_hash(const char* name) {
     const gpflash::TrainingData grad_enh_data = make_grad_enh_data();
     gpflash::TrainingData grad_free_data = grad_enh_data;
-    grad_free_data.f_grad_train_ndimwder_ntrainwder_mat.reset();
+    grad_free_data.f_grad_train_nder_ntrainwder_mat.reset();
     const gpflash::ModelOptions model_opts;
     const gpflash::mean::MeanModel mean_model = gpflash::mean::make_mean_model(model_opts, 2, "test");
     gpflash::HpVal hp_val_struct;
@@ -523,7 +523,7 @@ bool test_input_hash(const char* name) {
             && calc_hash(pinned_data, 0.0) == 4241055936512073196ULL;
     // GE: the gradient data and its noise are both in it.
     gpflash::TrainingData other_grad_data = grad_enh_data;
-    other_grad_data.f_grad_train_ndimwder_ntrainwder_mat(1, 2) += 1.0;
+    other_grad_data.f_grad_train_nder_ntrainwder_mat(1, 2) += 1.0;
     const bool is_grad_enh_distinct = calc_hash(grad_enh_data, 0.0) != calc_hash(grad_free_data, 0.0)
             && calc_hash(grad_enh_data, 0.0) != calc_hash(other_grad_data, 0.0)
             && calc_hash(grad_enh_data, 0.0) != calc_hash(grad_enh_data, 0.5);
@@ -540,17 +540,17 @@ bool test_input_hash(const char* name) {
     // The counts in force are in it, 0 and the largest alike, so one matrix read as 2 x 3 and as 3 x 2 differs.
     gpflash::TrainingData explicit_data = grad_enh_data;
     explicit_data.n_train_w_der = 3;
-    explicit_data.n_dim_w_der = 2;
+    explicit_data.n_der = 2;
     gpflash::TrainingData per_input_data = grad_enh_data;
-    per_input_data.sig2_f_grad_vec = {0.1, 0.2};
+    per_input_data.sig2_f_grad = {0.1, 0.2};
     gpflash::TrainingData wide_data;
     wide_data.X_ndim_ntrain_mat = arma::ones<arma::mat>(3, 3);
     wide_data.f_val_train_vec = {1.0, 2.0, 3.0};
-    wide_data.f_grad_train_ndimwder_ntrainwder_mat = arma::ones<arma::mat>(2, 3);
-    wide_data.n_dim_w_der = 2;
+    wide_data.f_grad_train_nder_ntrainwder_mat = arma::ones<arma::mat>(2, 3);
+    wide_data.n_der = 2;
     gpflash::TrainingData tall_data = wide_data;
-    tall_data.f_grad_train_ndimwder_ntrainwder_mat = arma::ones<arma::mat>(3, 2);
-    tall_data.n_dim_w_der = 0;
+    tall_data.f_grad_train_nder_ntrainwder_mat = arma::ones<arma::mat>(3, 2);
+    tall_data.n_der = 0;
     tall_data.n_train_w_der = 2;
     const bool is_count_hash_right = calc_training_data_hash(grad_enh_data) == calc_training_data_hash(explicit_data)
             && calc_training_data_hash(grad_enh_data) != calc_training_data_hash(per_input_data)
@@ -559,12 +559,12 @@ bool test_input_hash(const char* name) {
     // The cache's hash sees them the same way. It is pinned, since saved files hold it: with every derivative, as from
     // format 1.2 on, and with some of them and their noise per input, as from 1.3 on.
     gpflash::TrainingData pinned_grad_data = pinned_data;
-    pinned_grad_data.f_grad_train_ndimwder_ntrainwder_mat = {{1.0, 2.0, 3.0}, {4.0, 5.0, 6.0}};
+    pinned_grad_data.f_grad_train_nder_ntrainwder_mat = {{1.0, 2.0, 3.0}, {4.0, 5.0, 6.0}};
     gpflash::TrainingData pinned_partial_data = pinned_data;
-    pinned_partial_data.f_grad_train_ndimwder_ntrainwder_mat = {{1.0, 2.0}};
+    pinned_partial_data.f_grad_train_nder_ntrainwder_mat = {{1.0, 2.0}};
     pinned_partial_data.n_train_w_der = 2;
-    pinned_partial_data.n_dim_w_der = 1;
-    pinned_partial_data.sig2_f_grad_vec = {0.25};
+    pinned_partial_data.n_der = 1;
+    pinned_partial_data.sig2_f_grad = {0.25};
     const bool is_cache_hash_right = calc_hash(pinned_grad_data, 0.5) == 3490555474072816328ULL
             && calc_hash(pinned_partial_data, 0.0) == 11712992190584950283ULL
             && calc_hash(grad_enh_data, 0.0) == calc_hash(explicit_data, 0.0)

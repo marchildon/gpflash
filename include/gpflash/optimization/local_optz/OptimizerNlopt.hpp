@@ -103,7 +103,8 @@ inline double calc_objective_for_nlopt(const unsigned n, const double* x, double
 }
 
 // Minimize `objective_fun` from `ln_hp_init_vec` inside [lb_vec, ub_vec], which NLopt enforces as native bound
-// constraints, reading +/-inf as "no bound". Convergence is by relative step and relative objective change.
+// constraints, reading +/-inf as "no bound". Convergence is by relative step and relative objective change. Throws
+// ErrorNumericalFailure where the solver breaks down before it finds a lower objective than the start's.
 //
 // ln_hp_unit_vec, where not empty, is the logarithm of the unit each entry is measured in (OptzRegion::ln_hp_unit_vec):
 // NLopt then searches x + ln_hp_unit_vec, so its relative step tolerance does not depend on the inputs' units, and the
@@ -131,39 +132,59 @@ inline LocalOptzResult run_local_optz(
     const arma::vec ub_search_vec = is_shifted ? arma::vec(ub_vec + ln_hp_unit_vec) : ub_vec;
     const arma::vec ln_hp_search_init_vec = is_shifted ? arma::vec(ln_hp_init_vec + ln_hp_unit_vec) : ln_hp_init_vec;
 
-    nlopt::opt opt(to_nlopt_algorithm(optz_opts.numerical_optz_algorithm), n_hp_optz);
+    nlopt::opt opt(to_nlopt_algorithm(optz_opts.local_optz.algorithm), n_hp_optz);
     NloptCallbackPayload payload{is_shifted ? &shifted_objective_fun : &objective_fun, nullptr};
     opt.set_min_objective(&calc_objective_for_nlopt, &payload);
     opt.set_lower_bounds(std::vector<double>(lb_search_vec.begin(), lb_search_vec.end()));
     opt.set_upper_bounds(std::vector<double>(ub_search_vec.begin(), ub_search_vec.end()));
-    opt.set_xtol_rel(optz_opts.rel_step_tol);
-    opt.set_ftol_rel(optz_opts.rel_obj_tol);
-    opt.set_maxeval(optz_opts.max_evals);
+    opt.set_xtol_rel(optz_opts.local_optz.rel_step_tol);
+    opt.set_ftol_rel(optz_opts.local_optz.rel_obj_tol);
 
     std::vector<double> ln_hp_nlopt_vec(ln_hp_search_init_vec.begin(), ln_hp_search_init_vec.end());
     double objective_val_nlopt = std::numeric_limits<double>::infinity();
     nlopt::result nlopt_result = nlopt::FAILURE;
     bool is_roundoff_limited = false;
-    try {
-        nlopt_result = opt.optimize(ln_hp_nlopt_vec, objective_val_nlopt);
-    } catch (const nlopt::roundoff_limited&) {
-        // NLopt stopped at its best point; nlopt_result stays FAILURE, so the reason is recorded here.
-        is_roundoff_limited = true;
-    } catch (const nlopt::forced_stop&) {
-        // Nothing here asks NLopt to stop, so reaching this is a defect rather than a bad start.
-        if (payload.pending_error) std::rethrow_exception(payload.pending_error);
-        throw;
-    } catch (const std::runtime_error& nlopt_error) {
-        // Where the objective raised, restore the original so it reaches the caller with its type intact.
-        if (payload.pending_error) std::rethrow_exception(payload.pending_error);
-        // Otherwise it is NLopt's own failure, already flattened to runtime_error: this start is numerically
-        // unusable, which is the one recoverable outcome, so it is named as that here.
-        throw ErrorNumericalFailure(
-                std::string("run_local_optz: the optimizer failed at this start (") + nlopt_error.what() + ").");
-    } catch (...) {
-        // A malformed problem or an allocation failure: a defect, not a bad start.
-        if (payload.pending_error) std::rethrow_exception(payload.pending_error);
-        throw;
+    int n_eval = 0;
+    bool is_restarted = false;
+    bool is_search_done = false;
+    // One pass, unless the solver breaks down numerically, as SLSQP does when its approximate Hessian becomes singular.
+    // NLopt has then written its best point, and a new pass from there starts with a new Hessian.
+    while (!is_search_done) {
+        is_search_done = true;
+        const std::vector<double> ln_hp_pass_init_vec = ln_hp_nlopt_vec;
+        opt.set_maxeval(optz_opts.local_optz.max_evals - n_eval);  // the budget is for all passes together
+        try {
+            nlopt_result = opt.optimize(ln_hp_nlopt_vec, objective_val_nlopt);
+        } catch (const nlopt::roundoff_limited&) {
+            // NLopt stopped at its best point; nlopt_result stays FAILURE, so the reason is recorded here.
+            is_roundoff_limited = true;
+        } catch (const nlopt::forced_stop&) {
+            // Nothing here asks NLopt to stop, so reaching this is a defect rather than a bad start.
+            if (payload.pending_error) std::rethrow_exception(payload.pending_error);
+            throw;
+        } catch (const std::runtime_error&) {
+            // Where the objective raised, restore the original so it reaches the caller with its type intact.
+            if (payload.pending_error) std::rethrow_exception(payload.pending_error);
+            // Otherwise it is the solver's own breakdown. NLopt's message is left out: it blames an iteration limit
+            // that is not set. A pass that moved found a lower objective.
+            const bool has_moved = ln_hp_nlopt_vec != ln_hp_pass_init_vec;
+            if (!has_moved && !is_restarted)
+                throw ErrorNumericalFailure(
+                        "run_local_optz: the optimizer broke down numerically at this start, before it found a lower "
+                        "objective.");
+            if (!has_moved)
+                is_roundoff_limited = true;  // a new Hessian did not help either: keep the best point
+            else if (n_eval + opt.get_numevals() >= optz_opts.local_optz.max_evals)
+                nlopt_result = nlopt::MAXEVAL_REACHED;
+            else
+                is_search_done = false;
+            is_restarted = true;
+        } catch (...) {
+            // A malformed problem or an allocation failure: a defect, not a bad start.
+            if (payload.pending_error) std::rethrow_exception(payload.pending_error);
+            throw;
+        }
+        n_eval += opt.get_numevals();
     }
 
     local_optz_result.ln_hp_vec = arma::vec(ln_hp_nlopt_vec.data(), n_hp_optz);  // copy out of the std::vector
@@ -174,7 +195,7 @@ inline LocalOptzResult run_local_optz(
     // Taken from the search rather than re-evaluated, which would cost a factorization. Valid on the
     // roundoff-limited path too, since NLopt assigns before it throws.
     local_optz_result.objective_val = objective_val_nlopt;
-    local_optz_result.n_eval = opt.get_numevals();
+    local_optz_result.n_eval = n_eval;
     local_optz_result.stop_reason =
             is_roundoff_limited ? OptzStopReason::RoundoffLimited : to_optz_stop_reason(nlopt_result);
 

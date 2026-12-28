@@ -9,20 +9,19 @@
 #pragma once
 
 #include <armadillo>
-#include <utility>  // std::move
 
 #include "gpflash/core/Errors.hpp"              // the field checks below compose
 #include "gpflash/core/Platform.hpp"            // GPFLASH_CHECK
 #include "gpflash/inputs/EigMaxUbMethod.hpp"    // EigMaxUbMethod
 #include "gpflash/linear_algebra/Cholesky.hpp"  // solve_chol_forward_vec, solve_chol_forward_mat, calc_ln_det_from_chol
-#include "gpflash/mean/MeanModelWeights.hpp"    // calc_mean_model_weights, calc_lin_sol_L_residual_vec
+#include "gpflash/mean/MeanModelWeights.hpp"    // MeanModelWeights, calc_mean_model_weights
 
 namespace gpflash {
 namespace detail {
 
 struct CholTerms {
-    arma::vec hp_beta_vec;                      // (n_basis) the mean model weights, the same solve on either path
-    double mean_model_eta = 0.0;                // the nugget on their Gram matrix; 0 with one weight or none
+    // The mean model weights and the nugget on their Gram matrix, the same solve on either path.
+    mean::detail::MeanModelWeights mean_model_weights;
     arma::vec lin_sol_L_residual_vec;           // L^-1 (f_data_train - Basis hp_beta_vec), the paper's v_res^(1/2)
     double lin_sol_L_residual_sq_norm = 0.0;    // its squared norm
     arma::mat lin_sol_L_Basis_nrow_nbasis_mat;  // L^-1 Basis, the forward solve the weights were read off
@@ -34,8 +33,10 @@ struct CholTerms {
 
 // Postcondition.
 inline void check_chol_terms(const CholTerms& chol_terms, const char* caller) {
-    check_all_finite_vals(chol_terms.hp_beta_vec, "CholTerms::hp_beta_vec", caller);
-    check_finite_non_negative_val(chol_terms.mean_model_eta, "CholTerms::mean_model_eta", caller);
+    check_all_finite_vals(
+            chol_terms.mean_model_weights.hp_beta_vec, "CholTerms::mean_model_weights.hp_beta_vec", caller);
+    check_finite_non_negative_val(
+            chol_terms.mean_model_weights.mean_model_eta, "CholTerms::mean_model_weights.mean_model_eta", caller);
     check_positive_count(
             static_cast<int>(chol_terms.lin_sol_L_residual_vec.n_elem), "CholTerms::lin_sol_L_residual_vec", caller);
     check_all_finite_vals(chol_terms.lin_sol_L_residual_vec, "CholTerms::lin_sol_L_residual_vec", caller);
@@ -64,14 +65,12 @@ inline CholTerms calc_chol_terms(
     const arma::mat& lin_sol_L_Basis_nrow_nbasis_mat = chol_terms.lin_sol_L_Basis_nrow_nbasis_mat;
 
     // The mean model weights
-    mean::detail::MeanModelWeights mean_model_weights = mean::detail::calc_mean_model_weights(
+    chol_terms.mean_model_weights = mean::detail::calc_mean_model_weights(
             lin_sol_L_f_data_train_vec, lin_sol_L_Basis_nrow_nbasis_mat, cond_max, mean_model_eig_max_ub_method);
-    chol_terms.hp_beta_vec = std::move(mean_model_weights.hp_beta_vec);
-    chol_terms.mean_model_eta = mean_model_weights.mean_model_eta;
 
     // Calculate remaining terms
     chol_terms.lin_sol_L_residual_vec = mean::detail::calc_lin_sol_L_residual_vec(
-            lin_sol_L_f_data_train_vec, lin_sol_L_Basis_nrow_nbasis_mat, chol_terms.hp_beta_vec);
+            lin_sol_L_f_data_train_vec, lin_sol_L_Basis_nrow_nbasis_mat, chol_terms.mean_model_weights.hp_beta_vec);
     chol_terms.lin_sol_L_residual_sq_norm =
             arma::dot(chol_terms.lin_sol_L_residual_vec, chol_terms.lin_sol_L_residual_vec);
     chol_terms.ln_det = calc_ln_det_from_chol(L_mat_lower);

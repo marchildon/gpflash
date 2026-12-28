@@ -12,7 +12,7 @@
 #include "gpflash/optimization/MultistartReport.hpp"
 #include "gpflash/optimization/multistart/OptimumClusters.hpp"  // SAME_OPTIMUM_LN_DIST
 #include "gpflash/optimization/multistart/RunMultistart.hpp"    // fill_ind_optz_column_inplace, IndOptzOutcome
-#include "gpflash/optimization/search_space/HpOptzLayout.hpp"   // build_hp_optz_layout, for the layout a report reads
+#include "gpflash/optimization/search_space/HpOptzLayout.hpp"   // HpOptzLayout, the layout a report reads
 
 using gpflash::LocalOptzResult;
 using gpflash::MllOptzResult;

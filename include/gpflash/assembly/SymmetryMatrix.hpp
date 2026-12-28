@@ -19,8 +19,8 @@
  *
  * A gradient-enhanced model does not use the split: its mirrored term is added to the filled base K, below.
  *
- * The base kernel is evaluated twice per pair; beyond that it supplies only the feature-space mirror and the
- * mirrored gradients KernelBase declares.
+ * The base kernel is evaluated twice per pair; beyond that it supplies only the feature-space mirror and the mirrored
+ * term's gradients (KernelBase's mirror_sign_ptr).
  */
 #pragma once
 
@@ -318,7 +318,7 @@ inline void add_symmetry_kmat_with_f_grad_lower_tri(
     const int n_train = static_cast<int>(Ydot_nfeature_ntrain_mat.n_cols);
     const int n_row = static_cast<int>(K_mat_lower.n_rows);
     // The kernel's contract.
-    const std::ptrdiff_t n_scratch = static_cast<std::ptrdiff_t>(n_train) * (kern_mat_row_layout.n_dim_w_der + 3);
+    const std::ptrdiff_t n_scratch = static_cast<std::ptrdiff_t>(n_train) * (kern_mat_row_layout.n_der + 3);
     const arma::mat Ydot_ntrain_nfeature_mat = Ydot_nfeature_ntrain_mat.t();
 
     double* packed_ptr = nullptr;
@@ -388,13 +388,13 @@ inline arma::mat calc_symmetry_kern_diag_hp_grad_mat(
                 (n_hp_kern_extra > 0) ? d_kern_diag_d_hp_vec.memptr() + n_dim : nullptr;
 
         d_kern_diag_d_hp_vec.zeros();
-        kern_fun.add_hp_grad_contribution_mirrored(
+        kern_fun.add_hp_grad_contribution(
                 hp_grad_inputs,
                 i_train,
                 i_train,
                 i_train + 1,
                 &diag_weight,
-                symmetry_spec.mirror_sign_vec,
+                symmetry_spec.mirror_sign_vec.memptr(),
                 d_kern_diag_d_hp_vec.memptr(),
                 d_kern_diag_d_hp_kern_extra_ptr);
         d_kern_diag_d_hp_ntrain_nhp_mat.row(i_train) = d_kern_diag_d_hp_vec.t();
@@ -435,7 +435,7 @@ inline arma::mat calc_symmetry_kern_diag_hp_grad_with_f_grad_mat(
         for (int i_blk_row = 0; i_blk_row < kern_mat_row_layout.n_row_of_point(i_train); ++i_blk_row) {
             adjoint_blk_mat(i_blk_row, i_blk_row) = 1.0;
             d_kern_diag_d_hp_vec.zeros();
-            kern_fun.add_hp_grad_contribution_mirrored_with_f_grad(
+            kern_fun.add_hp_grad_contribution_with_f_grad(
                     hp_grad_inputs,
                     i_train,
                     i_train,
@@ -443,7 +443,7 @@ inline arma::mat calc_symmetry_kern_diag_hp_grad_with_f_grad_mat(
                     factors.kern_common_rdot,
                     factors.kern_common_rdot2,
                     factors.kern_common_rdot3,
-                    symmetry_spec.mirror_sign_vec,
+                    symmetry_spec.mirror_sign_vec.memptr(),
                     contraction_scratch_vec.memptr(),
                     d_kern_diag_d_hp_vec.memptr(),
                     d_kern_diag_d_hp_kern_extra_ptr);
