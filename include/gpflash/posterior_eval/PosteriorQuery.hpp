@@ -30,7 +30,9 @@
 #include "gpflash/assembly/PosteriorCovariance.hpp"         // calc_cross_kern_vec, calc_cross_kern_mat
 #include "gpflash/assembly/SymmetryMatrix.hpp"              // calc_mirrored_point_vec, calc_mirrored_points_mat
 #include "gpflash/core/Errors.hpp"                          // ErrorInvalidInput
+#include "gpflash/core/PerformanceConstants.hpp"            // PERF_POST_VAR_BLOCK_N_ELEM, PERF_POST_VAR_QUERY_BLOCK_MIN
 #include "gpflash/core/Platform.hpp"                        // GPFLASH_CHECK
+#include "gpflash/core/ThreadLimit.hpp"                     // ScopedThreadLimit, calc_n_thread_post_var
 #include "gpflash/inputs/HpVal.hpp"                         // calc_hp_kern_extra_ptr
 #include "gpflash/kernels/KernelBase.hpp"                   // kernel::KernelBase
 #include "gpflash/linear_algebra/Cholesky.hpp"              // the solve_chol_* triangular solves

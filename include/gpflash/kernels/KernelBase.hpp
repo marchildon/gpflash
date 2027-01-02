@@ -81,6 +81,10 @@ class KernelBase {
     // and accepts a mirror_sign_ptr below.
     virtual bool is_symmetrizable() const { return false; }
 
+    // Whether k reads its inputs only through ||hp_gamma_vec .* (x_i_vec - x_j_vec)||, so that
+    // d(k)/d(gamma_l) = gamma_l (x_il - x_jl)^2 c^(rdot).
+    virtual bool is_radial() const { return false; }
+
     // The length of a scaled point: one entry per input unless the kernel maps its points.
     virtual int calc_n_feature(const int n_dim_input) const { return n_dim_input; }
 

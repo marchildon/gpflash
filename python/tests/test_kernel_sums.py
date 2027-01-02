@@ -177,6 +177,7 @@ def test_warning_names_the_input(data):
     optz_opts = gpflash.OptzOptions()
     kernel = KernelSpec("matern_5_2", dims=[0, 1]) * KernelSpec("rat_quad", dims=[1, 2])
     optz_opts.model_options.kernel_spec = kernel
+    optz_opts.x_spread_method = gpflash.XSpreadMethod.None_
     # A function of input 2 alone, in units that put its best hp_gamma, the last entry, near twice the upper bound.
     X_small_mat = X_train_mat * np.array([1.0, 1.0, 1e-3])
     hp_val_init_struct = gpflash.HpVal()

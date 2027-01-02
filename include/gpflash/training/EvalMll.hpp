@@ -4,6 +4,8 @@
  *   check_eval_mll_inputs   every check the evaluation depends on except the mean model's
  *   detail::eval_mll        checked, kernel given as an instance
  *   gpflash::eval_mll       the public one, which makes the kernel of model_opts
+ *   gpflash::eval_mll_with_metric_grad
+ *                           the same with the MLL gradient and the derivative with respect to the kernel's metric
  *
  * Every caller but the optimizer's inner loop uses these.
  */
@@ -17,6 +19,7 @@
 #include "gpflash/kernels/ModelKernel.hpp"        // make_model_kernel
 #include "gpflash/training/EvalVariances.hpp"     // EvalVariances, check_eval_variances, is_hp_sig2_k_closed_form
 #include "gpflash/training/MllFactorization.hpp"  // eval_mll_inputs_unchecked
+#include "gpflash/training/MllMetricGrad.hpp"     // check_metric_grad_applies
 #include "gpflash/training/MllResult.hpp"         // MllResult
 #include "gpflash/training/MllTrainInputs.hpp"    // build_mll_train_inputs
 
@@ -52,14 +55,16 @@ inline void check_eval_mll_inputs(
 
 // ── Checked evaluation ───────────────────────────────────────────────────────
 
-// Checks every input, then runs the unchecked evaluation.
+// Checks every input, then runs the unchecked evaluation. has_metric_grad, which needs eval_grad, adds
+// MllHpGrad::d_mll_d_metric_ndim_ndim_mat.
 inline MllResult eval_mll(
         const kernel::KernelBase& kern_fun,
         const TrainingData& train_data,
         const HpVal& hp_val_struct,
         const ModelOptions& model_opts,
         const bool eval_grad,
-        const bool is_hp_sig2_k_fixed = false) {
+        const bool is_hp_sig2_k_fixed = false,
+        const bool has_metric_grad = false) {
     // The training data first, so a fault in it is named as that rather than as a noise that cannot be resolved.
     check_training_data(train_data, "eval_mll");
     EvalVariances eval_variances;
@@ -73,8 +78,24 @@ inline MllResult eval_mll(
     // The row layout, the kernel's center, the mean model and its basis at the training points.
     const MllTrainInputs mll_train_inputs = build_mll_train_inputs(kern_fun, train_data, model_opts, "eval_mll");
 
+    if (has_metric_grad)
+        check_metric_grad_applies(
+                kern_fun,
+                hp_val_struct,
+                model_opts,
+                train_data,
+                mll_train_inputs.kern_mat_row_layout,
+                "eval_mll_with_metric_grad");
+
     return eval_mll_inputs_unchecked(
-            kern_fun, mll_train_inputs, train_data, hp_val_struct, eval_variances, model_opts, eval_grad);
+            kern_fun,
+            mll_train_inputs,
+            train_data,
+            hp_val_struct,
+            eval_variances,
+            model_opts,
+            eval_grad,
+            has_metric_grad);
 }
 
 }  // namespace detail
@@ -101,6 +122,26 @@ inline MllResult eval_mll(
             model_opts,
             return_mll_grad,
             is_hp_sig2_k_fixed);
+}
+
+// eval_mll with the MLL gradient and MllHpGrad::d_mll_d_metric_ndim_ndim_mat, for a search over rotated and scaled
+// inputs: MllMetricGrad.hpp defines it and check_metric_grad_applies lists the models that have it. Every hp_gamma_vec
+// entry is 1, the inputs and gradients being in the coordinates where the metric is the identity.
+inline MllResult eval_mll_with_metric_grad(
+        const TrainingData& train_data,
+        const HpVal& hp_val_struct,
+        const ModelOptions& model_opts,
+        const bool is_hp_sig2_k_fixed = false) {
+    detail::check_model_options(model_opts, "eval_mll_with_metric_grad");
+    const int n_dim = static_cast<int>(train_data.X_ndim_ntrain_mat.n_rows);
+    return detail::eval_mll(
+            *kernel::make_model_kernel(model_opts.kernel_spec, n_dim),
+            train_data,
+            hp_val_struct,
+            model_opts,
+            /*eval_grad=*/true,
+            is_hp_sig2_k_fixed,
+            /*has_metric_grad=*/true);
 }
 
 }  // namespace gpflash

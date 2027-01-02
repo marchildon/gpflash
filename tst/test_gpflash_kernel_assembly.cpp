@@ -3,7 +3,8 @@
 //   1) K_mat_vs_brute_force   calc_kmat_lower's lower triangle equals a reference that scales the points,
 //                             forms each squared distance directly, and evaluates the kernel per pair, and its
 //                             diagonal is 1
-//   2) K_mat_parallel         the same, at n_train above gpflash::PERF_OMP_MIN_N_POINT, so the OpenMP column sweep is
+//   2) K_mat_parallel         the same, at n_train above gpflash::PERF_OMP_MIN_N_POINT, so the OpenMP column
+//   sweep is
 //                             compared against the serial reference rather than against itself
 //   3) val_map_paths_agree    the two buffer entry points reproduce the kernel's per-pair value
 //   4) sq_dist_clamp          a squared distance below 0 becomes 0, and one above SQ_DIST_MAX, inf or NaN becomes
@@ -72,8 +73,8 @@ double max_lower_tri_err(const arma::mat& A_mat, const arma::mat& B_mat) {
 
 // Asserts calc_kmat_lower's lower triangle and unit diagonal match the reference above.
 //
-// main runs this on both sides of gpflash::PERF_OMP_MIN_N_POINT, so the OpenMP column sweep is compared against the
-// serial reference rather than against itself.
+// main runs this on both sides of gpflash::PERF_OMP_MIN_N_POINT, so the OpenMP column sweep is compared against
+// the serial reference rather than against itself.
 bool test_kernel_matrix(
         const gpflash::kernel::KernelBase& kern_fun, const char* name, const double hp_rho, const int n_train = 23) {
     const int n_dim = 4;

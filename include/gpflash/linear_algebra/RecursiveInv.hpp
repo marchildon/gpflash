@@ -19,6 +19,7 @@
 #include <armadillo>
 
 #include "gpflash/core/Errors.hpp"                // check_lapack_info
+#include "gpflash/core/PerformanceConstants.hpp"  // PERF_RECURSIVE_INV_BLOCK_SIZE
 #include "gpflash/core/Platform.hpp"              // the SIMD macros, GPFLASH_LAPACK_SMALL_INV_IS_SLOW
 #include "gpflash/linear_algebra/BlasLapack.hpp"  // gpflash::blas and gpflash::lapack
 
@@ -27,13 +28,6 @@
 
 namespace gpflash {
 namespace detail {
-
-// Measured recursion block size, for the base case the platform takes; kept with the algorithm it tunes.
-#if GPFLASH_LAPACK_SMALL_INV_IS_SLOW
-constexpr int PERF_RECURSIVE_INV_BLOCK_SIZE = 32;
-#else
-constexpr int PERF_RECURSIVE_INV_BLOCK_SIZE = 128;
-#endif
 
 // ── The base case, one diagonal block ────────────────────────────────────────
 // LAPACK's DTRTRI and DLAUUM, or the same as plain loops, which GPFLASH_LAPACK_SMALL_INV_IS_SLOW selects.

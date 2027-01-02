@@ -1,5 +1,7 @@
 /**
- * Platform.hpp -- portability shims and the OpenMP PERF_ tuning constants.
+ * Platform.hpp -- what the compiler, the operating system and the BLAS offer: portability shims, the vector math and
+ * SIMD macros of the hot loops, and the capability probes. The numbers tuned for a machine are in
+ * PerformanceConstants.hpp.
  *
  * Where unsupported, a shim expands to nothing, and a thread query to its one-thread answer. Put a pragma macro on
  * its own line, immediately above the loop it applies to.
@@ -19,23 +21,45 @@
 #error "GpFlash: -ffast-math/-Ofast silently disable input validation. Use -fno-math-errno instead (README)."
 #endif
 
+#include <cmath>
+
 // ── Vector math (GCC, glibc, x86-64) ─────────────────────────────────────────
 // glibc declares its SIMD exp, log, pow, sin and cos only under __FAST_MATH__; without them GCC cannot vectorize the
-// kernel loops. Needs -fno-math-errno. The declarations are global, so they cover every call to these five functions
-// in a file that includes a GpFlash header, the caller's own included. GPFLASH_NO_VECTOR_MATH keeps the scalar ones.
-#include <algorithm>  // std::max, std::min
-#include <cmath>
-#include <cstddef>
+// kernel loops. They are declared here under names of GpFlash's own, bound to glibc's symbols, so a caller's own calls
+// to the five functions stay scalar. __const__ says they do not set errno as far as GpFlash reads it, which GCC needs
+// to vectorize them. GPFLASH_NO_VECTOR_MATH keeps the scalar ones.
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__GLIBC__) && !defined(__FAST_MATH__) \
         && !defined(GPFLASH_NO_VECTOR_MATH)
+#define GPFLASH_HAVE_GLIBC_SIMD_MATH 1
 extern "C" {
-__attribute__((__simd__("notinbranch"))) double exp(double) noexcept;
-__attribute__((__simd__("notinbranch"))) double log(double) noexcept;
-__attribute__((__simd__("notinbranch"))) double pow(double, double) noexcept;
-__attribute__((__simd__("notinbranch"))) double sin(double) noexcept;
-__attribute__((__simd__("notinbranch"))) double cos(double) noexcept;
+__attribute__((__simd__("notinbranch"), __const__)) double gpflash_simd_exp(double) noexcept __asm__("exp");
+__attribute__((__simd__("notinbranch"), __const__)) double gpflash_simd_log(double) noexcept __asm__("log");
+__attribute__((__simd__("notinbranch"), __const__)) double gpflash_simd_pow(double, double) noexcept __asm__("pow");
+__attribute__((__simd__("notinbranch"), __const__)) double gpflash_simd_sin(double) noexcept __asm__("sin");
+__attribute__((__simd__("notinbranch"), __const__)) double gpflash_simd_cos(double) noexcept __asm__("cos");
 }
 #endif
+
+namespace gpflash {
+namespace detail {
+
+// The five functions as GpFlash's vectorized loops call them.
+#if defined(GPFLASH_HAVE_GLIBC_SIMD_MATH)
+inline double exp_in_loop(const double x_val) { return gpflash_simd_exp(x_val); }
+inline double log_in_loop(const double x_val) { return gpflash_simd_log(x_val); }
+inline double pow_in_loop(const double x_val, const double exponent) { return gpflash_simd_pow(x_val, exponent); }
+inline double sin_in_loop(const double x_val) { return gpflash_simd_sin(x_val); }
+inline double cos_in_loop(const double x_val) { return gpflash_simd_cos(x_val); }
+#else
+inline double exp_in_loop(const double x_val) { return std::exp(x_val); }
+inline double log_in_loop(const double x_val) { return std::log(x_val); }
+inline double pow_in_loop(const double x_val, const double exponent) { return std::pow(x_val, exponent); }
+inline double sin_in_loop(const double x_val) { return std::sin(x_val); }
+inline double cos_in_loop(const double x_val) { return std::cos(x_val); }
+#endif
+
+}  // namespace detail
+}  // namespace gpflash
 
 // ── Postcondition checks ─────────────────────────────────────────────────────
 // Wraps a check on an intermediate calculation to help debug if GPFLASH_DEBUG_CHECKS is defined.
@@ -102,60 +126,6 @@ __attribute__((__simd__("notinbranch"))) double cos(double) noexcept;
 #define GPFLASH_OMP_THREAD_NUM() 0
 #endif
 
-// ── Performance constants ───────────────────────────────────────────────────
-// Every PERF_ constant selects between paths computing the same quantity, so none changes the model or the
-// fitted hyperparameters, though a change to one may round differently. Tuned for one machine and BLAS; starting
-// points elsewhere.
-namespace gpflash {
-// Below this order of K, entering a parallel region costs more than splitting the loop saves. The order is n_train, or
-// n_row for a gradient-enhanced model: the work follows K's entries, not its points.
-constexpr int PERF_OMP_MIN_N_POINT = 256;
-constexpr int PERF_OMP_COL_CHUNK = 16;       // kernel-matrix / MLL-gradient column loops
-constexpr int PERF_OMP_POINT_COL_CHUNK = 4;  // the same, gradient-enhanced, over point columns up to n_der + 1 wide
-constexpr int PERF_OMP_ROW_SUM_CHUNK = 64;   // absolute-row-sum reduction for the Gershgorin bound
-// Below this many entries of a batch cross-covariance, its kernel loop runs on one thread.
-constexpr int PERF_OMP_MIN_N_POST_ELEM = 32768;
-// A gradient-enhanced batch uses one thread per this many cross-covariance entries, n_row by n_post.
-constexpr std::ptrdiff_t PERF_OMP_POST_ENTRY_PER_THREAD = 16000;
-// An MLL gradient column with fewer pairs per dimension than this loops over pairs outside and
-// dimensions inside, where the inner loop is the longer one.
-constexpr int PERF_GRAD_MIN_PAIR_PER_DIM = 4;
-
-// A batch without the variance (PosteriorEval.hpp) uses one thread per PERF_OMP_POST_MEAN_WORK_PER_THREAD terms. A
-// query costs n_train (2 n_feature + PERF_POST_MEAN_KERN_PASS_TERMS) terms, with 4 n_feature where it asks for the
-// gradient (make_mean_post_blocks).
-constexpr int PERF_POST_MEAN_KERN_PASS_TERMS = 80;
-constexpr std::ptrdiff_t PERF_OMP_POST_MEAN_WORK_PER_THREAD = 230000;
-// Queries per block in that batch, so a block stays in cache; fewer if needed to give every thread a block.
-constexpr int PERF_POST_MEAN_QUERY_BLOCK = 64;
-// The most threads for a batch, whose threads each call the BLAS. An OpenBLAS built for 64 threads, as the Linux
-// wheel's is, all but stops when more call it at once, and AOCL's slows down.
-constexpr std::ptrdiff_t PERF_OMP_POST_N_THREAD_MAX = 64;
-// A batch that forms (n_row, n_post) matrices, as one with the variance or of sample paths does, takes its queries in
-// blocks that keep each near this many entries, 32 MB, but of at least the minimum queries, for BLAS-3 speed.
-constexpr std::ptrdiff_t PERF_POST_VAR_BLOCK_N_ELEM = std::ptrdiff_t(1) << 22;
-constexpr int PERF_POST_VAR_QUERY_BLOCK_MIN = 256;
-// Below these sizes, Accelerate's DGEMV and DGEMM are several times slower than a plain loop, so under
-// GPFLASH_BLAS_SKINNY_GEMV_IS_SLOW the tall products in InnerProducts.hpp take the loop. Measured on an M-series core.
-constexpr std::ptrdiff_t PERF_ACCELERATE_GEMV_MIN_N_ROW = 1024;
-constexpr std::ptrdiff_t PERF_ACCELERATE_GEMV_MAX_N_ELEM = 20000;
-constexpr std::ptrdiff_t PERF_ACCELERATE_GEMV_TRANSPOSE_MIN_N_ELEM = 80000;
-constexpr std::ptrdiff_t PERF_ACCELERATE_GEMM_MIN_N_RHS = 16;
-// Entries per chunk, on the stack, in the stationary kernels' loops (kernels/ProfileLoops.hpp): small enough for
-// the stack, long enough to amortize each fill_exp call.
-constexpr std::ptrdiff_t PERF_EXP_CHUNK_LEN = 256;
-
-// Threads for a batch: one per n_work_per_thread units of work, at least one, and at most one per query and
-// PERF_OMP_POST_N_THREAD_MAX.
-inline int calc_n_thread_post_batch(
-        const std::ptrdiff_t n_work_per_post, const std::ptrdiff_t n_post, const std::ptrdiff_t n_work_per_thread) {
-    const std::ptrdiff_t n_thread_max =
-            std::min({static_cast<std::ptrdiff_t>(GPFLASH_OMP_MAX_THREADS()), n_post, PERF_OMP_POST_N_THREAD_MAX});
-    const std::ptrdiff_t n_thread = std::min(n_work_per_post * n_post / n_work_per_thread, n_thread_max);
-    return static_cast<int>(std::max<std::ptrdiff_t>(n_thread, 1));
-}
-}  // namespace gpflash
-
 // ══ Platform capabilities ═══════════════════════════════════════════════════
 // Every platform probe lives here. Library headers elsewhere test the named capability, never the OS or compiler.
 // Each can be forced with -D to opt an unprobed platform in.
@@ -178,14 +148,9 @@ inline int calc_n_thread_post_batch(
 #endif
 
 // Whether LAPACK's DTRTRI and DLAUUM are slow on a small block, so RecursiveInv.hpp ends its recursion in plain loops.
-// AOCL's and OpenBLAS's are. Accelerate keeps LAPACK, with which its block size was tuned; the loops are unmeasured
-// there.
+// Accelerate's, AOCL's and OpenBLAS's are.
 #if !defined(GPFLASH_LAPACK_SMALL_INV_IS_SLOW)
-#if GPFLASH_BLAS_SKINNY_GEMV_IS_SLOW
-#define GPFLASH_LAPACK_SMALL_INV_IS_SLOW 0
-#else
 #define GPFLASH_LAPACK_SMALL_INV_IS_SLOW 1
-#endif
 #endif
 
 // Whether to use fewer threads than the caller allows where the work is small (ScopedThreadLimit). Accelerate chooses
@@ -229,86 +194,3 @@ inline int calc_n_thread_post_batch(
 #if !defined(GPFLASH_HAVE_MPI)
 #define GPFLASH_HAVE_MPI 0
 #endif
-
-// ── Thread limit ─────────────────────────────────────────────────────────────
-// Every BLAS call and parallel region waits for all its threads, so on a machine with many cores a small model runs
-// slower on all of them than on a few. Measured with AOCL and OpenBLAS on two 96-core AMD EPYC 9655.
-namespace gpflash {
-// Doubles in 128 bytes, the largest cache line of the CPUs GpFlash runs on. Arrays that different threads write are a
-// multiple of this apart, so no two threads write one line.
-constexpr std::ptrdiff_t PERF_CACHE_LINE_N_ELEM = 16;
-
-// n_elem rounded up to whole cache lines, plus one, since the array itself need not start on one.
-inline std::ptrdiff_t calc_n_elem_unshared(const std::ptrdiff_t n_elem) {
-    return ((n_elem + PERF_CACHE_LINE_N_ELEM - 1) / PERF_CACHE_LINE_N_ELEM + 1) * PERF_CACHE_LINE_N_ELEM;
-}
-
-// Up to PERF_OMP_N_THREAD_FEW threads, which can share a cache, a thread is worth starting for less work than beyond.
-constexpr std::ptrdiff_t PERF_OMP_N_THREAD_FEW = 8;
-// Past PERF_OMP_N_THREAD_LARGE, threads reach across more of the machine, and each needs twice the work.
-constexpr std::ptrdiff_t PERF_OMP_N_THREAD_LARGE = 32;
-// Training and the posterior build use one thread per this many rows of the kernel matrix. The smaller number holds
-// where the caller allows only few threads: where it allows more, they are often far apart, unless the caller binds
-// them.
-constexpr std::ptrdiff_t PERF_OMP_N_ROW_PER_THREAD = 128;
-constexpr std::ptrdiff_t PERF_OMP_N_ROW_PER_THREAD_FEW = 64;
-// A query that forms the cross-covariance uses one thread per this many of its entries, n_row by n_post: the smaller
-// number up to PERF_OMP_N_THREAD_FEW threads.
-constexpr std::ptrdiff_t PERF_OMP_POST_VAR_ENTRY_PER_THREAD = 65536;
-constexpr std::ptrdiff_t PERF_OMP_POST_VAR_ENTRY_PER_THREAD_FEW = 4096;
-
-// The threads n_work units of work can use, at least one.
-inline std::ptrdiff_t calc_n_thread_for_work(const std::ptrdiff_t n_work, const std::ptrdiff_t n_work_per_thread) {
-    const std::ptrdiff_t n_thread = std::max<std::ptrdiff_t>(1, n_work / n_work_per_thread);
-    // A copy, as std::max takes a reference, which a C++14 constexpr constant has no definition for.
-    const std::ptrdiff_t n_thread_large = PERF_OMP_N_THREAD_LARGE;
-    return n_thread <= n_thread_large ? n_thread : std::max(n_thread_large, n_thread / 2);
-}
-
-// For training and the posterior build on a kernel matrix of order n_row, where the caller allows n_thread_caller.
-inline std::ptrdiff_t calc_n_thread_train(
-        const std::ptrdiff_t n_row, const std::ptrdiff_t n_thread_caller = GPFLASH_OMP_MAX_THREADS()) {
-    return calc_n_thread_for_work(
-            n_row,
-            n_thread_caller <= PERF_OMP_N_THREAD_FEW ? PERF_OMP_N_ROW_PER_THREAD_FEW : PERF_OMP_N_ROW_PER_THREAD);
-}
-
-// For a query that forms n_entry entries of the cross-covariance.
-inline std::ptrdiff_t calc_n_thread_post_var(const std::ptrdiff_t n_entry) {
-    const std::ptrdiff_t n_thread_few = std::min<std::ptrdiff_t>(
-            calc_n_thread_for_work(n_entry, PERF_OMP_POST_VAR_ENTRY_PER_THREAD_FEW),
-            std::ptrdiff_t(PERF_OMP_N_THREAD_FEW));
-    return std::max(n_thread_few, calc_n_thread_for_work(n_entry, PERF_OMP_POST_VAR_ENTRY_PER_THREAD));
-}
-
-// While it lives, limits the calling thread's OpenMP thread count to n_thread_max, for GpFlash's parallel regions and
-// for a BLAS that follows OpenMP's count, then restores the caller's. It never raises the count. Two computations that
-// must round alike need the same limit, as a BLAS may round differently at another thread count.
-class ScopedThreadLimit {
-   public:
-    explicit ScopedThreadLimit(const std::ptrdiff_t n_thread_max) {
-#if defined(_OPENMP) && GPFLASH_LIMIT_THREADS
-        // Inside a caller's parallel region the count is left alone: some runtimes refuse a change there.
-        if (omp_in_parallel()) return;
-        const int n_thread_caller = omp_get_max_threads();
-        if (n_thread_max >= n_thread_caller) return;
-        n_thread_restore_ = n_thread_caller;
-        omp_set_num_threads(static_cast<int>(n_thread_max));
-#else
-        (void)n_thread_max;
-#endif
-    }
-    ~ScopedThreadLimit() {
-#if defined(_OPENMP) && GPFLASH_LIMIT_THREADS
-        if (n_thread_restore_ > 0) omp_set_num_threads(n_thread_restore_);
-#endif
-    }
-    ScopedThreadLimit(const ScopedThreadLimit&) = delete;
-    ScopedThreadLimit& operator=(const ScopedThreadLimit&) = delete;
-
-#if defined(_OPENMP) && GPFLASH_LIMIT_THREADS
-   private:
-    int n_thread_restore_ = 0;  // 0: nothing to restore
-#endif
-};
-}  // namespace gpflash

@@ -28,9 +28,11 @@
 #include <utility>  // std::move
 #include <vector>
 
-#include "gpflash/assembly/SymmetryMatrix.hpp"  // the mirrored diagonal of one factor
-#include "gpflash/core/Platform.hpp"            // calc_n_thread_post_batch, the OpenMP helpers
-#include "gpflash/inputs/SymmetrySpec.hpp"      // SymmetrySpec
+#include "gpflash/assembly/SymmetryMatrix.hpp"    // the mirrored diagonal of one factor
+#include "gpflash/core/PerformanceConstants.hpp"  // PERF_OMP_POST_MEAN_WORK_PER_THREAD, PERF_POST_MEAN_KERN_PASS_TERMS
+#include "gpflash/core/Platform.hpp"              // the OpenMP helpers
+#include "gpflash/core/ThreadLimit.hpp"           // ScopedThreadLimit, calc_n_thread_post_batch
+#include "gpflash/inputs/SymmetrySpec.hpp"        // SymmetrySpec
 #include "gpflash/kernels/sum_of_products/BoundSumOfProducts.hpp"
 #include "gpflash/kernels/sum_of_products/PairRun.hpp"
 #include "gpflash/linear_algebra/InnerProducts.hpp"  // fill_mat_transpose_vec_prod
@@ -407,6 +409,8 @@ inline arma::mat calc_d_sum_cross_kern_d_x_post_mat(
     const int n_thread = calc_n_thread_sum_post(bound, n_post);
     std::vector<SumCrossGradSweep> sweep_vec(n_thread, SumCrossGradSweep(bound));
 
+    // One thread per BLAS call, as in calc_mean_post_val_vec_in_blocks.
+    const ScopedThreadLimit thread_limit(n_thread);
 #pragma omp parallel for schedule(static) if (n_thread > 1) num_threads(n_thread)
     for (int i_post = 0; i_post < static_cast<int>(n_post); ++i_post) {
         const arma::uword idx_post = static_cast<arma::uword>(i_post);

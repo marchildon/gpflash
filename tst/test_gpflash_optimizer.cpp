@@ -903,9 +903,41 @@ static bool timed(const char* label, Function&& function) {
     return pass;
 }
 
+// An unbounded search can move a hyperparameter to exp(ln_hp) = 0 or inf. That is a numerical failure which names the
+// hyperparameter, and not an input the caller got wrong.
+static bool test_search_out_of_range() {
+    std::mt19937_64 rng(5);
+    TrainingData train_data;
+    train_data.X_ndim_ntrain_mat = gpflash_test::draw_uniform_mat(rng, 2, 8);
+    train_data.f_val_train_vec = arma::sin(3.0 * train_data.X_ndim_ntrain_mat.row(0).t());
+    train_data.sig2_f_val = NoiseSpec::estimated();
+    OptzOptions optz_opts;
+    optz_opts.use_bounds = false;
+    const gpflash::detail::MllOptzObjective optz_objective(train_data, optz_opts, "test");
+    const HpOptzLayout& hp_optz_layout = optz_objective.hp_optz_layout();
+
+    bool pass = true;
+    for (const double ln_hp : {-1e3, 1e3}) {
+        for (int i_hp_optz = 0; i_hp_optz < hp_optz_layout.n_hp_optz(); ++i_hp_optz) {
+            arma::vec ln_hp_optz_vec(hp_optz_layout.n_hp_optz(), arma::fill::zeros);
+            ln_hp_optz_vec(i_hp_optz) = ln_hp;
+            bool is_named = false;
+            try {
+                optz_objective.calc_objective_eval(ln_hp_optz_vec, /*eval_grad=*/false);
+            } catch (const ErrorNumericalFailure& caught) {
+                is_named = std::string(caught.what()).find(to_hp_entry_name(hp_optz_layout, i_hp_optz))
+                        != std::string::npos;
+            }
+            pass = pass && is_named;
+        }
+    }
+    return report("search_out_of_range", pass);
+}
+
 int main() {
     bool ok = true;
     ok &= timed("run_unbounded_case", [] { return run_unbounded_case(); });
+    ok &= test_search_out_of_range();
     ok &= timed("run_exact_grad_case", [] { return run_exact_grad_case(); });
     ok &= timed("run_kept_factorization_case", [] { return run_kept_factorization_case(); });
     ok &= timed("run_constant_f_val_train_case", [] { return run_constant_f_val_train_case(); });

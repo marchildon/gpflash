@@ -364,7 +364,9 @@ inline PosteriorContents load_precompute_after_header(
         gpflash::detail::check_all_finite_vals(
                 lin_sol_L_Basis_nrow_nbasis_mat, "PosteriorPrecompute::lin_sol_L_Basis_nrow_nbasis_mat", caller);
         post_precompute.L_mean_model_gram_mat_lower = mean::detail::calc_L_mean_model_gram_mat_lower(
-                lin_sol_L_Basis_nrow_nbasis_mat, cache_info.post_model_info.mean_model_eta);
+                lin_sol_L_Basis_nrow_nbasis_mat,
+                cache_info.post_model_info.cond_max,
+                cache_info.post_model_info.mean_model_eta);
         post_precompute.lin_sol_sigma_Basis_nrow_nbasis_mat = lin_sol_L_Basis_nrow_nbasis_mat;
         gpflash::detail::solve_chol_transpose_mat_inplace(
                 post_precompute.L_Sigma_factor, post_precompute.lin_sol_sigma_Basis_nrow_nbasis_mat);

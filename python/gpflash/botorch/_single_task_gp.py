@@ -142,6 +142,9 @@ class GpFlashFittedSingleTaskGP(SingleTaskGP):
     state_dict() and load it into a model built with the same arguments.
     """
 
+    # Unlike SingleTaskGP, this class takes one output; Ax then builds a model per metric.
+    _supports_batched_models = False
+
     def __init__(
         self,
         train_X: Tensor,
@@ -279,7 +282,8 @@ class GpFlashFittedSingleTaskGP(SingleTaskGP):
             )
         if model_opts.symmetry_spec.is_on():
             raise ValueError("optz_opts.model_options.symmetry_spec must be off: GPyTorch's kernels have no mirror.")
-        if self._optz_opts.x_spread_method != _core.XSpreadMethod.None_ or self._optz_opts.x_scale_vec.size > 0:
+        x_spread_method_unset = (_core.XSpreadMethod.Auto, _core.XSpreadMethod.None_)
+        if self._optz_opts.x_spread_method not in x_spread_method_unset or self._optz_opts.x_scale_vec.size > 0:
             raise ValueError(
                 "optz_opts.x_spread_method and optz_opts.x_scale_vec must be unset: the lengthscale's constraint and "
                 "prior are in the inputs' units. Scale the inputs with an input_transform instead."
@@ -330,6 +334,7 @@ class GpFlashFittedSingleTaskGP(SingleTaskGP):
         """
         optz_opts = _core.OptzOptions(self._optz_opts)
         optz_opts.model_options.kernel_spec = self._kernel_id
+        optz_opts.x_spread_method = _core.XSpreadMethod.None_  # the constraints are in the inputs' units
         for field_name, hp_prior in self._hp_prior_by_field.items():
             block_name, _, attribute_name = field_name.rpartition(".")
             owner = getattr(optz_opts, block_name) if block_name else optz_opts

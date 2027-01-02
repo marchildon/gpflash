@@ -192,7 +192,7 @@ bool test_mean_without_variance(const ModelCase& model_case) {
                             ref_result.mean_post_vec.row(i_post),
                             d_mean_ref_mat.col(i_post)));
     }
-    const arma::vec x_far_vec(kKernSumNdim, arma::fill::value(1e6));
+    const arma::vec x_far_vec = arma::vec(kKernSumNdim).fill(1e6);
     const PosteriorResult far_ref_result = posterior.eval(x_far_vec, cross_cov_opts);
     const PosteriorResult far_result = posterior.eval(x_far_vec, mean_opts);
     // Relative, as an inner-product factor makes the values there large.

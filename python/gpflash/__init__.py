@@ -18,7 +18,8 @@ and write HDF5, which is not built thread-safe, so GpFlash runs them one at a ti
 first, even on another file.
 """
 
-from ._config import get_config, show_config
+from . import _core
+from ._config import _warn_if_blas_threads_differ, get_config, show_config
 from ._core import (
     COND_MAX_DEFAULT,
     COND_MAX_LIMIT,
@@ -70,6 +71,7 @@ from ._core import (
     calc_default_cache_path,
     calc_idx_dim_of_hp_gamma_vec,
     eval_mll,
+    eval_mll_with_metric_grad,
     fit_and_make_posterior,
     get_num_threads,
     kernel_name,
@@ -142,6 +144,7 @@ __all__ = [
     "calc_default_cache_path",
     "calc_idx_dim_of_hp_gamma_vec",
     "eval_mll",
+    "eval_mll_with_metric_grad",
     "fit_and_make_posterior",
     "get_config",
     "get_num_threads",
@@ -161,3 +164,5 @@ __all__ = [
     "show_config",
     "to_multistart_report_string",
 ]
+
+_warn_if_blas_threads_differ(*_core._count_openblas_own_threads())

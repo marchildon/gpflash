@@ -18,7 +18,7 @@
 
 #include "gpflash/core/Errors.hpp"                             // is_finite_val
 #include "gpflash/optimization/search_space/HpOptzLayout.hpp"  // HpOptzLayout, fill_hp_block_inplace
-#include "gpflash/optimization/search_space/OptzOptions.hpp"   // OptzOptions, XSpreadMethod, check_x_spread_options
+#include "gpflash/optimization/search_space/OptzOptions.hpp"   // XSpreadMethod, resolve_x_spread_method
 
 namespace gpflash {
 namespace detail {
@@ -54,6 +54,7 @@ inline double calc_x_spread_method_val(const arma::rowvec& x_centered_rowvec, co
             const double median_val = arma::median(x_centered_rowvec);
             return arma::median(arma::abs(x_centered_rowvec - median_val)) / X_SPREAD_MAD_PER_STDDEV;
         }
+        case XSpreadMethod::Auto:  // resolved by the caller
         case XSpreadMethod::None:
         case XSpreadMethod::End:
             break;
@@ -76,12 +77,13 @@ inline arma::vec calc_x_spread_vec(
         if (optz_opts.x_scale_vec.n_elem == n_dim) return optz_opts.x_scale_vec;
         return arma::vec(n_dim).fill(optz_opts.x_scale_vec(0));
     }
-    if (optz_opts.x_spread_method == XSpreadMethod::None) return arma::vec();
+    const XSpreadMethod x_spread_method = resolve_x_spread_method(optz_opts);
+    if (x_spread_method == XSpreadMethod::None) return arma::vec();
 
     arma::vec x_spread_vec(n_dim);
     for (arma::uword i_dim = 0; i_dim < n_dim; ++i_dim) {
         const arma::rowvec x_centered_rowvec = X_ndim_ntrain_mat.row(i_dim) - x_center_vec(i_dim);
-        double x_spread = calc_x_spread_method_val(x_centered_rowvec, optz_opts.x_spread_method);
+        double x_spread = calc_x_spread_method_val(x_centered_rowvec, x_spread_method);
         if (!(x_spread > 0.0 && is_finite_val(x_spread))) x_spread = arma::stddev(x_centered_rowvec);
         if (!(x_spread > 0.0 && is_finite_val(x_spread))) x_spread = 1.0;
         x_spread_vec(i_dim) = x_spread;

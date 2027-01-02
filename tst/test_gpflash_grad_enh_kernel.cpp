@@ -1155,7 +1155,7 @@ bool test_far_pair(const KernelCase& kernel_case, const double hp_gamma, const d
     const int n_train = 3;
     const int n_row_per_point = n_dim + 1;
     const arma::mat X_ndim_ntrain_mat = separation * arma::mat{{0.0, 1.0, -1.0}, {0.0, -1.0, 1.0}};
-    const arma::vec hp_gamma_vec(n_dim, arma::fill::value(hp_gamma));
+    const arma::vec hp_gamma_vec = arma::vec(n_dim).fill(hp_gamma);
 
     // With every derivative, and with the first point's alone, where a column holds values only.
     bool is_fill_zero = true;

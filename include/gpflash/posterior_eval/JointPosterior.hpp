@@ -47,7 +47,7 @@
 
 #include "gpflash/assembly/SymmetryMatrix.hpp"              // the mirrored points and diagonal
 #include "gpflash/core/Errors.hpp"                          // ErrorInvalidInput, the checks
-#include "gpflash/core/Platform.hpp"                        // ScopedThreadLimit
+#include "gpflash/core/ThreadLimit.hpp"                     // ScopedThreadLimit, calc_n_thread_post_var
 #include "gpflash/kernels/KernelBase.hpp"                   // kernel::KernelBase
 #include "gpflash/linear_algebra/Cholesky.hpp"              // the solve_chol_* triangular solves
 #include "gpflash/posterior_cache/PosteriorPrecompute.hpp"  // PosteriorPrecompute

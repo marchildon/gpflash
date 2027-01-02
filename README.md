@@ -215,6 +215,12 @@ hp_val_struct.hp_kern_extra_vec = {2.0};
 mll_result = gpflash::eval_mll(train_data, hp_val_struct, model_opts);
 ```
 
+`eval_mll_with_metric_grad` adds the derivative with respect to the metric `M` of the kernel's distance
+`(x - y)^T M (x - y)`, for a search over rotated inputs of your own: with `M = L L^T`, pass the inputs `z = L^T x` and
+the gradients `L^-1 grad f`, and `2 L^-T d_mll_d_metric_ndim_ndim_mat` has the derivative in `L` in its lower triangle.
+Before the search, divide each input by its standard deviation, and multiply its gradients by it, so that `L = I` is a
+reasonable start.
+
 ### 2. Fit the hyperparameters
 
 `select_hp_with_max_mll` maximizes the MLL with its analytic gradient, within bounds:
@@ -243,8 +249,9 @@ gpflash::MllOptzResult mll_optz_result = gpflash::select_hp_with_max_mll(train_d
   best of that many sampled points.
 - **Several optimizations:** `n_ind_optz` runs that many from different starts and keeps the best, `n_ind_optz_at_once`
   of them [at the same time](include/gpflash/optimization/README.md#on-threads).
-- **Inputs in any units:** `x_spread_method` or `x_scale_vec` makes the `hp_gamma` bounds, start and prior relative to
-  the spread of each input.
+- **Inputs in any units:** by default the fit searches `hp_gamma` relative to the standard deviation of each input. Once
+  you set its bounds, its start or `length_scale_prior`, those are in the inputs' own units, unless `x_spread_method`
+  or `x_scale_vec` says which spread they are relative to.
 
 [`optimization/README.md`](include/gpflash/optimization/README.md) covers the fit in detail.
 
@@ -322,9 +329,8 @@ The cache is the only part that needs HDF5. A build can leave both out with CMak
 
 **Numerics.**
 
-- `hp_gamma` is searched in `[1e-3, 1e3]` by default, which suits inputs of about unit spread. For others, set
-  `x_spread_method`, or scale the inputs.
-- Center the inputs of a mean model with powers if their offset from zero is `1e4` times their spread or more.
+- Center the inputs of a mean model with powers or products if their offset from zero is `1e4` times their spread or
+  more, or `1e3` times with `cond_max` at `1e13`.
 - No variance can fall below `POSITIVE_MIN` (`core/Errors.hpp`), 1e-20, so rescale values that vary by less than about
   1e-9.
 - `cond_max` must be from `10` to `1e13`.
@@ -414,13 +420,16 @@ target_link_libraries(app PRIVATE GpFlash::Prediction)
 A parent project can instead `add_subdirectory` the package, which builds no tests, and link the same targets.
 [Compiling the headers](#compiling-the-headers) is for a build that does not use CMake.
 
-Three options change what the targets hand their consumers:
+These options change what the targets hand their consumers:
 
 | Option | Default | Off |
 |---|---|---|
 | `GPFLASH_USE_HDF5` | `ON` | leaves out the [posterior cache](#posterior-caching) and HDF5; the Python module needs it on |
 | `GPFLASH_USE_NLOPT` | `ON` | leaves out `GpFlash::GpFlash`, the tests, the examples and NLopt; only `GpFlash::Prediction` remains |
-| `GPFLASH_ARMA_NO_DEBUG` | `ON` | leaves `ARMA_NO_DEBUG` to the consumer, so a Debug build keeps Armadillo's debug checks |
+| `GPFLASH_ARMA_NO_DEBUG` | `ON` | leaves `ARMA_NO_DEBUG` to the consumer; on, every build but a Debug one defines it, so a Debug build keeps Armadillo's checks |
+
+`GPFLASH_PERFORMANCE_CONSTANTS_HEADER` names a header with your own tuning constants
+([Tuning for your hardware](#tuning-for-your-hardware)).
 
 ## Compiling the headers
 
@@ -434,7 +443,7 @@ Define, for every translation unit that includes a GpFlash header:
 | `ARMA_USE_BLAS`, `ARMA_USE_LAPACK` | Armadillo's own operations call the same library |
 | `ARMA_USE_HDF5` | the posterior cache's save path; `GPFLASH_HAVE_POSTERIOR_CACHE=0` leaves the cache out |
 | `ARMA_64BIT_WORD` | an `n_row` by `n_row` buffer passes 2^31 elements at `n_row` ~ 46,000 |
-| `ARMA_NO_DEBUG` | drops Armadillo's debug mode (in Armadillo 14 and later, its bounds checks stay) |
+| `ARMA_NO_DEBUG` | not in a Debug build; drops Armadillo's debug mode (in Armadillo 14 and later, its bounds checks stay) |
 | `GPFLASH_BLAS_SKINNY_GEMV_IS_SLOW=1` | with Accelerate only; `core/Platform.hpp` lists every probe and its default |
 
 Every translation unit of a program must define these alike: a class defined two ways in one program, such as
@@ -447,10 +456,11 @@ the first three rows, or an Armadillo configured otherwise, at compile time (`li
 Compile as C++14 or later with OpenMP enabled, and add:
 
 - `-funroll-loops`: faster batch posterior evaluation.
-- `-fno-math-errno`: with GCC on x86-64 Linux, lets the kernels' `exp`, `log`, `pow`, `sin` and `cos` vectorize.
-  GpFlash declares glibc's vector versions of these five functions, so they also apply to your own calls to them in
-  any file that includes a GpFlash header. The vectorized functions can differ from the scalar ones in the last bits;
-  define `GPFLASH_NO_VECTOR_MATH` to keep the scalar ones everywhere.
+- `-fno-math-errno`: lets the kernels' square roots vectorize.
+
+With GCC on x86-64 Linux, GpFlash's loops call glibc's vector versions of `exp`, `log`, `pow`, `sin` and `cos`; your own
+calls are unaffected. They can differ from the scalar ones in the last bits; define `GPFLASH_NO_VECTOR_MATH` to keep
+the scalar ones.
 
 With GCC on x86-64 Linux, the kernel loops, which fits and queries both use, are compiled for x86-64, AVX2 and
 AVX-512, and the widest the CPU has is chosen when the program loads, so they need no `-march`. Define
@@ -461,12 +471,28 @@ Do not use `-ffast-math` or `-Ofast`: they fold `std::isfinite` to true, which d
 
 Link BLAS, LAPACK, HDF5's C library when the posterior cache is built, and NLopt when `optimization/` is included.
 
+### Tuning for your hardware
+
+What depends on the machine is in a few files, and none of it changes the model:
+
+| What | Where |
+|---|---|
+| Tuning constants: threads per amount of work, block and chunk sizes | `core/PerformanceConstantsDefault.hpp` |
+| Compiler, operating system and BLAS features, each forced on or off by a define | `core/Platform.hpp` |
+| Vectorized loops: array functions, products, triangular inverse | `linear_algebra/VectorMath.hpp`, `VecLoops.hpp`, `InnerProducts.hpp`, `RecursiveInv.hpp` |
+| Vectorized loops of the kernels | `kernels/ProfileLoops.hpp` |
+
+To change the constants without editing GpFlash, copy `core/PerformanceConstantsDefault.hpp`, edit the copy, and
+configure with `-DGPFLASH_PERFORMANCE_CONSTANTS_HEADER=<path>`, or for the Python package
+`pip install . -C cmake.define.GPFLASH_PERFORMANCE_CONSTANTS_HEADER=<path>`. Without CMake, define the macro as the
+quoted path, alike in every translation unit. [The benchmark](benchmarks/README.md) compares two sets of constants.
+
 ### Threads
 
 `OMP_NUM_THREADS` sets the most threads GpFlash uses; small models and small batches use fewer. The limit also reaches a
 BLAS that takes its thread count from OpenMP. For an OpenBLAS built with its own threads, such as Ubuntu's default
-package, set `OPENBLAS_NUM_THREADS` too. Accelerate chooses its own count. With
-`GPFLASH_LIMIT_THREADS=0` defined, GpFlash does not change OpenMP's thread count.
+package, set `OPENBLAS_NUM_THREADS` to the same number; the Python package warns on import where the two differ.
+Accelerate chooses its own count. With `GPFLASH_LIMIT_THREADS=0` defined, GpFlash does not change OpenMP's thread count.
 
 On a machine with many cores, `OMP_PROC_BIND=close` and `OMP_PLACES=cores` make fits faster. Leave them unset where
 several processes share the machine, or they may all bind to the same cores.

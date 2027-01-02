@@ -25,7 +25,8 @@ enum class NumericalOptzAlgorithm {
 // The spread s_d of each input dimension that hp_gamma_d is searched relative to (OptzOptions::x_spread_method). Each
 // equals the standard deviation for normally distributed points; they differ in how far outliers move them.
 enum class XSpreadMethod {
-    None,             // hp_gamma searched in the inputs' own units (default)
+    Auto,             // StdDev, or None once the options give a number in length units (resolve_x_spread_method)
+    None,             // hp_gamma searched in the inputs' own units
     StdDev,           // the standard deviation: one outlier can move it without bound
     PercentileRange,  // from the 5th to 95th percentile range: ignores up to 5% of the points at each end
     Mad,              // from the median absolute deviation: ignores up to half the points, 0 once half are tied
@@ -109,8 +110,9 @@ struct OptzOptions {
     // Searches hp_gamma relative to each input's spread s_d: its bounds and init_val_vec are then multiples of 1 / s_d,
     // its default start is 1 / s_d, and length_scale_prior is on the length scale in units of s_d. Every result stays
     // in the inputs' units. A spread of 0 falls back to the standard deviation, then to 1. x_scale_vec gives s_d
-    // itself, one positive entry per input or one for all, in place of a method.
-    XSpreadMethod x_spread_method = XSpreadMethod::None;
+    // itself, one positive entry per input or one for all, in place of a method. Auto leaves what you set for hp_gamma
+    // or length_scale_prior in the inputs' units.
+    XSpreadMethod x_spread_method = XSpreadMethod::Auto;
     arma::vec x_scale_vec;
 
     // ── The optimizations ────────────────────────────────────────────────────
@@ -348,12 +350,26 @@ inline void check_hp_block_options(
                 caller);
 }
 
+// The method that XSpreadMethod::Auto stands for: StdDev while hp_gamma's bounds and start and length_scale_prior are
+// their defaults, else None, so a number given in the inputs' units keeps its meaning. Any other method is itself.
+inline XSpreadMethod resolve_x_spread_method(const OptzOptions& optz_opts) {
+    if (optz_opts.x_spread_method != XSpreadMethod::Auto) return optz_opts.x_spread_method;
+    const HpBlockOptions hp_gamma_default = OptzOptions().hp_gamma;
+    const auto is_equal = [](const arma::vec& val_vec, const arma::vec& default_vec) {
+        return val_vec.n_elem == default_vec.n_elem && arma::all(val_vec == default_vec);
+    };
+    const bool is_default = optz_opts.use_bounds && is_equal(optz_opts.hp_gamma.lb_vec, hp_gamma_default.lb_vec)
+            && is_equal(optz_opts.hp_gamma.ub_vec, hp_gamma_default.ub_vec)
+            && optz_opts.hp_gamma.init_val_vec.is_empty() && !is_hp_prior_set(optz_opts.length_scale_prior);
+    return is_default ? XSpreadMethod::StdDev : XSpreadMethod::None;
+}
+
 // x_spread_method and x_scale_vec. Also called where the spread is computed (XSpread.hpp), which runs before
 // check_optz_options.
 inline void check_x_spread_options(const OptzOptions& optz_opts, const int n_dim, const char* caller) {
     check_enum_val(optz_opts.x_spread_method, "XSpreadMethod", "OptzOptions::x_spread_method", caller);
     if (optz_opts.x_scale_vec.is_empty()) return;
-    if (optz_opts.x_spread_method != XSpreadMethod::None)
+    if (optz_opts.x_spread_method != XSpreadMethod::Auto && optz_opts.x_spread_method != XSpreadMethod::None)
         throw ErrorInvalidInput(
                 error_prefix(caller, "OptzOptions::x_scale_vec")
                 + " gives the spread of the inputs, and x_spread_method computes it from the data. Set one of the "

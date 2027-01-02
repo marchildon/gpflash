@@ -1,7 +1,8 @@
-// The thread counts of core/Platform.hpp. What this file asserts:
+// The thread counts of core/ThreadLimit.hpp. What this file asserts:
 //
 //   1) n_thread_for_work   one thread per unit of work, at least one, and slower growth past PERF_OMP_N_THREAD_LARGE
-//   2) n_thread_batch      a batch's count never passes the caller's, the queries or PERF_OMP_POST_N_THREAD_MAX
+//   2) n_thread_batch      a batch's count never passes the caller's, the queries or the most threads
+//                          that each call the BLAS
 //   3) n_thread_train      training uses more threads per row where the caller allows few
 //   4) n_thread_post_var   a query uses up to PERF_OMP_N_THREAD_FEW threads on little work, more only on much
 //   5) limit_scope         ScopedThreadLimit lowers the count, never raises it, nests, and restores it, also when an
@@ -14,15 +15,17 @@
 #include <stdexcept>
 
 #include "GpFlashTestSupport.hpp"
-#include "gpflash/core/Platform.hpp"
+#include "gpflash/core/PerformanceConstants.hpp"  // PERF_OMP_N_THREAD_LARGE, PERF_OMP_N_THREAD_CALLING_BLAS_MAX
+#include "gpflash/core/Platform.hpp"              // the OpenMP helpers
+#include "gpflash/core/ThreadLimit.hpp"           // ScopedThreadLimit, calc_n_thread_*
 #include "gpflash/posterior_build/PosteriorBuild.hpp"
 
 using gpflash::calc_n_thread_for_work;
 using gpflash::calc_n_thread_post_batch;
 using gpflash::calc_n_thread_post_var;
 using gpflash::calc_n_thread_train;
+using gpflash::PERF_OMP_N_THREAD_CALLING_BLAS_MAX;
 using gpflash::PERF_OMP_N_THREAD_LARGE;
-using gpflash::PERF_OMP_POST_N_THREAD_MAX;
 using gpflash::ScopedThreadLimit;
 using gpflash_test::make_points;
 using gpflash_test::report;
@@ -66,8 +69,8 @@ bool test_n_thread_batch(const char* name) {
     bool ok = true;
     for (const int n_thread_caller : {1, 4, 64, 200}) {
         set_n_thread(n_thread_caller);
-        const int n_thread_max = static_cast<int>(
-                std::min<std::ptrdiff_t>(GPFLASH_OMP_MAX_THREADS(), std::ptrdiff_t(PERF_OMP_POST_N_THREAD_MAX)));
+        const int n_thread_max = static_cast<int>(std::min<std::ptrdiff_t>(
+                GPFLASH_OMP_MAX_THREADS(), std::ptrdiff_t(PERF_OMP_N_THREAD_CALLING_BLAS_MAX)));
         ok &= calc_n_thread_post_batch(n_work_large, 1000, 1) == n_thread_max;
         ok &= calc_n_thread_post_batch(n_work_large, 3, 1) == std::min(3, n_thread_max);
         ok &= calc_n_thread_post_batch(1, 1000, 100000) == 1;
@@ -77,15 +80,22 @@ bool test_n_thread_batch(const char* name) {
 }
 
 bool test_n_thread_train(const char* name) {
-    const bool ok = calc_n_thread_train(50, 8) == 1 && calc_n_thread_train(512, 8) == 8
-            && calc_n_thread_train(512, 192) == 4 && calc_n_thread_train(4096, 192) == 32;
+    using namespace gpflash;  // the PERF_ constants
+    const bool ok = calc_n_thread_train(PERF_OMP_N_ROW_PER_THREAD_FEW - 1, PERF_OMP_N_THREAD_FEW) == 1
+            && calc_n_thread_train(4 * PERF_OMP_N_ROW_PER_THREAD_FEW, PERF_OMP_N_THREAD_FEW) == 4
+            && calc_n_thread_train(4 * PERF_OMP_N_ROW_PER_THREAD, PERF_OMP_N_THREAD_FEW + 1) == 4;
     return report(name, ok, "");
 }
 
 bool test_n_thread_post_var(const char* name) {
-    bool ok = calc_n_thread_post_var(1000) == 1 && calc_n_thread_post_var(8192) == 2
-            && calc_n_thread_post_var(50000) == 8 && calc_n_thread_post_var(500000) == 8
-            && calc_n_thread_post_var(16 * 65536) == 16;
+    using namespace gpflash;  // the PERF_ constants
+    const std::ptrdiff_t n_entry_few = PERF_OMP_N_THREAD_FEW * PERF_OMP_POST_VAR_ENTRY_PER_THREAD_FEW;
+    bool ok = calc_n_thread_post_var(PERF_OMP_POST_VAR_ENTRY_PER_THREAD_FEW - 1) == 1
+            && calc_n_thread_post_var(2 * PERF_OMP_POST_VAR_ENTRY_PER_THREAD_FEW) == 2
+            && calc_n_thread_post_var(n_entry_few) == PERF_OMP_N_THREAD_FEW
+            && calc_n_thread_post_var(2 * n_entry_few) == PERF_OMP_N_THREAD_FEW
+            && calc_n_thread_post_var(PERF_OMP_N_THREAD_LARGE * PERF_OMP_POST_VAR_ENTRY_PER_THREAD)
+                    == PERF_OMP_N_THREAD_LARGE;
     for (std::ptrdiff_t n_entry = 1000; n_entry < 4000000; n_entry += 1000)
         ok &= calc_n_thread_post_var(n_entry) >= calc_n_thread_post_var(n_entry - 1000);
     return report(name, ok, "");

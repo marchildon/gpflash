@@ -12,7 +12,10 @@
 //   6) cache_round_trip       a reloaded posterior predicts bit for bit, records the options, and a verified load
 //                             refuses other products or weights (with the cache)
 //   7) symmetry               products of the model's parity give a mean of that parity, and others are refused
-//   8) refusals               malformed products and weights are refused
+//   8) far_from_zero          inputs moved far from zero give the same MLL, slopes and predictions, the variance with
+//                             the mean model variance included, gradient-free
+//   9) constant_input         functions of an input that is the same at every point predict as the model without them
+//  10) refusals               malformed products and weights are refused
 #include <algorithm>
 #include <armadillo>
 #include <cmath>
@@ -414,6 +417,71 @@ bool test_refusals() {
     return report("refusals", is_refused && is_accepted && is_few_refused && is_few_accepted);
 }
 
+// The mean 1, x_0, x_1^2 on inputs moved by 2^20, about 1e6 times their spread, where x_1 stays: moving it would change
+// what x_1^2 can fit. Or, with are_terms_shared, 1, x_0, x_2, x_0^2, x_0 x_2 on inputs moved by 2^8, whose products are
+// nearly dependent on x_0 and x_2 as well as on the constant. The points are on a grid that both positions represent
+// exactly, and the last two weights are the same in both.
+bool test_far_from_zero(const char* name, const bool are_terms_shared) {
+    TermCase near_case = make_case(/*has_f_grad=*/false);
+    const double grid = std::ldexp(1.0, -20);
+    near_case.train_data.X_ndim_ntrain_mat = grid * arma::round(near_case.train_data.X_ndim_ntrain_mat / grid);
+    near_case.model_opts = gpflash::ModelOptions();
+    near_case.model_opts.kernel_spec = gpflash::kernel::KernelId::SqExp;
+    near_case.model_opts.mean_model_degree_vec = {1, 2, 0};
+    if (are_terms_shared) {
+        near_case.model_opts.mean_model_degree_vec = {1, 0, 1};
+        near_case.model_opts.mean_model_power_ndim_nterm_mat = {{2, 1}, {0, 0}, {0, 1}};
+    }
+    TermCase far_case = near_case;
+    const double offset = std::ldexp(1.0, are_terms_shared ? 8 : 20);
+    const arma::vec offset_vec = {offset, 0.0, -offset};
+    far_case.train_data.X_ndim_ntrain_mat.each_col() += offset_vec;
+
+    std::mt19937_64 rng(8);
+    arma::mat X_near_ndim_npost_mat = grid * arma::round(draw_uniform_mat(rng, kNdim, 5) / grid);
+    arma::mat X_far_ndim_npost_mat = X_near_ndim_npost_mat;
+    X_far_ndim_npost_mat.each_col() += offset_vec;
+    gpflash::PosteriorOptions post_opts;
+    post_opts.include_mean_model_var = true;
+    const gpflash::PosteriorResult near_result = make_case_posterior(near_case).eval(X_near_ndim_npost_mat, post_opts);
+    const gpflash::PosteriorResult far_result = make_case_posterior(far_case).eval(X_far_ndim_npost_mat, post_opts);
+    const gpflash::MllResult near_mll =
+            gpflash::eval_mll(near_case.train_data, near_case.hp_val_struct, near_case.model_opts);
+    const gpflash::MllResult far_mll =
+            gpflash::eval_mll(far_case.train_data, far_case.hp_val_struct, far_case.model_opts);
+
+    const double err = std::max(
+            {std::abs(far_mll.mll - near_mll.mll) / std::abs(near_mll.mll),
+             rel_err(far_mll.hp_beta_vec.tail(2).eval(), near_mll.hp_beta_vec.tail(2).eval()),
+             rel_err(far_result.mean_post_vec, near_result.mean_post_vec),
+             rel_err(far_result.var_post_vec, near_result.var_post_vec)});
+    // Rounding, on numbers up to 1e6 times those near zero.
+    constexpr double kTolFar = 1e-6;
+    return report(name, err < kTolFar, format_err(err).c_str());
+}
+
+// x_2 is 0.7 at every point, so the columns x_2 and x_2^2 are multiples of the constant, and x_0 x_2 of x_0.
+bool test_constant_input() {
+    TermCase without_case = make_case(/*has_f_grad=*/false);
+    without_case.train_data.X_ndim_ntrain_mat.row(2).fill(0.7);
+    without_case.model_opts = gpflash::ModelOptions();
+    without_case.model_opts.kernel_spec = gpflash::kernel::KernelId::SqExp;
+    without_case.model_opts.mean_model_degree_vec = {1, 0, 0};
+    TermCase with_case = without_case;
+    with_case.model_opts.mean_model_degree_vec = {1, 0, 1};
+    with_case.model_opts.mean_model_power_ndim_nterm_mat = {{0, 1}, {0, 0}, {2, 1}};
+
+    std::mt19937_64 rng(9);
+    arma::mat X_ndim_npost_mat = draw_uniform_mat(rng, kNdim, 5);
+    X_ndim_npost_mat.row(2).fill(0.7);
+    const arma::vec without_mean_vec = make_case_posterior(without_case).eval(X_ndim_npost_mat).mean_post_vec;
+    const arma::vec with_mean_vec = make_case_posterior(with_case).eval(X_ndim_npost_mat).mean_post_vec;
+    const double err = rel_err(with_mean_vec, without_mean_vec);
+    // The nugget, of order 1 / cond_max.
+    constexpr double kTolNugget = 1e-7;
+    return report("constant_input", err < kTolNugget, format_err(err).c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -431,6 +499,9 @@ int main() {
     ok &= test_cache_round_trip(/*has_fixed_weights=*/true);
 #endif
     ok &= test_symmetry();
+    ok &= test_far_from_zero("far_from_zero", /*are_terms_shared=*/false);
+    ok &= test_far_from_zero("far_from_zero_shared_terms", /*are_terms_shared=*/true);
+    ok &= test_constant_input();
     ok &= test_refusals();
 
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");

@@ -369,9 +369,13 @@ bool test_build_eta_terms_rejects(const char* name) {
     const bool end_rejected = gpflash_test::rejects([&] { built(true, gpflash::EigMaxUbMethod::End); });
     const bool cast_rejected = gpflash_test::rejects([&] { built(true, static_cast<gpflash::EigMaxUbMethod>(-1)); });
 
-    // A diagonal of 2 claimed as unit.
+    // A diagonal of 2 claimed as unit, which only the debug checks look for.
     M_mat_lower.diag().fill(2.0);
+#if defined(GPFLASH_DEBUG_CHECKS)
     const bool false_claim_rejected = gpflash_test::rejects([&] { built(true, gpflash::EigMaxUbMethod::Trace); });
+#else
+    const bool false_claim_rejected = true;
+#endif
     const bool unclaimed_ok = gpflash_test::accepts([&] { built(false, gpflash::EigMaxUbMethod::Trace); });
 
     char detail[kDetailLen];

@@ -70,8 +70,7 @@ def _warn_if_gamma_on_default_bound(
     default_opts = _core.OptzOptions()
     if (
         not optz_opts.use_bounds
-        or optz_opts.x_spread_method != _core.XSpreadMethod.None_
-        or optz_opts.x_scale_vec.size > 0
+        or mll_optz_result.x_spread_vec.size > 0  # searched relative to the inputs' spread
         or not np.array_equal(optz_opts.hp_gamma.lb_vec, default_opts.hp_gamma.lb_vec)
         or not np.array_equal(optz_opts.hp_gamma.ub_vec, default_opts.hp_gamma.ub_vec)
     ):
@@ -97,8 +96,8 @@ def _warn_if_gamma_on_default_bound(
         return
     warnings.warn(
         f"The fit left hp_gamma on its default {which_bound}. The default bounds suit inputs of unit spread; for "
-        "inputs far from it, set optz_opts.x_spread_method (such as XSpreadMethod.StdDev) to search hp_gamma "
-        "relative to each input's spread, or rescale the inputs.",
+        "inputs far from it, set optz_opts.x_spread_method (XSpreadMethod.Auto, the default, or StdDev) to search "
+        "hp_gamma relative to each input's spread, or rescale the inputs.",
         UserWarning,
         stacklevel=3,
     )

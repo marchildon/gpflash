@@ -29,6 +29,7 @@
 #include "gpflash/assembly/SigmaMatrix.hpp"                 // build_sigma_corr_inplace, scale_lower_with_diag_inplace
 #include "gpflash/core/Errors.hpp"                          // ErrorNumericalFailure, is_finite_val, POSITIVE_MIN
 #include "gpflash/core/Platform.hpp"                        // GPFLASH_CHECK
+#include "gpflash/core/ThreadLimit.hpp"                     // ScopedThreadLimit, calc_n_thread_train
 #include "gpflash/inputs/HpVal.hpp"                         // HpVal
 #include "gpflash/inputs/ModelOptions.hpp"                  // ModelOptions
 #include "gpflash/inputs/TrainingData.hpp"                  // TrainingData, calc_noise_var_vec
@@ -40,6 +41,7 @@
 #include "gpflash/preconditioning/EtaTerms.hpp"             // EtaTerms
 #include "gpflash/training/EvalMllGrad.hpp"  // fill_mll_variance_grad, fill_mll_hp_kern_grad, fill_mll_hp_sum_kern_grad
 #include "gpflash/training/EvalVariances.hpp"   // EvalVariances, is_hp_sig2_k_closed_form
+#include "gpflash/training/MllMetricGrad.hpp"   // calc_d_mll_d_metric_mat
 #include "gpflash/training/MllResult.hpp"       // MllResult
 #include "gpflash/training/MllTrainInputs.hpp"  // MllTrainInputs
 #include "gpflash/training/StageTiming.hpp"     // GPFLASH_STAGE_BEGIN, GPFLASH_STAGE_MARK
@@ -208,14 +210,16 @@ inline MllFactorization build_mll_factorization(
 
 // The MLL gradient, into mll_factorization.mll_result.mll_hp_grad_struct. Needs has_grad_data, and consumes it: the
 // factor is overwritten with Sigma^-1, so has_grad_data ends false. mll_train_inputs, train_data, hp_val_struct and
-// model_opts are the ones the factorization was built from.
+// model_opts are the ones the factorization was built from. With has_metric_grad, also the derivative with respect to
+// the metric (MllMetricGrad.hpp).
 inline void add_mll_hp_grad_inplace(
         const kernel::KernelBase& kern_fun,
         const MllTrainInputs& mll_train_inputs,
         const TrainingData& train_data,
         const HpVal& hp_val_struct,
         const ModelOptions& model_opts,
-        MllFactorization& mll_factorization) {
+        MllFactorization& mll_factorization,
+        const bool has_metric_grad = false) {
     if (!mll_factorization.has_grad_data)
         throw ErrorInvalidInput(
                 "gpflash::add_mll_hp_grad_inplace: the factorization kept no gradient data, or a gradient already "
@@ -300,6 +304,16 @@ inline void add_mll_hp_grad_inplace(
                 kern_assembly.kern_common_mirror_packed_vec,
                 mll_hp_grad);
     }
+    if (has_metric_grad)
+        mll_hp_grad.d_mll_d_metric_ndim_ndim_mat = calc_d_mll_d_metric_mat(
+                kern_fun,
+                mll_train_inputs.select_X_mat(train_data),
+                kern_mat_row_layout,
+                lin_sol_sigma_residual_vec,
+                Sigma_inv_mat_lower,
+                mll_factorization.noise_var_vec,
+                kmat_eta_terms.eta,
+                hp_sig2_k);
     GPFLASH_STAGE_MARK(grad_s);
     check_mll_finite(mll_factorization.mll_result, "eval_mll");
     GPFLASH_CHECK(check_mll_result(mll_factorization.mll_result, "add_mll_hp_grad_inplace"));
@@ -309,6 +323,7 @@ inline void add_mll_hp_grad_inplace(
 // checks them.
 //
 // mll_train_inputs is build_mll_train_inputs' for this training data and model_opts: fixed through a fit.
+// has_metric_grad, which needs eval_grad, is add_mll_hp_grad_inplace's.
 inline MllResult eval_mll_inputs_unchecked(
         const kernel::KernelBase& kern_fun,
         const MllTrainInputs& mll_train_inputs,
@@ -316,7 +331,8 @@ inline MllResult eval_mll_inputs_unchecked(
         const HpVal& hp_val_struct,
         const EvalVariances& eval_variances,
         const ModelOptions& model_opts,
-        const bool eval_grad) {
+        const bool eval_grad,
+        const bool has_metric_grad = false) {
     MllFactorization mll_factorization = build_mll_factorization(
             kern_fun,
             mll_train_inputs,
@@ -326,7 +342,8 @@ inline MllResult eval_mll_inputs_unchecked(
             model_opts,
             /*keep_grad_data=*/eval_grad);
     if (eval_grad)
-        add_mll_hp_grad_inplace(kern_fun, mll_train_inputs, train_data, hp_val_struct, model_opts, mll_factorization);
+        add_mll_hp_grad_inplace(
+                kern_fun, mll_train_inputs, train_data, hp_val_struct, model_opts, mll_factorization, has_metric_grad);
 
     return std::move(mll_factorization.mll_result);
 }

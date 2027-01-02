@@ -30,7 +30,8 @@
 #include <string>  // std::to_string
 
 #include "gpflash/core/Errors.hpp"                   // ErrorNumericalFailure
-#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, OMP constants
+#include "gpflash/core/PerformanceConstants.hpp"     // PERF_*
+#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT
 #include "gpflash/inputs/SymmetrySpec.hpp"           // SymmetrySpec
 #include "gpflash/kernels/HpGradInputs.hpp"          // kernel::HpGradInputs
 #include "gpflash/kernels/KernelBase.hpp"            // kernel::KernelBase

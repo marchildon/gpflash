@@ -15,13 +15,14 @@
 #include <cstdio>
 
 #include "GpFlashTestSupport.hpp"
+#include "gpflash/core/PerformanceConstants.hpp"  // PERF_RECURSIVE_INV_BLOCK_SIZE
 #include "gpflash/linear_algebra/RecursiveInv.hpp"
 
+using gpflash::PERF_RECURSIVE_INV_BLOCK_SIZE;
 using gpflash::detail::lapack_lauum_lower_block;
 using gpflash::detail::lapack_trtri_lower_block;
 using gpflash::detail::loop_lauum_lower_block;
 using gpflash::detail::loop_trtri_lower_block;
-using gpflash::detail::PERF_RECURSIVE_INV_BLOCK_SIZE;
 using gpflash::detail::recursive_dpotri_lower;
 using gpflash::detail::recursive_lauum_lower;
 using gpflash::detail::recursive_split;

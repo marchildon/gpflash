@@ -13,7 +13,7 @@ target_link_libraries(gpflash_python PRIVATE GpFlash::GpFlash ${CMAKE_DL_LIBS}) 
 target_compile_definitions(gpflash_python PRIVATE GPFLASH_PYTHON_BLA_VENDOR="${GPFLASH_BLA_VENDOR}")
 
 # The README's "Compiling the headers" flags: -funroll-loops for batch posterior evaluation, -fno-math-errno so the
-# kernels' math functions vectorize. Never -ffast-math, which core/Platform.hpp rejects.
+# kernels' square roots vectorize. Never -ffast-math, which core/Platform.hpp rejects.
 target_compile_options(gpflash_python PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-funroll-loops -fno-math-errno>)
 

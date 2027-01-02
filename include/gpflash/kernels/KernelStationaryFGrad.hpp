@@ -26,9 +26,11 @@
 #include <cstddef>    // std::ptrdiff_t
 #include <utility>    // std::move
 
-#include "gpflash/core/Platform.hpp"             // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD, PERF_OMP_POST_ENTRY_PER_THREAD
-#include "gpflash/kernels/HpGradInputs.hpp"      // HpGradInputs
-#include "gpflash/kernels/KernelStationary.hpp"  // KernelStationary
+#include "gpflash/core/PerformanceConstants.hpp"     // PERF_OMP_POST_ENTRY_PER_THREAD
+#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD
+#include "gpflash/core/ThreadLimit.hpp"              // calc_n_thread_post_batch
+#include "gpflash/kernels/HpGradInputs.hpp"          // HpGradInputs
+#include "gpflash/kernels/KernelStationary.hpp"      // KernelStationary
 #include "gpflash/linear_algebra/InnerProducts.hpp"  // clamp_sq_dist
 
 namespace gpflash {

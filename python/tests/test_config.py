@@ -1,11 +1,13 @@
 """The thread setting and the configuration report."""
 
 import threading
+import warnings
 
 import numpy as np
 import pytest
 
 import gpflash
+from gpflash._config import _warn_if_blas_threads_differ
 
 
 @pytest.fixture(autouse=True)
@@ -70,3 +72,12 @@ def test_show_config_prints_every_entry(capsys):
     gpflash.show_config()
     printed = capsys.readouterr().out
     assert all(f"{name}:" in printed for name in gpflash.get_config())
+
+
+def test_warns_where_blas_threads_differ():
+    with pytest.warns(RuntimeWarning, match="own threads, 1, not GpFlash's 8"):
+        _warn_if_blas_threads_differ(1, 8)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _warn_if_blas_threads_differ(8, 8)
+        _warn_if_blas_threads_differ(0, 0)  # a BLAS without threads of its own

@@ -14,6 +14,7 @@
 #include <memory>     // std::unique_ptr for the kept factorization, std::shared_ptr for the kernel
 #include <utility>    // std::move
 
+#include "gpflash/core/Errors.hpp"                              // ErrorNumericalFailure, is_finite_val, to_val_string
 #include "gpflash/inputs/HpVal.hpp"                             // HpVal
 #include "gpflash/inputs/ModelOptions.hpp"                      // ModelOptions
 #include "gpflash/inputs/TrainingData.hpp"                      // TrainingData, the noise selectors and classifiers
@@ -44,6 +45,20 @@ inline arma::vec calc_x_spread_of_hp_gamma_vec(
     if (x_spread_ndim_vec.is_empty()) return arma::vec();
 
     return x_spread_ndim_vec.elem(kern_fun.calc_idx_dim_of_hp_gamma_vec(static_cast<int>(X_ndim_ntrain_mat.n_rows)));
+}
+
+// Refuses a point whose hyperparameters exp(ln_hp) leave a double's range, which only an unbounded search reaches. The
+// variances would otherwise read as ones the caller never set.
+inline void check_hp_optz_vec_in_range(
+        const arma::vec& hp_optz_vec, const arma::vec& ln_hp_optz_vec, const HpOptzLayout& hp_optz_layout) {
+    for (arma::uword i_hp_optz = 0; i_hp_optz < hp_optz_vec.n_elem; ++i_hp_optz) {
+        if (hp_optz_vec(i_hp_optz) > 0.0 && is_finite_val(hp_optz_vec(i_hp_optz))) continue;
+
+        throw ErrorNumericalFailure(
+                "gpflash: the hyperparameter search moved ln(" + to_hp_entry_name(hp_optz_layout, i_hp_optz) + ") to "
+                + to_val_string(ln_hp_optz_vec(i_hp_optz))
+                + ", outside the range of a double. Set OptzOptions::use_bounds = true, or a prior on it.");
+    }
 }
 
 // The layout of a fit of this kernel to this data. Checks the fixed values, which it broadcasts.
@@ -156,6 +171,7 @@ class MllOptzObjective {
     // evaluation, value-only, reads its kept factorization; the result is the same either way.
     ObjectiveEval calc_objective_eval(const arma::vec& ln_hp_optz_vec, const bool eval_grad) const {
         const arma::vec hp_optz_vec = arma::exp(ln_hp_optz_vec);
+        check_hp_optz_vec_in_range(hp_optz_vec, ln_hp_optz_vec, hp_optz_layout_);
 
         ObjectiveEval objective_eval;
         objective_eval.hp_val_struct = to_hp_val(hp_optz_layout_, hp_optz_vec);

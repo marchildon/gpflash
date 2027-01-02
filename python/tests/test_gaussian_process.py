@@ -253,21 +253,22 @@ def test_target_in_small_units(data):
 
 
 def test_fit_on_default_gamma_bound_warns():
-    # Inputs far from unit spread put hp_gamma on a default bound: every dimension on the lower one when the inputs
-    # are wide, on the upper one when they are narrow. x_spread_method, which the warning names, reads the bounds
-    # relative to the spread, and unit-spread inputs leave both bounds alone.
+    # With x_spread_method None_, inputs far from unit spread put hp_gamma on a default bound: every dimension on the
+    # lower one when the inputs are wide, on the upper one when they are narrow. Unit-spread inputs leave both bounds
+    # alone, and so does the default, which reads them relative to the spread.
     rng = np.random.default_rng(0)
     X_train_mat = rng.random((40, 2))
     f_val_train_vec = np.sin(3.0 * X_train_mat[:, 0]) + X_train_mat[:, 1] ** 2
+    optz_opts = gpflash.OptzOptions()
+    optz_opts.x_spread_method = gpflash.XSpreadMethod.None_
     for x_scale, bound_name in ((1e5, "lower bound"), (1e-5, "upper bound")):
         with pytest.warns(UserWarning, match=f"default {bound_name}.*x_spread_method"):
-            gpflash.GaussianProcess().fit(x_scale * X_train_mat, f_val_train_vec)
-    optz_opts = gpflash.OptzOptions()
-    optz_opts.x_spread_method = gpflash.XSpreadMethod.StdDev
+            gpflash.GaussianProcess(optz_opts).fit(x_scale * X_train_mat, f_val_train_vec)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        gpflash.GaussianProcess(optz_opts).fit(1e5 * X_train_mat, f_val_train_vec)
-        gpflash.GaussianProcess().fit(X_train_mat, f_val_train_vec)
+        gpflash.GaussianProcess(optz_opts).fit(X_train_mat, f_val_train_vec)
+        gpflash.GaussianProcess().fit(1e5 * X_train_mat, f_val_train_vec)
+        gpflash.GaussianProcess().fit(1e-5 * X_train_mat, f_val_train_vec)
 
 
 def test_fit_on_constant_values_warns(data):

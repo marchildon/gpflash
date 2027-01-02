@@ -3,6 +3,54 @@
 Every release of GpFlash and what it changed. Version numbers follow
 [semantic versioning](https://semver.org); before 1.0, a minor release may change the interface.
 
+## 0.9.0 (2027-01-01)
+
+### Added
+
+- **OpenMDAO** (`pip install gpflash[openmdao]`): `gpflash.openmdao.GpFlashSurrogate`, a surrogate model for
+  `MetaModelUnStructuredComp` with exact partials, which can also be fitted to gradients. See
+  [`python/README.md`](python/README.md#openmdao).
+- **A warning where OpenBLAS runs its own threads:** `import gpflash` warns if their number is not GpFlash's, which can
+  make fits much slower. The wheels for Linux and macOS are not affected.
+- **The likelihood's derivative for rotated inputs:** `eval_mll_with_metric_grad` returns the derivative with respect to
+  the metric of the kernel's distance, which has the off-diagonal terms `hp_gamma` lacks. For one radial kernel, with
+  or without gradients.
+- **Your own tuning constants:** `core/PerformanceConstantsDefault.hpp` has every number GpFlash's speed is tuned with,
+  and `GPFLASH_PERFORMANCE_CONSTANTS_HEADER` replaces it with a header of yours.
+
+### Changed
+
+- **Debug builds keep Armadillo's checks,** also in your own code: the CMake targets define `ARMA_NO_DEBUG` in every
+  other configuration, as before. This matters with Armadillo before 14.
+- **C++: `core/Platform.hpp` is split.** The tuning constants are in `core/PerformanceConstants.hpp`, and
+  `ScopedThreadLimit` and the thread counts in `core/ThreadLimit.hpp`. `PERF_OMP_POST_N_THREAD_MAX` is now
+  `PERF_OMP_N_THREAD_CALLING_BLAS_MAX`, as it limits fits too.
+- **Faster fits with 10 inputs or more:** the likelihood's derivatives for `hp_gamma` of a radial kernel, without
+  gradient data, are matrix products, which can differ from before by rounding.
+- **Faster means of a few points at once:** with a BLAS that threads with OpenMP, such as AOCL's, the mean at 2 to 16
+  points could take many times longer on several threads than on one. So could `calc_leave_one_out` with gradients in
+  many inputs, such as 20, and a kernel matrix of fewer than 256 rows.
+- **Faster fits on macOS:** with Accelerate, the likelihood with its gradient takes 5 to 20% less time between 200 and
+  1000 points.
+- **The default fit works for inputs in any units:** `OptzOptions::x_spread_method` is now `Auto`, which searches
+  `hp_gamma` relative to the standard deviation of each input. Once you set the bounds or the start of `hp_gamma` or
+  `length_scale_prior`, those stay in the inputs' own units, as before. `None` gives the fits of 0.8.0.
+  `GpFlashRegressor`'s default is `"auto"` too.
+- **Mean models of inputs far from zero:** the weights are solved by a QR factorization, so the powers and products
+  of inputs whose offset from zero is many times their spread are no longer nearly dependent on the constant and on each
+  other. The weights mean what they did. They change by about `1 / cond_max`, relative.
+- **Your own `exp`, `log`, `pow`, `sin` and `cos` stay scalar:** with GCC on x86-64 Linux, including a GpFlash header no
+  longer lets the compiler vectorize them, which could change their last bits. GpFlash's loops still use glibc's
+  vector versions, and no longer need `-fno-math-errno` for it.
+
+### Fixed
+
+- **`GpFlashFittedSingleTaskGP` in Ax with several metrics,** such as an outcome constraint: Ax now builds one model per
+  metric, where the class refused the batch before.
+- A fit without bounds that moves a hyperparameter out of a double's range says so, instead of that the estimated noise
+  was never given.
+- The C++ tests compile with Armadillo releases before 10.6 again.
+
 ## 0.8.0 (2026-12-27)
 
 ### Added

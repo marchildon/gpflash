@@ -33,6 +33,7 @@ set(GPFLASH_TESTS
     test_gpflash_leave_one_out
     test_gpflash_mean_model_terms
     test_gpflash_mean_model_var
+    test_gpflash_metric_grad
     test_gpflash_multistart
     test_gpflash_multistart_report
     test_gpflash_noise_var_vec
@@ -97,13 +98,18 @@ if(GPFLASH_SANITIZE)
     set(GPFLASH_SANITIZE_FLAGS -fsanitize=address,undefined -fno-sanitize-recover=all)
 endif()
 
+# GPFLASH_DEBUG_CHECKS compiles in the GPFLASH_CHECK checks on intermediate calculations. OFF tests the headers as a
+# consumer compiles them; one CI job does.
+option(GPFLASH_TEST_DEBUG_CHECKS "Compile the checks on intermediate calculations into the tests" ON)
+
 # One test executable. GpFlash brings include/, its defines, OpenMP and the libraries; this directory is for
-# GpFlashTestSupport.hpp. GPFLASH_DEBUG_CHECKS compiles in the GPFLASH_CHECK checks on intermediate calculations,
-# so they run on every test run instead of rotting in a separate debug build.
+# GpFlashTestSupport.hpp.
 function(gpflash_add_test_executable name)
     add_executable(${name} ${CMAKE_CURRENT_SOURCE_DIR}/${name}.cpp)
     target_compile_options(${name} PRIVATE ${GPFLASH_WARNING_FLAGS})
-    target_compile_definitions(${name} PRIVATE GPFLASH_DEBUG_CHECKS)
+    if(GPFLASH_TEST_DEBUG_CHECKS)
+        target_compile_definitions(${name} PRIVATE GPFLASH_DEBUG_CHECKS)
+    endif()
     target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(${name} PRIVATE GpFlash)
     if(GPFLASH_SANITIZE)

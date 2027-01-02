@@ -143,18 +143,24 @@ static void reference_mll_grad(
     auto sigma_solve = [&](const arma::mat& rhs_mat) {
         return arma::mat(arma::solve(arma::trimatu(L_Sigma_mat.t()), arma::solve(arma::trimatl(L_Sigma_mat), rhs_mat)));
     };
-    const arma::vec lin_sol_sigma_f_data_train_vec = sigma_solve(f_val_train_vec);
-    const arma::mat lin_sol_sigma_Basis_ntrain_nbasis_mat = sigma_solve(Basis_ntrain_nbasis_mat);
-    const arma::vec hp_beta_ref_vec = gpflash_test::calc_hp_beta_ref_vec(
-            Basis_ntrain_nbasis_mat,
-            lin_sol_sigma_Basis_ntrain_nbasis_mat,
-            lin_sol_sigma_f_data_train_vec,
-            cond_max,
-            mean_model_eig_max_ub_method);
+    arma::vec hp_beta_ref_vec(Basis_ntrain_nbasis_mat.n_cols);
+    if (Basis_ntrain_nbasis_mat.n_cols > 0) {
+        // With L^-1 Basis = Q R, the weights of the columns L Q = Basis R^-1 are R hp_beta_vec. Those columns are
+        // orthogonal, so their Gram matrix does not square the condition number of a nearly dependent basis.
+        arma::mat Q_mat, R_mat_upper;
+        arma::qr_econ(Q_mat, R_mat_upper, arma::mat(arma::solve(arma::trimatl(L_Sigma_mat), Basis_ntrain_nbasis_mat)));
+        const arma::mat Basis_orth_mat = L_Sigma_mat * Q_mat;
+        const arma::vec hp_beta_orth_vec = gpflash_test::calc_hp_beta_ref_vec(
+                Basis_orth_mat,
+                sigma_solve(Basis_orth_mat),
+                sigma_solve(f_val_train_vec),
+                cond_max,
+                mean_model_eig_max_ub_method);
+        hp_beta_ref_vec = arma::solve(arma::trimatu(R_mat_upper), hp_beta_orth_vec);
+    }
     const arma::vec residual_vec = f_val_train_vec - Basis_ntrain_nbasis_mat * hp_beta_ref_vec;
-    // Sigma^-1 (f_data_train - Basis hp_beta_vec)
-    arma::vec lin_sol_sigma_residual_vec =
-            lin_sol_sigma_f_data_train_vec - lin_sol_sigma_Basis_ntrain_nbasis_mat * hp_beta_ref_vec;
+    // From the residual: Sigma^-1 f_data_train - Sigma^-1 Basis hp_beta_vec cancels where the weights are large.
+    const arma::vec lin_sol_sigma_residual_vec = sigma_solve(residual_vec);
     double log_det = 0.0;
     for (int i_diag = 0; i_diag < n_train; ++i_diag) log_det += 2.0 * std::log(L_Sigma_mat(i_diag, i_diag));
     // The full Gaussian log density, normalizer included, matching eval_mll.
@@ -1074,7 +1080,10 @@ static bool test_ill_conditioned_mean_model_basis(const char* name) {
             error_message = error.what();
         }
 
-        const bool case_pass = mll_err < kTolReferenceImpl && grad_err < kTolReferenceImpl;
+        // At the smallest hp_gamma, rounding moves the gradient by up to 5e-10 over random data, and a mean model
+        // nugget off by a factor of two by 1e-7 or more.
+        const double tol_grad = hp_gamma_scale < 1.0 ? 2e-8 : kTolReferenceImpl;
+        const bool case_pass = mll_err < kTolReferenceImpl && grad_err < tol_grad;
         pass = pass && case_pass;
         char detail[gpflash_test::kDetailLen];
         std::snprintf(

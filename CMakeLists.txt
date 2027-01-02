@@ -57,10 +57,22 @@ set(GPFLASH_ARMA_DEFS
     ARMA_USE_LAPACK
     ARMA_64BIT_WORD)
 
-# OFF leaves ARMA_NO_DEBUG to the consumer, so its Debug builds can keep Armadillo's checks, at some cost in speed.
-option(GPFLASH_ARMA_NO_DEBUG "Define ARMA_NO_DEBUG for every consumer" ON)
+# Every configuration but Debug, whose Armadillo checks cover the consumer's own code too. OFF leaves ARMA_NO_DEBUG to
+# the consumer in all of them.
+option(GPFLASH_ARMA_NO_DEBUG "Define ARMA_NO_DEBUG for every consumer, except in Debug builds" ON)
 if(GPFLASH_ARMA_NO_DEBUG)
-    list(APPEND GPFLASH_ARMA_DEFS ARMA_NO_DEBUG)
+    list(APPEND GPFLASH_ARMA_DEFS $<$<NOT:$<CONFIG:Debug>>:ARMA_NO_DEBUG>)
+endif()
+
+# A header that replaces core/PerformanceConstantsDefault.hpp, the numbers GpFlash's speed is tuned with, for other
+# hardware.
+set(GPFLASH_PERFORMANCE_CONSTANTS_HEADER "" CACHE FILEPATH "Header that replaces core/PerformanceConstantsDefault.hpp")
+if(GPFLASH_PERFORMANCE_CONSTANTS_HEADER)
+    get_filename_component(GPFLASH_PERFORMANCE_CONSTANTS_HEADER_PATH "${GPFLASH_PERFORMANCE_CONSTANTS_HEADER}" ABSOLUTE)
+    if(NOT EXISTS "${GPFLASH_PERFORMANCE_CONSTANTS_HEADER_PATH}")
+        message(FATAL_ERROR "GPFLASH_PERFORMANCE_CONSTANTS_HEADER does not exist: ${GPFLASH_PERFORMANCE_CONSTANTS_HEADER_PATH}")
+    endif()
+    set(GPFLASH_PERFORMANCE_DEFS "GPFLASH_PERFORMANCE_CONSTANTS_HEADER=\"${GPFLASH_PERFORMANCE_CONSTANTS_HEADER_PATH}\"")
 endif()
 
 # The posterior cache, which saves and loads a posterior, is the one part that needs HDF5. OFF leaves both out:
@@ -104,7 +116,10 @@ set_target_properties(GpFlashPrediction PROPERTIES EXPORT_NAME Prediction)
 target_include_directories(GpFlashPrediction INTERFACE
     $<BUILD_INTERFACE:${GPFLASH_ROOT}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_compile_definitions(GpFlashPrediction INTERFACE ${GPFLASH_ARMA_DEFS} ${GPFLASH_PLATFORM_DEFS})
+target_compile_definitions(GpFlashPrediction INTERFACE
+    ${GPFLASH_ARMA_DEFS}
+    ${GPFLASH_PLATFORM_DEFS}
+    ${GPFLASH_PERFORMANCE_DEFS})
 
 # A floor, not a pin.
 target_compile_features(GpFlashPrediction INTERFACE cxx_std_14)

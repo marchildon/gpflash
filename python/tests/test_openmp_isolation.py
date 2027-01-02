@@ -9,7 +9,7 @@ import pytest
 
 from gpflash import _core
 
-# A fit large enough to enter the OpenMP regions (n_train >= PERF_OMP_MIN_N_POINT, core/Platform.hpp), printing its
+# A fit large enough to enter the OpenMP regions (PERF_OMP_MIN_N_POINT), printing its
 # MLL. A module named as the script's argument is imported before gpflash, so its OpenMP runtime starts first.
 _FIT_SCRIPT = textwrap.dedent(
     """

@@ -286,3 +286,26 @@ def test_queries_during_inplace_conditioning():
         thread.join()
     assert posterior.n_cond_obs() == n_cond * n_obs and n_bad == [0] * n_reader
     np.testing.assert_allclose(posterior.eval(X_post_mat).var_post_vec, expected[-1], rtol=1e-12, atol=0.0)
+
+
+def test_metric_grad():
+    # Along a scaling of input l the metric's derivative is hp_gamma's, d hp_gamma_l = dM_ll / 2 at M = I.
+    rng = np.random.default_rng(0)
+    train_data = gpflash.TrainingData()
+    train_data.X_ntrain_ndim_mat = 2.0 * rng.random((10, 3))
+    train_data.f_val_train_vec = np.sin(train_data.X_ntrain_ndim_mat @ [2.0, 1.0, -0.5])
+    hp_val_struct = gpflash.HpVal()
+    hp_val_struct.hp_gamma_vec = np.ones(3)
+    model_opts = gpflash.ModelOptions()
+    model_opts.kmat_eig_max_ub_method = gpflash.EigMaxUbMethod.Trace
+    mll_result = gpflash.eval_mll_with_metric_grad(train_data, hp_val_struct, model_opts)
+    mll_hp_grad = mll_result.mll_hp_grad_struct
+    d_mll_d_metric_mat = mll_hp_grad.d_mll_d_metric_ndim_ndim_mat
+    assert d_mll_d_metric_mat.shape == (3, 3)
+    assert np.array_equal(d_mll_d_metric_mat, d_mll_d_metric_mat.T)
+    assert 2.0 * np.diag(d_mll_d_metric_mat) == pytest.approx(mll_hp_grad.d_mll_d_hp_gamma_vec, rel=1e-9)
+    assert mll_result.mll == gpflash.eval_mll(train_data, hp_val_struct, model_opts).mll
+
+    hp_val_struct.hp_gamma_vec = [1.0, 2.0, 1.0]
+    with pytest.raises(gpflash.NotImplementedFeatureError):
+        gpflash.eval_mll_with_metric_grad(train_data, hp_val_struct, model_opts)

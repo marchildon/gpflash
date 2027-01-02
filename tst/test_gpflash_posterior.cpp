@@ -436,9 +436,9 @@ static double calc_batch_vs_single_grad_err(
                      / d_mean_scale});
 }
 
-// The wide batch in blocks of kBlockQueries, as a batch past PERF_POST_VAR_BLOCK_N_ELEM goes, against the whole batch
-// at once: every field, as the largest difference over the whole batch's largest entry. Rounding only, through the
-// solve: a narrower block may take another BLAS path. Measured up to 4e-13 at n_train = 400.
+// The wide batch in blocks of kBlockQueries, as a batch past PERF_POST_VAR_BLOCK_N_ELEM goes, against the whole
+// batch at once: every field, as the largest difference over the whole batch's largest entry. Rounding only, through
+// the solve: a narrower block may take another BLAS path. Measured up to 4e-13 at n_train = 400.
 static double calc_blocks_vs_batch_err(const PostCase& test_case) {
     constexpr arma::uword kBlockQueries = 5;  // the 12 queries as 5, 5 and 2
     const gpflash::kernel::KernelBase& kern_fun =

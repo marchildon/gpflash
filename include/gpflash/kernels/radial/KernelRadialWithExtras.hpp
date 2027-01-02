@@ -11,9 +11,10 @@
 #include <armadillo>  // arma::vec
 #include <cstddef>    // std::ptrdiff_t
 
-#include "gpflash/core/Platform.hpp"         // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD(_REDUCTION), GPFLASH_SIMD_CLONES
-#include "gpflash/kernels/HpGradInputs.hpp"  // HpGradInputs
-#include "gpflash/kernels/ProfileLoops.hpp"  // ProfileLoops
+#include "gpflash/core/PerformanceConstants.hpp"  // PERF_EXP_CHUNK_LEN
+#include "gpflash/core/Platform.hpp"              // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD(_REDUCTION), GPFLASH_SIMD_CLONES
+#include "gpflash/kernels/HpGradInputs.hpp"       // HpGradInputs
+#include "gpflash/kernels/ProfileLoops.hpp"       // ProfileLoops
 #include "gpflash/kernels/radial/KernelRadial.hpp"  // KernelRadial
 
 namespace gpflash {

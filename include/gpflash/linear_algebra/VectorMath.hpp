@@ -5,11 +5,10 @@
 #pragma once
 
 #include <algorithm>  // std::min
-#include <cmath>      // std::cos, std::exp, std::sin
 #include <cstddef>    // std::ptrdiff_t
 #include <limits>     // std::numeric_limits
 
-#include "gpflash/core/Platform.hpp"  // GPFLASH_HAVE_VFORCE, GPFLASH_OMP_SIMD, GPFLASH_SIMD_CLONES
+#include "gpflash/core/Platform.hpp"  // GPFLASH_HAVE_VFORCE, GPFLASH_SIMD_CLONES, exp_in_loop
 
 #if GPFLASH_HAVE_VFORCE
 // The declarations in <vecLib/vForce.h>, repeated here rather than including <Accelerate/Accelerate.h>, whose BLAS
@@ -25,16 +24,16 @@ namespace detail {
 // The loops of fill_exp, fill_cos and fill_sin, for where vForce is not linked.
 GPFLASH_SIMD_CLONES inline void fill_exp_simd(const double* arg_ptr, const std::ptrdiff_t n_elem, double* exp_ptr) {
     GPFLASH_OMP_SIMD
-    for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) exp_ptr[i_elem] = std::exp(arg_ptr[i_elem]);
+    for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) exp_ptr[i_elem] = exp_in_loop(arg_ptr[i_elem]);
 }
 
 GPFLASH_SIMD_CLONES inline void fill_cos_simd(const double* arg_ptr, const std::ptrdiff_t n_elem, double* cos_ptr) {
     GPFLASH_OMP_SIMD
-    for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) cos_ptr[i_elem] = std::cos(arg_ptr[i_elem]);
+    for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) cos_ptr[i_elem] = cos_in_loop(arg_ptr[i_elem]);
 }
 GPFLASH_SIMD_CLONES inline void fill_sin_simd(const double* arg_ptr, const std::ptrdiff_t n_elem, double* sin_ptr) {
     GPFLASH_OMP_SIMD
-    for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) sin_ptr[i_elem] = std::sin(arg_ptr[i_elem]);
+    for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem) sin_ptr[i_elem] = sin_in_loop(arg_ptr[i_elem]);
 }
 
 #if GPFLASH_HAVE_VFORCE

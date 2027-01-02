@@ -8,7 +8,7 @@
 #pragma once
 
 #define GPFLASH_VERSION_MAJOR 0
-#define GPFLASH_VERSION_MINOR 8
+#define GPFLASH_VERSION_MINOR 9
 #define GPFLASH_VERSION_PATCH 0
 
 // A number's text. Its own macro, so that reading the version includes no other header.

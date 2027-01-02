@@ -166,7 +166,7 @@ bool test_same_term_twice(
     const TrainingData train_data = make_kernel_sum_train_data(der_case, sig2_f_val);
     HpVal hp_val_one_struct;
     hp_val_one_struct.hp_gamma_vec = {0.3, 0.2, 0.4};
-    hp_val_one_struct.hp_kern_extra_vec = arma::vec(n_extra, arma::fill::value(1.3));
+    hp_val_one_struct.hp_kern_extra_vec = arma::vec(n_extra).fill(1.3);
     hp_val_one_struct.hp_sig2_k = 1.3;
     HpVal hp_val_sum_struct = hp_val_one_struct;
     hp_val_sum_struct.hp_gamma_vec = arma::repmat(hp_val_one_struct.hp_gamma_vec, 2, 1);

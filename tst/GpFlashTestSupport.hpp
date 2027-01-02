@@ -11,7 +11,8 @@
 #include <string>
 
 #include "gpflash/core/Errors.hpp"                             // gpflash::ErrorInvalidInput, for rejects below
-#include "gpflash/core/Platform.hpp"                           // gpflash::PERF_OMP_MIN_N_POINT
+#include "gpflash/core/PerformanceConstants.hpp"               // PERF_OMP_MIN_N_POINT
+#include "gpflash/core/Platform.hpp"                           // GPFLASH_OMP_MAX_THREADS
 #include "gpflash/inputs/EigMaxUbMethod.hpp"                   // EigMaxUbMethod, for the mean model nugget references
 #include "gpflash/inputs/TrainingData.hpp"                     // gpflash::TrainingData, for make_train_data
 #include "gpflash/linear_algebra/ReservedCholFactor.hpp"       // ReservedCholFactor, for to_mat_lower below
@@ -293,9 +294,17 @@ inline double calc_mean_model_eta_ref(
     return mean_model_eta_ref;
 }
 
-// The mean model weights (Z + mean_model_eta diag(Z))^-1 Basis^T Sigma^-1 f_data_train, Z = Basis^T Sigma^-1 Basis,
-// from the caller's Sigma^-1 Basis and Sigma^-1 f_data_train, and empty for a basis with no columns. A dense
-// equilibrated solve, not the library's preconditioned Cholesky.
+// The inverse of the unit upper triangular R that makes the columns of Basis R^-1 orthogonal in the inner product
+// a^T Sigma^-1 b (mean/MeanModelWeights.hpp), from the Gram matrix Basis^T Sigma^-1 Basis = R^T D R.
+inline arma::mat calc_mean_model_R_inv_ref_mat(const arma::mat& mean_model_gram_mat) {
+    arma::mat R_mat_upper = arma::chol(mean_model_gram_mat);
+    R_mat_upper.each_col() /= R_mat_upper.diag().eval();
+    return arma::inv(arma::trimatu(R_mat_upper));
+}
+
+// The mean model weights R^-1 (Z + mean_model_eta diag(Z))^-1 Q^T Sigma^-1 f_data_train, Q = Basis R^-1 and
+// Z = Q^T Sigma^-1 Q, from the caller's Sigma^-1 Basis and Sigma^-1 f_data_train, and empty for a basis with no
+// columns. A dense equilibrated solve, not the library's preconditioned Cholesky.
 inline arma::vec calc_hp_beta_ref_vec(
         const arma::mat& Basis_ntrain_nbasis_mat,
         const arma::mat& lin_sol_sigma_Basis_ntrain_nbasis_mat,
@@ -305,11 +314,14 @@ inline arma::vec calc_hp_beta_ref_vec(
     arma::vec hp_beta_ref_vec(Basis_ntrain_nbasis_mat.n_cols);
 
     if (Basis_ntrain_nbasis_mat.n_cols > 0) {
-        arma::mat mean_model_gram_mat = Basis_ntrain_nbasis_mat.t() * lin_sol_sigma_Basis_ntrain_nbasis_mat;
+        const arma::mat R_inv_mat =
+                calc_mean_model_R_inv_ref_mat(Basis_ntrain_nbasis_mat.t() * lin_sol_sigma_Basis_ntrain_nbasis_mat);
+        const arma::mat Q_ntrain_nbasis_mat = Basis_ntrain_nbasis_mat * R_inv_mat;
+        arma::mat mean_model_gram_mat = Q_ntrain_nbasis_mat.t() * lin_sol_sigma_Basis_ntrain_nbasis_mat * R_inv_mat;
         mean_model_gram_mat.diag() *= 1.0 + calc_mean_model_eta_ref(mean_model_gram_mat, cond_max, eig_max_ub_method);
-        const arma::vec Basis_sigma_inv_f_data_train_vec = Basis_ntrain_nbasis_mat.t() * lin_sol_sigma_f_data_train_vec;
-        hp_beta_ref_vec =
-                arma::solve(mean_model_gram_mat, Basis_sigma_inv_f_data_train_vec, arma::solve_opts::equilibrate);
+        const arma::vec Q_sigma_inv_f_data_train_vec = Q_ntrain_nbasis_mat.t() * lin_sol_sigma_f_data_train_vec;
+        hp_beta_ref_vec = R_inv_mat
+                * arma::solve(mean_model_gram_mat, Q_sigma_inv_f_data_train_vec, arma::solve_opts::equilibrate);
     }
 
     return hp_beta_ref_vec;

@@ -9,6 +9,8 @@ pytest.importorskip("botorch")
 
 from botorch.acquisition import qLogExpectedImprovement, qLogNoisyExpectedImprovement  # noqa: E402
 from botorch.acquisition.multi_objective import qLogNoisyExpectedHypervolumeImprovement  # noqa: E402
+from botorch.acquisition.objective import GenericMCObjective  # noqa: E402
+from botorch.models import ModelListGP  # noqa: E402
 from botorch.models.model import ModelList  # noqa: E402
 from botorch.optim import optimize_acqf  # noqa: E402
 from botorch.sampling import ListSampler, SobolQMCNormalSampler  # noqa: E402
@@ -249,3 +251,68 @@ def test_model_list_with_q_log_nehvi(data):
             values.append(acqf(X_query_tensor).numpy())
     assert np.all(np.isfinite(values[0]))
     np.testing.assert_allclose(values[0], values[1], rtol=1e-7)
+
+
+def test_model_list_with_an_outcome_constraint(data):
+    # The first output maximized where the second is at most its median, one model each. The two ModelLists draw the
+    # same samples; a ModelListGP, for GPyTorch models, takes one sampler for all of its outputs.
+    X_train_mat, Y_train_mat = data
+    model_pairs = [make_model_pair(X_train_mat, Y_train_mat[:, i : i + 1], add_cov_nugget=False) for i in range(2)]
+    list_sampler = ListSampler(*(SobolQMCNormalSampler(sample_shape=torch.Size([32]), seed=i) for i in range(2)))
+    cases = [
+        (ModelList(*(pair[0] for pair in model_pairs)), list_sampler),
+        (ModelList(*(pair[1] for pair in model_pairs)), list_sampler),
+        (ModelListGP(*(pair[1] for pair in model_pairs)), SobolQMCNormalSampler(torch.Size([32]), seed=0)),
+    ]
+    constraint_ub = Y_train_mat[:, 1].median()
+
+    values, grads = [], []
+    for model_list, sampler in cases:
+        acqf = qLogNoisyExpectedImprovement(
+            model_list,
+            X_baseline=X_train_mat[:8],  # a joint covariance far from singular, whose factors agree
+            sampler=sampler,
+            objective=GenericMCObjective(lambda Y_tensor, X=None: Y_tensor[..., 0]),
+            constraints=[lambda Y_tensor: Y_tensor[..., 1] - constraint_ub],
+            prune_baseline=False,
+            cache_root=False,
+        )
+        X_query_tensor = torch.rand(4, 2, N_DIM, generator=torch.Generator().manual_seed(8), dtype=torch.float64)
+        X_query_tensor.requires_grad_(True)
+        acqf_vec = acqf(X_query_tensor)
+        acqf_vec.sum().backward()
+        values.append(acqf_vec.detach().numpy())
+        grads.append(X_query_tensor.grad.numpy())
+    assert all(np.all(np.isfinite(array)) for array in values + grads)
+    np.testing.assert_allclose(values[0], values[1], rtol=1e-7)
+    np.testing.assert_allclose(grads[0], grads[1], rtol=1e-6, atol=1e-7 * np.abs(grads[1]).max())
+
+
+def test_optimize_acqf_with_a_large_batch():
+    # q = 20 on 300 points, as a batch of simulations asks for: the batch improves on its start, inside the bounds, and
+    # its points are distinct.
+    n_train, n_joint = 300, 20
+    gen = torch.Generator().manual_seed(0)
+    X_train_mat = torch.rand(n_train, N_DIM, generator=gen, dtype=torch.float64)
+    Y_train_mat = torch.sin(3.0 * X_train_mat).sum(-1, keepdim=True)
+    Y_train_mat = Y_train_mat + 0.05 * torch.randn(n_train, 1, generator=gen, dtype=torch.float64)
+    model = fit(GpFlashBoTorchModel(X_train_mat, Y_train_mat, optz_opts=sq_exp_optz_opts()))
+    acqf = qLogNoisyExpectedImprovement(
+        model, X_baseline=X_train_mat, sampler=SobolQMCNormalSampler(sample_shape=torch.Size([32]), seed=0)
+    )
+    X_start_tensor = torch.rand(1, n_joint, N_DIM, generator=gen, dtype=torch.float64)
+    with torch.no_grad():
+        start_value = acqf(X_start_tensor).item()
+    candidate_mat, value = optimize_acqf(
+        acqf,
+        torch.stack([torch.zeros(N_DIM), torch.ones(N_DIM)]).to(torch.float64),
+        q=n_joint,
+        num_restarts=1,
+        batch_initial_conditions=X_start_tensor,
+        options={"maxiter": 10},
+    )
+    assert candidate_mat.shape == (n_joint, N_DIM)
+    assert candidate_mat.min() >= 0.0
+    assert candidate_mat.max() <= 1.0
+    assert value.item() > start_value
+    assert torch.pdist(candidate_mat).min() > 0.0

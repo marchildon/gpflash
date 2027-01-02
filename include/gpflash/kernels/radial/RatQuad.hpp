@@ -1,7 +1,6 @@
 /** RatQuad.hpp -- rational quadratic kernel. */
 #pragma once
 
-#include <cmath>    // std::log, std::pow
 #include <cstddef>  // std::ptrdiff_t
 
 #include "gpflash/core/Platform.hpp"                          // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD, GPFLASH_SIMD_CLONES
@@ -37,7 +36,7 @@ class RatQuadProfile {
     double calc_static_rdot3(const double u_val) const { return rdot3_coef_ * (1.0 / u_val) * (1.0 / u_val); }
 
     ExtraDerTerms calc_extra_der_terms(const int /*i_extra*/, const double u_val) const {
-        const double ln_u = std::log(u_val);
+        const double ln_u = gpflash::detail::log_in_loop(u_val);
         const double u_ratio = (u_val - 1.0) / (hp_rho_ * u_val);
         ExtraDerTerms terms;
         terms.h_alpha = u_val * ln_u - (u_val - 1.0);
@@ -51,7 +50,7 @@ class RatQuadProfile {
             double* GPFLASH_RESTRICT val_ptr, const std::ptrdiff_t n_elem, const double exponent) {
         GPFLASH_OMP_SIMD
         for (std::ptrdiff_t i_elem = 0; i_elem < n_elem; ++i_elem)
-            val_ptr[i_elem] = std::pow(val_ptr[i_elem], exponent);
+            val_ptr[i_elem] = gpflash::detail::pow_in_loop(val_ptr[i_elem], exponent);
     }
 
     double hp_rho_, inv_2_hp_rho_, rdot2_coef_, rdot3_coef_;

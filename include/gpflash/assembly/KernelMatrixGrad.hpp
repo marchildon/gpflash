@@ -16,14 +16,18 @@
 #include <armadillo>
 #include <cstddef>
 
-#include "gpflash/assembly/KernTermHpGrad.hpp"  // KernTermHpGrad, check_kern_term_hp_grad
-#include "gpflash/assembly/SigmaGrad.hpp"       // calc_psi_val
-#include "gpflash/assembly/SymmetryMatrix.hpp"  // calc_packed_lower_offset, gather_active_row_packed_vec
-#include "gpflash/core/Platform.hpp"            // GPFLASH_RESTRICT, OMP constants
-#include "gpflash/inputs/KernMatRowLayout.hpp"  // KernMatRowLayout
-#include "gpflash/inputs/SymmetrySpec.hpp"      // SymmetrySpec
-#include "gpflash/kernels/HpGradInputs.hpp"     // kernel::HpGradInputs
-#include "gpflash/kernels/KernelBase.hpp"       // kernel::KernelBase
+#include "gpflash/assembly/KernTermHpGrad.hpp"       // KernTermHpGrad, check_kern_term_hp_grad
+#include "gpflash/assembly/SigmaGrad.hpp"            // calc_psi_val
+#include "gpflash/assembly/SymmetryMatrix.hpp"       // calc_packed_lower_offset, gather_active_row_packed_vec
+#include "gpflash/core/PerformanceConstants.hpp"     // PERF_*
+#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT
+#include "gpflash/core/ThreadLimit.hpp"              // calc_n_elem_unshared, calc_n_thread_calling_blas
+#include "gpflash/inputs/KernMatRowLayout.hpp"       // KernMatRowLayout
+#include "gpflash/inputs/SymmetrySpec.hpp"           // SymmetrySpec
+#include "gpflash/kernels/HpGradInputs.hpp"          // kernel::HpGradInputs
+#include "gpflash/kernels/KernelBase.hpp"            // kernel::KernelBase
+#include "gpflash/linear_algebra/BlasLapack.hpp"     // blas::gemm
+#include "gpflash/linear_algebra/InnerProducts.hpp"  // calc_dot_prod_simd
 
 namespace gpflash {
 namespace detail {
@@ -57,40 +61,51 @@ GPFLASH_SIMD_CLONES inline void fill_signed_A_col(
                 * kern_common_rdot_col_ptr[i_below];
 }
 
-// The pair term, 2 sum_{i>j} A_ij h^(alpha,l)_ij with A = Psi .* C^(rdot), one column of A at a time in a
-// thread-local buffer. The factor of two is applied here; the outer sigma_k^2 is the caller's.
-//
-// The active row's c^(rdot) is scattered one entry per column, so the sweep gathers it as it passes rather than
-// in a second pass. idx_K_corr_max_abs_row_sum of -1 asks for none, and it comes back zero.
-//
-// Sigma_inv_mat_lower is read only: Psi's Sigma^-1 (SigmaGrad.hpp) lower with diag, c^(rdot) strict upper.
-inline KernTermHpGrad calc_kern_term_hp_grad(
+// row_sum_ptr += A_col_ptr. Returns the column's sum.
+GPFLASH_SIMD_CLONES inline double add_col_to_row_sums(
+        const int n_below, const double* GPFLASH_RESTRICT A_col_ptr, double* GPFLASH_RESTRICT row_sum_ptr) {
+    double col_sum = 0.0;
+    GPFLASH_OMP_SIMD_REDUCTION(+ : col_sum)
+    for (int i_below = 0; i_below < n_below; ++i_below) {
+        row_sum_ptr[i_below] += A_col_ptr[i_below];
+        col_sum += A_col_ptr[i_below];
+    }
+    return col_sum;
+}
+
+// sum_i weight_i x_i^2
+GPFLASH_SIMD_CLONES inline double calc_weighted_sq_sum(
+        const int n_elem, const double* GPFLASH_RESTRICT weight_ptr, const double* GPFLASH_RESTRICT x_ptr) {
+    double sq_sum = 0.0;
+    GPFLASH_OMP_SIMD_REDUCTION(+ : sq_sum)
+    for (int i_elem = 0; i_elem < n_elem; ++i_elem) sq_sum += (weight_ptr[i_elem] * x_ptr[i_elem]) * x_ptr[i_elem];
+    return sq_sum;
+}
+
+// sum_{i>j} A_ij h^(alpha,l)_ij with A = Psi .* C^(rdot), for any kernel, one column of A at a time in a thread-local
+// buffer. The arguments are calc_kern_term_hp_grad's.
+inline KernHpGrad calc_pair_sum_by_col(
         const kernel::KernelBase& kern_fun,
         const kernel::HpGradInputs& hp_grad_inputs,
         const arma::vec& lin_sol_sigma_residual_vec,
         const arma::mat& Sigma_inv_mat_lower,
-        const int idx_K_corr_max_abs_row_sum,
         const SymmetrySpec& symmetry_spec,
         const arma::vec& kern_common_rdot_mirror_packed_vec) {
     const int n_dim = static_cast<int>(hp_grad_inputs.hp_gamma_vec.n_elem);
     const int n_hp_kern_extra = kern_fun.n_hp_kern_extra(n_dim);
     const int n_train = static_cast<int>(lin_sol_sigma_residual_vec.n_elem);
-    const bool has_active_row = (idx_K_corr_max_abs_row_sum != -1);
     const bool has_symmetry = symmetry_spec.is_on();
     const double parity_sign = symmetry_spec.parity_sign();
 
-    KernTermHpGrad kern_term_hp_grad;
-    arma::vec& d_mll_d_hp_gamma_vec = kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_gamma_vec;
-    arma::vec& d_mll_d_hp_kern_extra_vec = kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_kern_extra_vec;
+    KernHpGrad pair_sum;
+    arma::vec& d_mll_d_hp_gamma_vec = pair_sum.d_mll_d_hp_gamma_vec;
+    arma::vec& d_mll_d_hp_kern_extra_vec = pair_sum.d_mll_d_hp_kern_extra_vec;
     d_mll_d_hp_gamma_vec.zeros(n_dim);
     d_mll_d_hp_kern_extra_vec.zeros(n_hp_kern_extra);
 
     const double* kern_common_rdot_mirror_packed_ptr =
             has_symmetry ? kern_common_rdot_mirror_packed_vec.memptr() : nullptr;
 
-    kern_term_hp_grad.active_row_kern_common_rdot_vec.zeros(n_train);
-    double* GPFLASH_RESTRICT active_row_kern_common_rdot_ptr =
-            kern_term_hp_grad.active_row_kern_common_rdot_vec.memptr();
     const double* GPFLASH_RESTRICT lin_sol_ptr = lin_sol_sigma_residual_vec.memptr();
     // Sigma^-1 and c^(rdot) share this buffer, so they share one unqualified base pointer: two
     // restrict-qualified aliases of the same memory are undefined behavior as soon as either is written. The
@@ -131,16 +146,6 @@ inline KernTermHpGrad calc_kern_term_hp_grad(
                 // based at the first row below the diagonal, so both take i_below where full-length vectors take i_row.
                 const double* GPFLASH_RESTRICT kern_common_rdot_col_ptr =
                         sigma_inv_and_rdot_ptr + static_cast<std::ptrdiff_t>(n_train - 1 - i_col) * n_train;
-                // Columns left of the active row hold one of its entries each, its own column holds the rest, so no
-                // entry is written twice.
-                if (has_active_row) {
-                    if (i_col < idx_K_corr_max_abs_row_sum)
-                        active_row_kern_common_rdot_ptr[i_col] =
-                                kern_common_rdot_col_ptr[idx_K_corr_max_abs_row_sum - i_col - 1];
-                    else if (i_col == idx_K_corr_max_abs_row_sum)
-                        for (int i_row = i_col + 1; i_row < n_train; ++i_row)
-                            active_row_kern_common_rdot_ptr[i_row] = kern_common_rdot_col_ptr[i_row - i_col - 1];
-                }
                 // A_ij = Psi_ij c^(rdot)_ij, as the GpFlash paper writes it. Psi is what the two terms share, so a
                 // symmetry model forms both adjoints from one pass over it, and parity_sign is folded into the mirrored
                 // one so both terms accumulate into the same running sum.
@@ -197,12 +202,188 @@ inline KernTermHpGrad calc_kern_term_hp_grad(
                     d_mll_d_hp_kern_extra_ncolstride_ncolchunk_mat.col(i_col_chunk).head(n_hp_kern_extra);
     }
 
-    // A and H are both symmetric, so the strict lower triangle the sweep covered stands for both halves.
-    d_mll_d_hp_gamma_vec *= 2.0;
-    d_mll_d_hp_kern_extra_vec *= 2.0;
+    return pair_sum;
+}
 
+// calc_pair_sum_by_col for a radial kernel, whose h^(gamma,l)_ij = gamma_l (x_il - x_jl)^2 makes the sums for hp_gamma
+// matrix products, the adjoint of the products that give the distances:
+//
+//     sum_{i>j} A_ij (x_il - x_jl)^2 = sum_i a_i x_il^2 - 2 sum_j x_jl (W^T X)_jl
+//
+// where W is the strict lower triangle of A and a_i = sum_{j != i} A_ij. The mirrored term's separation s_l x_il - x_jl
+// multiplies its W^T X by s_l. X is taken about its mean, except in a dimension the mirror flips, which keeps the terms
+// that cancel small. W is formed a block of columns at a time, each block with sums of its own, added in order after
+// the sweep so that the gradient is the same at any thread count.
+inline KernHpGrad calc_pair_sum_radial(
+        const kernel::KernelBase& kern_fun,
+        const kernel::HpGradInputs& hp_grad_inputs,
+        const arma::vec& lin_sol_sigma_residual_vec,
+        const arma::mat& Sigma_inv_mat_lower,
+        const SymmetrySpec& symmetry_spec,
+        const arma::vec& kern_common_rdot_mirror_packed_vec) {
+    const int n_dim = static_cast<int>(hp_grad_inputs.hp_gamma_vec.n_elem);
+    const int n_hp_kern_extra = kern_fun.n_hp_kern_extra(n_dim);
+    const int n_train = static_cast<int>(lin_sol_sigma_residual_vec.n_elem);
+    const int n_col_blk = (n_train + PERF_GRAD_COL_BLOCK - 1) / PERF_GRAD_COL_BLOCK;
+    const int n_term = symmetry_spec.is_on() ? 2 : 1;  // the kernel and, in a symmetry model, its mirrored term
+
+    arma::mat X_centered_ntrain_ndim_mat = hp_grad_inputs.X_ntrain_ndim_mat;
+    arma::rowvec x_center_row_vec = arma::mean(X_centered_ntrain_ndim_mat, 0);
+    if (symmetry_spec.is_on()) x_center_row_vec.elem(arma::find(symmetry_spec.mirror_sign_vec < 0.0)).zeros();
+    X_centered_ntrain_ndim_mat.each_row() -= x_center_row_vec;
+
+    // Each column is padded so that no two threads write one cache line.
+    arma::mat A_row_sum_ntrainstride_ncolblk_mat(calc_n_elem_unshared(n_train), n_col_blk, arma::fill::zeros);
+    arma::mat cross_sum_ndimstride_ncolblk_mat(calc_n_elem_unshared(n_dim), n_col_blk, arma::fill::zeros);
+    arma::mat d_mll_d_hp_kern_extra_ncolstride_ncolblk_mat(
+            n_hp_kern_extra > 0 ? calc_n_elem_unshared(n_hp_kern_extra) : 0, n_col_blk, arma::fill::zeros);
+
+    // A thread needs two blocks to be worth starting.
+    const int n_thread =
+            n_train >= PERF_OMP_MIN_N_POINT ? std::max(1, std::min(calc_n_thread_calling_blas(), n_col_blk / 2)) : 1;
+    // Where the region runs on one thread, so does each BLAS call in it: a team started inside such a region is made
+    // of new threads every time, which costs more than the work.
+    const ScopedThreadLimit thread_limit(n_thread);
+    // Each thread's slice holds its block's W and W^T X. Allocated before the region opens, since an exception escaping
+    // an OpenMP block terminates.
+    const int n_col_max = std::min(n_train, PERF_GRAD_COL_BLOCK);
+    arma::cube W_ntrain_ncolmax_nthread_cube(n_train, n_col_max, n_thread, arma::fill::none);
+    arma::cube WtX_ncolmax_ndim_nthread_cube(n_col_max, n_dim, n_thread, arma::fill::none);
+
+#pragma omp parallel for schedule(dynamic, 1) num_threads(n_thread) if (n_thread > 1)
+    for (int i_col_blk = 0; i_col_blk < n_col_blk; ++i_col_blk) {
+        double* W_ptr = W_ntrain_ncolmax_nthread_cube.slice_memptr(GPFLASH_OMP_THREAD_NUM());
+        double* WtX_ptr = WtX_ncolmax_ndim_nthread_cube.slice_memptr(GPFLASH_OMP_THREAD_NUM());
+        const int idx_col_begin = i_col_blk * PERF_GRAD_COL_BLOCK;
+        const int n_col = std::min(PERF_GRAD_COL_BLOCK, n_train - idx_col_begin);
+        const int n_row = n_train - idx_col_begin;  // the rows above are zero in all of the block's columns
+        double* A_row_sum_ptr = A_row_sum_ntrainstride_ncolblk_mat.colptr(i_col_blk) + idx_col_begin;
+        double* cross_sum_ptr = cross_sum_ndimstride_ncolblk_mat.colptr(i_col_blk);
+
+        for (int i_term = 0; i_term < n_term; ++i_term) {
+            const bool is_mirrored = (i_term == 1);
+            const double* mirror_sign_ptr = is_mirrored ? symmetry_spec.mirror_sign_vec.memptr() : nullptr;
+            const double sign = is_mirrored ? symmetry_spec.parity_sign() : 1.0;
+            for (int i_col = 0; i_col < n_col; ++i_col) {
+                const int idx_col = idx_col_begin + i_col;
+                const int n_below = n_train - 1 - idx_col;
+                // The layouts of c^(rdot) calc_pair_sum_by_col reads.
+                const double* kern_common_rdot_col_ptr = is_mirrored
+                        ? kern_common_rdot_mirror_packed_vec.memptr() + calc_packed_lower_offset(idx_col, n_train) + 1
+                        : Sigma_inv_mat_lower.colptr(n_train - 1 - idx_col);
+                double* W_col_ptr = W_ptr + static_cast<std::ptrdiff_t>(i_col) * n_row;
+                std::fill_n(W_col_ptr, i_col + 1, 0.0);
+                double* A_col_ptr = W_col_ptr + i_col + 1;
+                fill_signed_A_col(
+                        n_below,
+                        lin_sol_sigma_residual_vec.memptr() + idx_col + 1,
+                        lin_sol_sigma_residual_vec(idx_col),
+                        Sigma_inv_mat_lower.colptr(idx_col) + idx_col + 1,
+                        kern_common_rdot_col_ptr,
+                        sign,
+                        A_col_ptr);
+                A_row_sum_ptr[i_col] += add_col_to_row_sums(n_below, A_col_ptr, A_row_sum_ptr + i_col + 1);
+                if (n_hp_kern_extra > 0 && n_below > 0)
+                    kern_fun.add_hp_kern_extra_grad_contribution(
+                            hp_grad_inputs,
+                            idx_col,
+                            idx_col + 1,
+                            n_train,
+                            A_col_ptr,
+                            mirror_sign_ptr,
+                            d_mll_d_hp_kern_extra_ncolstride_ncolblk_mat.colptr(i_col_blk));
+            }
+            gpflash::blas::gemm(
+                    /*transa=*/'T',
+                    /*transb=*/'N',
+                    n_col,
+                    n_dim,
+                    n_row,
+                    /*blas_alpha=*/1.0,
+                    W_ptr,
+                    n_row,
+                    X_centered_ntrain_ndim_mat.memptr() + idx_col_begin,
+                    n_train,
+                    /*blas_beta=*/0.0,
+                    WtX_ptr,
+                    n_col_max);
+            for (int i_dim = 0; i_dim < n_dim; ++i_dim) {
+                const double cross_sum = calc_dot_prod_simd(
+                        WtX_ptr + static_cast<std::ptrdiff_t>(i_dim) * n_col_max,
+                        X_centered_ntrain_ndim_mat.colptr(i_dim) + idx_col_begin,
+                        n_col);
+                cross_sum_ptr[i_dim] += is_mirrored ? mirror_sign_ptr[i_dim] * cross_sum : cross_sum;
+            }
+        }
+    }
+
+    KernHpGrad pair_sum;
+    const arma::vec A_row_sum_vec = arma::sum(A_row_sum_ntrainstride_ncolblk_mat.head_rows(n_train), 1);
+    const arma::vec cross_sum_vec = arma::sum(cross_sum_ndimstride_ncolblk_mat.head_rows(n_dim), 1);
+    pair_sum.d_mll_d_hp_gamma_vec.set_size(n_dim);
+    for (int i_dim = 0; i_dim < n_dim; ++i_dim) {
+        const double sq_sum =
+                calc_weighted_sq_sum(n_train, A_row_sum_vec.memptr(), X_centered_ntrain_ndim_mat.colptr(i_dim));
+        pair_sum.d_mll_d_hp_gamma_vec(i_dim) =
+                hp_grad_inputs.hp_gamma_vec(i_dim) * (sq_sum - 2.0 * cross_sum_vec(i_dim));
+    }
+    pair_sum.d_mll_d_hp_kern_extra_vec.zeros(n_hp_kern_extra);
+    if (n_hp_kern_extra > 0)
+        pair_sum.d_mll_d_hp_kern_extra_vec =
+                arma::sum(d_mll_d_hp_kern_extra_ncolstride_ncolblk_mat.head_rows(n_hp_kern_extra), 1);
+    return pair_sum;
+}
+
+// c^(rdot) between the active row's point and every other point, zero at the point itself.
+inline arma::vec gather_active_row_kern_common_rdot(
+        const arma::mat& Sigma_inv_mat_lower, const int idx_K_corr_max_abs_row_sum) {
+    const int n_train = static_cast<int>(Sigma_inv_mat_lower.n_rows);
+    arma::vec active_row_kern_common_rdot_vec(n_train, arma::fill::zeros);
+    for (int i_train = 0; i_train < n_train; ++i_train) {
+        if (i_train == idx_K_corr_max_abs_row_sum) continue;
+        const int idx_col = std::min(i_train, idx_K_corr_max_abs_row_sum);
+        const int i_below = std::max(i_train, idx_K_corr_max_abs_row_sum) - idx_col - 1;
+        active_row_kern_common_rdot_vec(i_train) = Sigma_inv_mat_lower(i_below, n_train - 1 - idx_col);
+    }
+    return active_row_kern_common_rdot_vec;
+}
+
+// The pair term of a model without gradient data, 2 sum_{i>j} A_ij h^(alpha,l)_ij. The outer sigma_k^2 is the caller's.
+// idx_K_corr_max_abs_row_sum of -1 asks for no active row, and it comes back zero.
+//
+// Sigma_inv_mat_lower is read only: Psi's Sigma^-1 (SigmaGrad.hpp) lower with diag, c^(rdot) strict upper.
+inline KernTermHpGrad calc_kern_term_hp_grad(
+        const kernel::KernelBase& kern_fun,
+        const kernel::HpGradInputs& hp_grad_inputs,
+        const arma::vec& lin_sol_sigma_residual_vec,
+        const arma::mat& Sigma_inv_mat_lower,
+        const int idx_K_corr_max_abs_row_sum,
+        const SymmetrySpec& symmetry_spec,
+        const arma::vec& kern_common_rdot_mirror_packed_vec) {
+    KernTermHpGrad kern_term_hp_grad;
+    const int n_dim = static_cast<int>(hp_grad_inputs.hp_gamma_vec.n_elem);
+    const bool use_matrix_products = kern_fun.is_radial() && n_dim >= PERF_GRAD_BLAS_MIN_N_DIM;
+    const auto calc_pair_sum = use_matrix_products ? calc_pair_sum_radial : calc_pair_sum_by_col;
+    kern_term_hp_grad.kern_hp_grad = calc_pair_sum(
+            kern_fun,
+            hp_grad_inputs,
+            lin_sol_sigma_residual_vec,
+            Sigma_inv_mat_lower,
+            symmetry_spec,
+            kern_common_rdot_mirror_packed_vec);
+    // A and H are both symmetric, so the strict lower triangle stands for both halves.
+    kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_gamma_vec *= 2.0;
+    kern_term_hp_grad.kern_hp_grad.d_mll_d_hp_kern_extra_vec *= 2.0;
+
+    const bool has_active_row = (idx_K_corr_max_abs_row_sum != -1);
+    const int n_train = static_cast<int>(lin_sol_sigma_residual_vec.n_elem);
+    if (has_active_row)
+        kern_term_hp_grad.active_row_kern_common_rdot_vec =
+                gather_active_row_kern_common_rdot(Sigma_inv_mat_lower, idx_K_corr_max_abs_row_sum);
+    else
+        kern_term_hp_grad.active_row_kern_common_rdot_vec.zeros(n_train);
     // The mirrored term's active row, which the eta gradient needs, from the packed triangle that holds it.
-    if (has_symmetry && has_active_row)
+    if (symmetry_spec.is_on() && has_active_row)
         kern_term_hp_grad.active_row_kern_common_rdot_mirror_vec =
                 gather_active_row_packed_vec(kern_common_rdot_mirror_packed_vec, idx_K_corr_max_abs_row_sum, n_train);
 

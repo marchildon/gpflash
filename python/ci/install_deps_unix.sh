@@ -74,8 +74,14 @@ build_openblas() {
     # touches a kernel only clang builds on Windows use. The ceiling hides a git repository around WORK_DIR, inside which
     # git apply would skip every file and still succeed.
     local patch
+    apply_to_openblas() { GIT_CEILING_DIRECTORIES="$WORK_DIR" git -C "$WORK_DIR/OpenBLAS-${OPENBLAS_VERSION}" apply "$@"; }
     for patch in "$SCRIPT_DIR"/openblas_patches/*.diff; do
-        GIT_CEILING_DIRECTORIES="$WORK_DIR" git -C "$WORK_DIR/OpenBLAS-${OPENBLAS_VERSION}" apply "$patch"
+        apply_to_openblas "$patch"
+        # An applied patch does not apply again; a skipped one does.
+        if apply_to_openblas --check "$patch" 2>/dev/null; then
+            echo "install_deps_unix.sh: $(basename "$patch") changed nothing" >&2
+            exit 1
+        fi
     done
     # DYNAMIC_ARCH picks the kernels for the CPU at run time; TARGET is only the baseline. NOFORTRAN builds LAPACK
     # from its C translation, so the wheel needs no libgfortran. USE_OPENMP shares GpFlash's OpenMP runtime rather

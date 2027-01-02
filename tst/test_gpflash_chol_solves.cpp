@@ -237,8 +237,9 @@ bool test_inner_products(const char* name, const int n_train) {
     return report(name, worst_err < kTolAltPath, detail);
 }
 
-// The four tall products against dense ones, with sizes on both sides of each PERF_ACCELERATE_* threshold and column
-// counts that leave remainder columns. The _simd loops are also checked directly, since only Accelerate selects them.
+// The four tall products against dense ones, with sizes on both sides of each PERF_ACCELERATE_* threshold and
+// column counts that leave remainder columns. The _simd loops are also checked directly, since only Accelerate selects
+// them.
 bool test_tall_products(const char* name) {
     double worst_err = 0.0;
     for (const arma::uword n_row : {7u, 300u, 2000u})

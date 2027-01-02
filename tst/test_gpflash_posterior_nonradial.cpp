@@ -24,7 +24,7 @@
 #include <random>
 
 #include "GpFlashTestSupport.hpp"
-#include "gpflash/core/Platform.hpp"  // PERF_OMP_MIN_N_POST_ELEM
+#include "gpflash/core/PerformanceConstants.hpp"  // PERF_OMP_MIN_N_POST_ELEM
 #include "gpflash/posterior_build/PosteriorBuild.hpp"
 #include "gpflash/posterior_eval/GpPosterior.hpp"  // GpPosterior
 

@@ -31,7 +31,9 @@
 #include <cstddef>  // std::ptrdiff_t
 
 #include "gpflash/assembly/SymmetryMatrix.hpp"              // the mirrored points and diagonal
-#include "gpflash/core/Platform.hpp"                        // PERF_POST_MEAN_*, calc_n_thread_post_batch, OpenMP
+#include "gpflash/core/PerformanceConstants.hpp"            // PERF_*
+#include "gpflash/core/Platform.hpp"                        // the OpenMP helpers
+#include "gpflash/core/ThreadLimit.hpp"                     // ScopedThreadLimit, calc_n_thread_post_batch
 #include "gpflash/kernels/KernelBase.hpp"                   // kernel::KernelBase
 #include "gpflash/linear_algebra/Cholesky.hpp"              // the mean model variance's solves against L_Zt
 #include "gpflash/linear_algebra/InnerProducts.hpp"         // fill_mat_*_prod, calc_dot_prod_simd, clamp_sq_dist
@@ -88,9 +90,9 @@ inline arma::vec calc_mean_post_val_vec(
 // k_*^T v_res, and for the gradient q = v_res .* c^(rdot), Ydot^T Q and Q's column sums, which
 // calc_kern_q_Hr_prod_mat finishes. A symmetry model's mirrored term is not handled here.
 
-// How a mean-only batch is split: threads by each query's work (Platform.hpp), and blocks of at most
-// PERF_POST_MEAN_QUERY_BLOCK queries, fewer where some thread would get no block. n_kern_pass is the number of kernels
-// evaluated at each training point. Shared with the gradient-enhanced form at the end of this file and with
+// How a mean-only batch is split: threads by each query's work (ThreadLimit.hpp), and blocks of at most
+// PERF_POST_MEAN_QUERY_BLOCK queries, fewer where some thread would get no block. n_kern_pass is the number of
+// kernels evaluated at each training point. Shared with the gradient-enhanced form at the end of this file and with
 // SumPosteriorMean.hpp, which counts the features of every factor in n_feature.
 struct MeanPostBlocks {
     int n_thread = 1;
@@ -167,6 +169,9 @@ inline arma::vec calc_mean_post_val_vec_in_blocks(
     if (needs_mean_grad)
         d_mean_post_d_x_post_ndim_npost_mat_out->set_size(post_precompute.kern_mat_row_layout.n_dim, n_post);
 
+    // Where the region runs on one thread, so does each BLAS call in it: a team started inside such a region is made
+    // of new threads every time, which costs more than the work.
+    const ScopedThreadLimit thread_limit(n_thread);
 #pragma omp parallel for schedule(dynamic, 1) if (n_thread > 1) num_threads(n_thread)
     for (int i_block = 0; i_block < static_cast<int>(n_block); ++i_block) {
         const arma::uword idx_post_first = static_cast<arma::uword>(i_block) * n_post_block_max;
@@ -530,6 +535,8 @@ inline arma::vec calc_mean_post_sum_vec_with_f_grad(
     if (has_grad)
         d_mean_post_sum_d_x_post_ndim_npost_mat_out->set_size(post_precompute.kern_mat_row_layout.n_dim, n_post);
 
+    // One thread per BLAS call, as in calc_mean_post_val_vec_in_blocks.
+    const ScopedThreadLimit thread_limit(n_thread);
 #pragma omp parallel for schedule(dynamic, 1) if (n_thread > 1) num_threads(n_thread)
     for (int i_block = 0; i_block < static_cast<int>(n_block); ++i_block) {
         const arma::uword idx_post_first = static_cast<arma::uword>(i_block) * n_post_block_max;

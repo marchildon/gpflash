@@ -19,8 +19,8 @@
 #include <random>  // std::mt19937_64
 
 #include "gpflash/core/Errors.hpp"                    // the checks
-#include "gpflash/core/Platform.hpp"                  // ScopedThreadLimit
 #include "gpflash/core/RandomDraw.hpp"                // draw_std_normal_val
+#include "gpflash/core/ThreadLimit.hpp"               // ScopedThreadLimit, calc_n_thread_train
 #include "gpflash/linear_algebra/BlasLapack.hpp"      // blas::trmm
 #include "gpflash/linear_algebra/Cholesky.hpp"        // factorize_chol_inplace
 #include "gpflash/posterior_eval/JointPosterior.hpp"  // JointPosteriorOptions, JointPosteriorResult

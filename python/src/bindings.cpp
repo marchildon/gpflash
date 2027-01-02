@@ -115,6 +115,20 @@ std::string describe_loaded_blas() {
     return "";
 }
 
+// {OpenBLAS's threads, GpFlash's}, where the module's OpenBLAS runs threads of its own, which GpFlash's limit does not
+// reach; {0, 0} for any other BLAS.
+std::pair<int, int> count_openblas_own_threads() {
+#if !defined(_WIN32)
+    using GetInt = int (*)();
+    const GetInt get_parallel = reinterpret_cast<GetInt>(dlsym(RTLD_DEFAULT, "openblas_get_parallel"));
+    const GetInt get_num_threads = reinterpret_cast<GetInt>(dlsym(RTLD_DEFAULT, "openblas_get_num_threads"));
+    constexpr int kOwnThreads = 1;  // OpenBLAS's OPENBLAS_THREAD: 0 is sequential and 2 is OpenMP
+    if (get_parallel != nullptr && get_num_threads != nullptr && get_parallel() == kOwnThreads)
+        return {get_num_threads(), omp_get_max_threads()};
+#endif
+    return {0, 0};
+}
+
 // The vector instructions the kernel loops use: chosen when the module loads where GPFLASH_SIMD_CLONES builds several
 // versions, else fixed by the compiler's target.
 std::string describe_simd() {
@@ -767,6 +781,7 @@ PYBIND11_MODULE(_core, m) {
             "XSpreadMethod",
             "enum.Enum",
             "The spread of each input dimension the fit searches hp_gamma relative to.")
+            .value("Auto", gpflash::XSpreadMethod::Auto)
             .value("None_", gpflash::XSpreadMethod::None)
             .value("StdDev", gpflash::XSpreadMethod::StdDev)
             .value("PercentileRange", gpflash::XSpreadMethod::PercentileRange)
@@ -793,6 +808,9 @@ PYBIND11_MODULE(_core, m) {
             "goes back to it. Small models and batches may use fewer. A BLAS that keeps its own thread count, as "
             "Accelerate does, is not affected.");
     m.def("get_num_threads", &get_n_thread, "The most threads a computation started from this Python thread uses.");
+    m.def("_count_openblas_own_threads",
+          &count_openblas_own_threads,
+          "(OpenBLAS's threads, GpFlash's), where OpenBLAS runs threads of its own; (0, 0) for any other BLAS.");
     m.def("_make_build_info", &make_build_info, "How the module was built and what it loaded, for show_config.");
 
     // ── Kernels ──────────────────────────────────────────────────────────────
@@ -1191,8 +1209,8 @@ PYBIND11_MODULE(_core, m) {
             &gpflash::OptzOptions::x_spread_method,
             "Search hp_gamma relative to each input dimension's spread s_d: its bounds are then multiples of 1 / s_d, "
             "its start 1 / s_d, and length_scale_prior on the length scale in units of s_d. Results stay in the "
-            "inputs' "
-            "units.");
+            "inputs' units. Auto, the default, is StdDev, or None_ once hp_gamma's bounds or start or "
+            "length_scale_prior are set.");
     def_broadcast_vec_rw(
             optz_options,
             "x_scale_vec",
@@ -1314,6 +1332,11 @@ PYBIND11_MODULE(_core, m) {
     mll_hp_grad.def_readonly("d_mll_d_hp_sig2_k", &gpflash::MllHpGrad::d_mll_d_hp_sig2_k);
     mll_hp_grad.def_readonly("d_mll_d_hp_sig2_f_val", &gpflash::MllHpGrad::d_mll_d_hp_sig2_f_val);
     mll_hp_grad.def_readonly("d_mll_d_hp_sig2_f_grad", &gpflash::MllHpGrad::d_mll_d_hp_sig2_f_grad);
+    def_array_ro(
+            mll_hp_grad,
+            "d_mll_d_metric_ndim_ndim_mat",
+            &gpflash::MllHpGrad::d_mll_d_metric_ndim_ndim_mat,
+            "(n_dim, n_dim) from eval_mll_with_metric_grad, or empty.");
 
     py::class_<gpflash::MllResult> mll_result(m, "MllResult", "What eval_mll returns.");
     mll_result.def_readonly("mll", &gpflash::MllResult::mll);
@@ -2052,6 +2075,19 @@ PYBIND11_MODULE(_core, m) {
           "The marginal log likelihood, and the MLL gradient when asked. On noise-free data hp_sig2_k is solved in "
           "closed form unless is_hp_sig2_k_fixed is set, as for a fit with hp_sig2_k.fixed_val_vec "
           "(MllOptzResult.is_hp_sig2_k_fixed()).");
+    m.def("eval_mll_with_metric_grad",
+          py::overload_cast<const gpflash::TrainingData&, const gpflash::HpVal&, const gpflash::ModelOptions&, bool>(
+                  &gpflash::eval_mll_with_metric_grad),
+          py::arg("train_data"),
+          py::arg("hp_val_struct"),
+          py::arg("model_opts"),
+          py::kw_only(),
+          py::arg("is_hp_sig2_k_fixed") = false,
+          py::call_guard<ComputeScope>(),
+          "eval_mll with the MLL gradient and MllHpGrad.d_mll_d_metric_ndim_ndim_mat, the symmetric derivative with "
+          "respect to the metric M of the kernel's distance (x - y)^T M (x - y), at M = I. Takes one sq_exp, "
+          "matern_5_2, matern_3_2 or rat_quad kernel with hp_gamma_vec all 1, a constant or zero mean model, "
+          "kmat_eig_max_ub_method = Trace, and gradients in every input or none.");
 
     py::class_<gpflash::EtaResult> eta_result(
             m, "EtaResult", "The nugget make_eta_result sizes for a matrix M, and the row that sets it.");

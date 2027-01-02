@@ -63,6 +63,7 @@ __all__: list[str] = [
     "calc_default_cache_path",
     "calc_idx_dim_of_hp_gamma_vec",
     "eval_mll",
+    "eval_mll_with_metric_grad",
     "fit_and_make_posterior",
     "get_num_threads",
     "kernel_name",
@@ -146,6 +147,7 @@ class XSpreadMethod(enum.Enum):
     The spread of each input dimension the fit searches hp_gamma relative to.
     """
 
+    Auto = ...
     Mad = ...
     None_ = ...
     PercentileRange = ...
@@ -745,6 +747,7 @@ class OptzOptions:
         """
         Search hp_gamma relative to each input dimension's spread s_d: its bounds are then multiples of 1 / s_d, its
         start 1 / s_d, and length_scale_prior on the length scale in units of s_d. Results stay in the inputs' units.
+        Auto, the default, is StdDev, or None_ once hp_gamma's bounds or start or length_scale_prior are set.
         """
     @x_spread_method.setter
     def x_spread_method(self, arg0: XSpreadMethod) -> None: ...
@@ -951,6 +954,11 @@ class MllHpGrad:
     def d_mll_d_hp_sig2_f_val(self) -> float: ...
     @property
     def d_mll_d_hp_sig2_k(self) -> float: ...
+    @property
+    def d_mll_d_metric_ndim_ndim_mat(self) -> numpy.typing.NDArray[numpy.float64]:
+        """
+        (n_dim, n_dim) from eval_mll_with_metric_grad, or empty.
+        """
 
 class MllResult:
     """
@@ -1709,6 +1717,11 @@ class EtaResult:
         (n_row) sqrt(diag(M)).
         """
 
+def _count_openblas_own_threads() -> tuple[int, int]:
+    """
+    (OpenBLAS's threads, GpFlash's), where OpenBLAS runs threads of its own; (0, 0) for any other BLAS.
+    """
+
 def _make_build_info() -> dict:
     """
     How the module was built and what it loaded, for show_config.
@@ -1740,6 +1753,16 @@ def eval_mll(
     """
     The marginal log likelihood, and the MLL gradient when asked. On noise-free data hp_sig2_k is solved in closed form
     unless is_hp_sig2_k_fixed is set, as for a fit with hp_sig2_k.fixed_val_vec (MllOptzResult.is_hp_sig2_k_fixed()).
+    """
+
+def eval_mll_with_metric_grad(
+    train_data: TrainingData, hp_val_struct: HpVal, model_opts: ModelOptions, *, is_hp_sig2_k_fixed: bool = False
+) -> MllResult:
+    """
+    eval_mll with the MLL gradient and MllHpGrad.d_mll_d_metric_ndim_ndim_mat, the symmetric derivative with respect to
+    the metric M of the kernel's distance (x - y)^T M (x - y), at M = I. Takes one sq_exp, matern_5_2, matern_3_2 or
+    rat_quad kernel with hp_gamma_vec all 1, a constant or zero mean model, kmat_eig_max_ub_method = Trace, and
+    gradients in every input or none.
     """
 
 def fit_and_make_posterior(train_data: TrainingData, optz_opts: OptzOptions = ...) -> GpPosterior:

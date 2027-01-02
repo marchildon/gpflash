@@ -24,6 +24,10 @@ struct MllHpGrad {
     double d_mll_d_hp_sig2_k = 0.0;
     double d_mll_d_hp_sig2_f_val = 0.0;
     double d_mll_d_hp_sig2_f_grad = 0.0;  // zero for a gradient-free model
+
+    // (n_dim, n_dim) symmetric, the derivative with respect to the metric of the kernel's distance (MllMetricGrad.hpp);
+    // empty but from eval_mll_with_metric_grad.
+    arma::mat d_mll_d_metric_ndim_ndim_mat;
 };
 
 namespace detail {
@@ -38,6 +42,8 @@ inline void check_mll_hp_grad(const MllHpGrad& mll_hp_grad_struct, const char* c
     check_finite_val(mll_hp_grad_struct.d_mll_d_hp_sig2_k, "MllHpGrad::d_mll_d_hp_sig2_k", caller);
     check_finite_val(mll_hp_grad_struct.d_mll_d_hp_sig2_f_val, "MllHpGrad::d_mll_d_hp_sig2_f_val", caller);
     check_finite_val(mll_hp_grad_struct.d_mll_d_hp_sig2_f_grad, "MllHpGrad::d_mll_d_hp_sig2_f_grad", caller);
+    check_all_finite_vals(
+            mll_hp_grad_struct.d_mll_d_metric_ndim_ndim_mat, "MllHpGrad::d_mll_d_metric_ndim_ndim_mat", caller);
 }
 
 }  // namespace detail

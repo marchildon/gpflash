@@ -6,6 +6,8 @@
 //   3) active_row_harvest  the harvested c^(rdot) matches the strict upper triangle it was read from
 //   4) inside_parallel     called from every thread of a caller's parallel region, each call gives the serial
 //                          gradient
+//   5) radial_vs_by_col    the matrix products of a radial kernel give the sum over the pairs, with and without a
+//                          mirror, for more points than one block of columns
 //
 // Check 2 is what pins the factor of two: the pair term covers the strict lower triangle doubled and
 // calc_kern_diag_hp_grad_vec the diagonal, so their sum is the whole d<Psi, K>/d(hp_gamma) and any missing or
@@ -22,8 +24,10 @@
 #include "GpFlashTestSupport.hpp"
 #include "gpflash/assembly/KernelMatrix.hpp"
 #include "gpflash/assembly/KernelMatrixGrad.hpp"
-#include "gpflash/inputs/HpVal.hpp"         // calc_hp_kern_extra_ptr
-#include "gpflash/inputs/SymmetrySpec.hpp"  // SymmetrySpec, the no-symmetry argument
+#include "gpflash/assembly/SymmetryMatrix.hpp"    // calc_packed_lower_n_elem
+#include "gpflash/core/PerformanceConstants.hpp"  // PERF_GRAD_*
+#include "gpflash/inputs/HpVal.hpp"               // calc_hp_kern_extra_ptr
+#include "gpflash/inputs/SymmetrySpec.hpp"        // SymmetrySpec, the no-symmetry argument
 #include "gpflash/kernels/HpGradInputs.hpp"
 #include "gpflash/kernels/KernelDispatch.hpp"  // kernel_by_id
 #include "gpflash/kernels/radial/KernelRadial.hpp"
@@ -35,6 +39,7 @@ using gpflash_test::kHpRhoUnused;
 using gpflash_test::kRatQuadHpRho;
 using gpflash_test::kRelScaleFloor;
 using gpflash_test::kTolFd;
+using gpflash_test::kTolReferenceImpl;
 using gpflash_test::make_points;
 using gpflash_test::report;
 
@@ -111,12 +116,14 @@ bool test_kern_diag_term(
 }
 
 // Asserts the pair term and the diagonal term together equal d<Psi, K>/d(hp_gamma) by central difference.
-bool test_kern_grad_vs_fd(const gpflash::kernel::KernelBase& kern_fun, const char* name, const double hp_rho) {
-    const int n_dim = 3, n_train = 14;
+bool test_kern_grad_vs_fd(
+        const gpflash::kernel::KernelBase& kern_fun, const char* name, const double hp_rho, const int n_dim = 3) {
+    const int n_train = 14;
     const arma::mat X_ndim_ntrain_mat = make_points(n_dim, n_train);
     arma::vec hp_gamma_vec(n_dim);
     arma::vec hp_kern_extra_vec(kern_fun.n_hp_kern_extra(n_dim));
-    for (int i_dim = 0; i_dim < n_dim; ++i_dim) hp_gamma_vec(i_dim) = 0.8 + 0.3 * i_dim;
+    for (int i_dim = 0; i_dim < n_dim; ++i_dim)
+        hp_gamma_vec(i_dim) = (0.8 + 0.9 * i_dim / n_dim) * std::sqrt(3.0 / n_dim);
     if (!hp_kern_extra_vec.is_empty()) hp_kern_extra_vec(0) = hp_rho;
 
     const auto grad_fixture = make_grad_fixture(kern_fun, X_ndim_ntrain_mat, hp_gamma_vec, hp_kern_extra_vec);
@@ -235,6 +242,55 @@ bool test_active_row_harvest(const char* name, const int idx_active_row) {
     return report(name, err == 0.0, detail);
 }
 
+// Asserts calc_pair_sum_radial gives calc_pair_sum_by_col's sums. Neither evaluates the kernel, so the factors are
+// arbitrary. The points are far from the origin, except in the dimension the mirror flips.
+bool test_radial_vs_by_col(const gpflash::kernel::KernelId kernel_id, const bool has_symmetry) {
+    const gpflash::kernel::KernelBase& kern_fun = gpflash::kernel::kernel_by_id(kernel_id);
+    const int n_dim = 3, n_train = 2 * gpflash::PERF_GRAD_COL_BLOCK + 10;
+    arma::mat X_ndim_ntrain_mat = make_points(n_dim, n_train);
+    X_ndim_ntrain_mat.tail_rows(n_dim - 1) += 100.0;
+    const arma::vec hp_gamma_vec{0.8, 1.1, 1.4};
+    arma::vec hp_kern_extra_vec(kern_fun.n_hp_kern_extra(n_dim));
+    hp_kern_extra_vec.fill(kRatQuadHpRho);
+    const auto hp_grad_inputs = gpflash::kernel::make_hp_grad_inputs(
+            X_ndim_ntrain_mat,
+            X_ndim_ntrain_mat,
+            hp_gamma_vec,
+            hp_kern_extra_vec,
+            gpflash::detail::make_kern_mat_row_layout(X_ndim_ntrain_mat, /*has_f_grad=*/false));
+
+    gpflash::SymmetrySpec symmetry_spec;
+    arma::vec kern_common_rdot_mirror_packed_vec;
+    if (has_symmetry) {
+        symmetry_spec.mirror_sign_vec = arma::vec{-1.0, 1.0, 1.0};
+        symmetry_spec.is_even_symmetry = false;
+        const int n_packed = static_cast<int>(gpflash::detail::calc_packed_lower_n_elem(n_train));
+        kern_common_rdot_mirror_packed_vec = make_points(n_packed, 1);
+    }
+    const arma::vec lin_sol_vec = make_points(n_train, 1);
+    const arma::mat Sigma_inv_mat_lower = make_points(n_train, n_train);
+    const auto calc_grad_vec = [&](const bool is_by_col) {
+        const auto calc_pair_sum =
+                is_by_col ? gpflash::detail::calc_pair_sum_by_col : gpflash::detail::calc_pair_sum_radial;
+        const gpflash::detail::KernHpGrad pair_sum = calc_pair_sum(
+                kern_fun,
+                hp_grad_inputs,
+                lin_sol_vec,
+                Sigma_inv_mat_lower,
+                symmetry_spec,
+                kern_common_rdot_mirror_packed_vec);
+        return arma::vec(arma::join_cols(pair_sum.d_mll_d_hp_gamma_vec, pair_sum.d_mll_d_hp_kern_extra_vec));
+    };
+    const arma::vec grad_ref_vec = calc_grad_vec(/*is_by_col=*/true);
+    const arma::vec grad_vec = calc_grad_vec(/*is_by_col=*/false);
+    const double max_rel_err = arma::abs((grad_vec - grad_ref_vec) / grad_ref_vec).max();
+
+    char detail[kDetailLen];
+    std::snprintf(
+            detail, sizeof(detail), "%s symmetry=%d max_rel=%.1e", kern_fun.kernel_name(), has_symmetry, max_rel_err);
+    return report("radial_vs_by_col", max_rel_err < kTolReferenceImpl, detail);
+}
+
 // Asserts a call from inside a caller's parallel region, as a parallel multistart makes, gives each thread the
 // whole gradient. A small problem sweeps in a region one thread wide; an omp for outside any region of its own would
 // bind to the caller's team instead and hand each call only a share of the columns.
@@ -319,8 +375,17 @@ int main() {
             gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::Quadratic),
             "kern_grad_vs_fd/Quadratic",
             kHpRhoUnused);
+    // Enough inputs for the matrix products of a radial kernel.
+    ok &= test_kern_grad_vs_fd(
+            gpflash::kernel::kernel_by_id(gpflash::kernel::KernelId::RatQuad),
+            "kern_grad_vs_fd/RatQuad/many_inputs",
+            kRatQuadHpRho,
+            gpflash::PERF_GRAD_BLAS_MIN_N_DIM);
     for (const int idx_active_row : {0, 4, 8}) ok &= test_active_row_harvest("active_row_harvest", idx_active_row);
     ok &= test_inside_parallel("inside_parallel");
+    for (const gpflash::kernel::KernelId kernel_id :
+         {gpflash::kernel::KernelId::SqExp, gpflash::kernel::KernelId::RatQuad})
+        for (const bool has_symmetry : {false, true}) ok &= test_radial_vs_by_col(kernel_id, has_symmetry);
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
 
     return ok ? 0 : 1;

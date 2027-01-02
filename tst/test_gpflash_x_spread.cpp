@@ -12,7 +12,10 @@
 //   5) user_values_in_units   with every hp_gamma fixed the fit is the one with the option off, bit for bit, and a
 //                             hp_val_init_struct start is taken as given, in the inputs' units
 //   6) prior_on_scaled        the fit's log prior is length_scale_prior's at the length scale divided by the spread
-//   7) x_spread_refusals      x_scale_vec of the wrong length, not positive, not finite or beside a method,
+//   7) auto_method            Auto, the default, is the standard deviation with the default options, and none once a
+//                             bound or start of hp_gamma or length_scale_prior is set or use_bounds is cleared; it
+//                             takes an x_scale_vec beside it
+//   8) x_spread_refusals      x_scale_vec of the wrong length, not positive, not finite or beside a method,
 //                             and a method outside the enum
 #include <armadillo>
 #include <cmath>
@@ -73,6 +76,8 @@ gpflash::OptzOptions make_optz_opts(const XSpreadMethod x_spread_method, const b
 
 const char* method_name(const XSpreadMethod x_spread_method) {
     switch (x_spread_method) {
+        case XSpreadMethod::Auto:
+            return "auto";
         case XSpreadMethod::None:
             return "none";
         case XSpreadMethod::StdDev:
@@ -292,7 +297,44 @@ bool test_prior_on_scaled(const char* name) {
     return report(name, prior_err <= kTolAltPath, detail);
 }
 
-// 7) Every malformed spread option is refused up front.
+// 7) What Auto stands for, by the spread the fit records.
+bool test_auto_method(const char* name) {
+    const gpflash::TrainingData train_data = make_train_data(16);
+    const auto calc_fit_spread_vec = [&train_data](gpflash::OptzOptions optz_opts) {
+        optz_opts.local_optz.max_evals = 1;  // only the region is read
+        return gpflash::select_hp_with_max_mll(train_data, optz_opts).optz_region.x_spread_vec;
+    };
+    const auto is_same = [](const arma::vec& a_vec, const arma::vec& b_vec) {
+        return a_vec.n_elem == b_vec.n_elem && arma::all(a_vec == b_vec);
+    };
+    gpflash::OptzOptions std_dev_opts;
+    std_dev_opts.x_spread_method = XSpreadMethod::StdDev;
+    const bool is_std_dev_by_default =
+            is_same(calc_fit_spread_vec(gpflash::OptzOptions()), calc_fit_spread_vec(std_dev_opts));
+
+    const auto is_none_after = [&](void (*set_option)(gpflash::OptzOptions&)) {
+        gpflash::OptzOptions optz_opts;
+        set_option(optz_opts);
+        return calc_fit_spread_vec(optz_opts).is_empty();
+    };
+    const bool is_none_once_set =
+            is_none_after([](gpflash::OptzOptions& optz_opts) { optz_opts.hp_gamma.lb_vec = {1e-2}; })
+            && is_none_after([](gpflash::OptzOptions& optz_opts) {
+                   optz_opts.hp_gamma.ub_vec = {1e2, 1e3};
+               })
+            && is_none_after([](gpflash::OptzOptions& optz_opts) { optz_opts.hp_gamma.init_val_vec = {0.5}; })
+            && is_none_after([](gpflash::OptzOptions& optz_opts) {
+                   optz_opts.length_scale_prior = HpPrior::log_normal(/*ln_mean=*/0.0, /*ln_stddev=*/1.0);
+               })
+            && is_none_after([](gpflash::OptzOptions& optz_opts) { optz_opts.use_bounds = false; });
+
+    gpflash::OptzOptions scale_opts;
+    scale_opts.x_scale_vec = {2.0, 3.0};
+    const bool is_scale_taken = is_same(calc_fit_spread_vec(scale_opts), scale_opts.x_scale_vec);
+    return report(name, is_std_dev_by_default && is_none_once_set && is_scale_taken);
+}
+
+// 8) Every malformed spread option is refused up front.
 bool test_x_spread_refusals(const char* name) {
     const gpflash::TrainingData train_data = make_train_data(15);
     const auto refuses = [&train_data](const gpflash::OptzOptions& optz_opts) {
@@ -328,6 +370,7 @@ int main() {
     ok &= test_region_records_spread("region_records_spread");
     ok &= test_user_values_in_units("user_values_in_units");
     ok &= test_prior_on_scaled("prior_on_scaled");
+    ok &= test_auto_method("auto_method");
     ok &= test_x_spread_refusals("x_spread_refusals");
     std::printf("\n%s\n", ok ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
     return ok ? 0 : 1;

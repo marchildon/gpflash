@@ -15,7 +15,8 @@
 #include <armadillo>
 #include <cstddef>
 
-#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, PERF_OMP_MIN_N_POST_ELEM
+#include "gpflash/core/PerformanceConstants.hpp"     // PERF_OMP_MIN_N_POST_ELEM
+#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT
 #include "gpflash/kernels/KernelBase.hpp"            // kernel::KernelBase
 #include "gpflash/linear_algebra/InnerProducts.hpp"  // fill_mat_vec_prod, fill_inner_prod_mat
 

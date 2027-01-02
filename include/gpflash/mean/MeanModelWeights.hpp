@@ -6,15 +6,23 @@
  *   lin_sol_L_f_data_train_vec        L^-1 f_data_train, the data vector (f_val_train_vec for a gradient-free model)
  *   lin_sol_L_Basis_nrow_nbasis_mat   L^-1 Basis, the mean model basis, one row per row of L
  *
- * With more than one weight, the mean model Gram matrix Z = Basis^T (L L^T)^-1 Basis is conditioned as the kernel
- * matrix is: scaled to unit diagonal, given the nugget mean_model_eta from the bound mean_model_eig_max_ub_method
- * selects, factorized, and scaled back. The weights then solve
+ * With more than one weight, each column is first made orthogonal to those before it, so that inputs far from zero do
+ * not leave them nearly dependent:
  *
- *   (Z + mean_model_eta diag(Z)) hp_beta_vec = Basis^T (L L^T)^-1 f_data_train
+ *   L^-1 Basis = Q R,   R unit upper triangular
+ *
+ * by Gram-Schmidt, which leaves Q's columns at their own length. This changes neither the model nor what a weight
+ * multiplies. The Gram matrix Z = Q^T Q, diagonal but for a column kept whole (factorize_mean_model_basis), is
+ * conditioned as the kernel matrix is: scaled to unit diagonal, given the nugget mean_model_eta from the bound
+ * mean_model_eig_max_ub_method selects, factorized, and scaled back. The weights then solve
+ *
+ *   (Z + mean_model_eta diag(Z)) R hp_beta_vec = Q^T L^-1 f_data_train
  */
 #pragma once
 
 #include <armadillo>
+#include <cmath>    // std::sqrt
+#include <utility>  // std::move
 
 #include "gpflash/core/Errors.hpp"                          // ErrorNumericalFailure, error_prefix
 #include "gpflash/inputs/EigMaxUbMethod.hpp"                // EigMaxUbMethod
@@ -31,6 +39,55 @@ struct MeanModelWeights {
     arma::vec hp_beta_vec;  // (n_basis)
     double mean_model_eta = 0.0;
 };
+
+// L^-1 Basis = Q R, as the file header defines them.
+struct MeanModelBasisQR {
+    arma::mat Q_nrow_nbasis_mat;
+    arma::mat R_mat_upper;  // (n_basis, n_basis), unit diagonal
+};
+
+// A column that the ones before it determine, such as the power of an input that is the same at every training point,
+// leaves only the roundoff of its solve against L once they are taken out: a direction with no information, whose
+// weight would be huge. One that leaves less than this fraction of its length is kept whole, for the nugget to handle.
+// That roundoff grows with the condition number of L, at most about sqrt(cond_max), and slowly with n_train: the factor
+// 20 is 5 times what 600 points left at cond_max = 1e10 and 1e13.
+inline double calc_dependent_column_rel_tol(const double cond_max) {
+    return 20.0 * arma::datum::eps * std::sqrt(cond_max);
+}
+
+inline MeanModelBasisQR factorize_mean_model_basis(arma::mat lin_sol_L_Basis_nrow_nbasis_mat, const double cond_max) {
+    MeanModelBasisQR basis_qr;
+    basis_qr.Q_nrow_nbasis_mat = std::move(lin_sol_L_Basis_nrow_nbasis_mat);
+    arma::mat& Q_nrow_nbasis_mat = basis_qr.Q_nrow_nbasis_mat;
+    const arma::uword n_basis = Q_nrow_nbasis_mat.n_cols;
+    basis_qr.R_mat_upper.eye(n_basis, n_basis);
+    if (n_basis < 2) return basis_qr;
+
+    const double dependent_column_rel_tol = calc_dependent_column_rel_tol(cond_max);
+    // ||q_i||^2, or 0 for a column kept whole or zero, which the later ones are not made orthogonal to.
+    arma::vec q_sq_norm_vec(n_basis, arma::fill::zeros);
+    q_sq_norm_vec(0) = arma::dot(Q_nrow_nbasis_mat.unsafe_col(0), Q_nrow_nbasis_mat.unsafe_col(0));
+    for (arma::uword i_basis = 1; i_basis < n_basis; ++i_basis) {
+        arma::vec q_vec = Q_nrow_nbasis_mat.col(i_basis);
+        arma::vec r_vec(i_basis, arma::fill::zeros);
+        // The second pass takes out the overlap that the first leaves by roundoff.
+        for (int i_pass = 0; i_pass < 2; ++i_pass) {
+            for (arma::uword i_prev = 0; i_prev < i_basis; ++i_prev) {
+                if (!(q_sq_norm_vec(i_prev) > 0.0)) continue;
+                const arma::vec q_prev_vec = Q_nrow_nbasis_mat.unsafe_col(i_prev);
+                const double r_val = arma::dot(q_prev_vec, q_vec) / q_sq_norm_vec(i_prev);
+                q_vec -= r_val * q_prev_vec;
+                r_vec(i_prev) += r_val;
+            }
+        }
+        const double norm_ratio = arma::norm(q_vec) / arma::norm(Q_nrow_nbasis_mat.unsafe_col(i_basis));
+        if (!(norm_ratio > dependent_column_rel_tol)) continue;
+        Q_nrow_nbasis_mat.col(i_basis) = q_vec;
+        basis_qr.R_mat_upper(arma::span(0, i_basis - 1), i_basis) = r_vec;
+        q_sq_norm_vec(i_basis) = arma::dot(q_vec, q_vec);
+    }
+    return basis_qr;
+}
 
 // The mean model weights and their nugget, by the steps the file header states.
 //
@@ -60,18 +117,18 @@ inline MeanModelWeights calc_mean_model_weights(
                     + " is zero, so the weight cannot be solved for.");
         mean_model_weights.hp_beta_vec = {lin_sol_L_basis_f_data_train_inner_prod_val / mean_model_gram_val};
     } else {
+        const MeanModelBasisQR basis_qr = factorize_mean_model_basis(lin_sol_L_Basis_nrow_nbasis_mat, cond_max);
+        const arma::mat& Q_nrow_nbasis_mat = basis_qr.Q_nrow_nbasis_mat;
         // The lower triangle of Z and the right-hand side, one dot per entry: for a basis this narrow, measured faster
         // than DSYRK plus DGEMV.
         arma::mat mean_model_gram_mat_lower(n_basis, n_basis, arma::fill::zeros);
-        arma::vec lin_sol_L_Basis_f_data_train_inner_prod_vec(n_basis);
+        arma::vec Q_f_data_train_inner_prod_vec(n_basis);
         for (arma::uword i_basis = 0; i_basis < n_basis; ++i_basis) {
-            const arma::vec lin_sol_L_basis_vec = lin_sol_L_Basis_nrow_nbasis_mat.unsafe_col(i_basis);
-            lin_sol_L_Basis_f_data_train_inner_prod_vec(i_basis) =
-                    arma::dot(lin_sol_L_f_data_train_vec, lin_sol_L_basis_vec);
+            const arma::vec q_vec = Q_nrow_nbasis_mat.unsafe_col(i_basis);
+            Q_f_data_train_inner_prod_vec(i_basis) = arma::dot(lin_sol_L_f_data_train_vec, q_vec);
             for (arma::uword i_other_basis = 0; i_other_basis <= i_basis; ++i_other_basis) {
-                const arma::vec lin_sol_L_other_basis_vec = lin_sol_L_Basis_nrow_nbasis_mat.unsafe_col(i_other_basis);
-                const double mean_model_gram_val = arma::dot(lin_sol_L_basis_vec, lin_sol_L_other_basis_vec);
-                mean_model_gram_mat_lower(i_basis, i_other_basis) = mean_model_gram_val;
+                const arma::vec q_other_vec = Q_nrow_nbasis_mat.unsafe_col(i_other_basis);
+                mean_model_gram_mat_lower(i_basis, i_other_basis) = arma::dot(q_vec, q_other_vec);
             }
         }
 
@@ -89,9 +146,13 @@ inline MeanModelWeights calc_mean_model_weights(
                 mean_model_gram_mat_lower, mean_model_eta_terms.precon_scales, "calc_mean_model_weights/dpotrf");
 
         mean_model_weights.mean_model_eta = mean_model_eta_terms.eta;
-        mean_model_weights.hp_beta_vec = lin_sol_L_Basis_f_data_train_inner_prod_vec;
+        mean_model_weights.hp_beta_vec = Q_f_data_train_inner_prod_vec;
         gpflash::detail::solve_chol_forward_vec_inplace(mean_model_gram_mat_lower, mean_model_weights.hp_beta_vec);
         gpflash::detail::solve_chol_transpose_vec_inplace(mean_model_gram_mat_lower, mean_model_weights.hp_beta_vec);
+        // R hp_beta_vec = the solution above, from the last weight back.
+        for (arma::uword i_basis = n_basis - 1; i_basis > 0; --i_basis)
+            mean_model_weights.hp_beta_vec.head(i_basis) -=
+                    mean_model_weights.hp_beta_vec(i_basis) * basis_qr.R_mat_upper.col(i_basis).head(i_basis);
     }
 
     return mean_model_weights;
@@ -117,14 +178,16 @@ inline arma::vec calc_lin_sol_L_residual_vec(
     return lin_sol_L_residual_vec;
 }
 
-// chol(Z + mean_model_eta diag(Z)), lower, with Z = Basis^T (L L^T)^-1 Basis: the factor of the matrix the weights
-// above were solved against, what the mean model variance reads (PosteriorEval.hpp). Formed from L^-1 Basis and the
-// nugget the weights recorded, so a build and a cache load form it the same way. The preconditioning the weights'
-// factorization applies is a symmetric diagonal scaling, which Cholesky carries through exactly, so factorizing the
-// unscaled matrix gives the same factor. (0, 0) with no weights.
+// chol(R^T (Z + mean_model_eta diag(Z)) R) = R^T chol(Z + mean_model_eta diag(Z)), lower: the factor, in the basis'
+// own columns, of the matrix the weights above were solved against, what the mean model variance reads
+// (PosteriorEval.hpp). Formed from L^-1 Basis, and the cond_max and nugget the weights were solved with, so a build and
+// a cache load form it the same way. The preconditioning the weights' factorization applies is a symmetric diagonal
+// scaling, which Cholesky carries through exactly, so factorizing the unscaled matrix gives the same factor. (0, 0)
+// with no weights.
 inline arma::mat calc_L_mean_model_gram_mat_lower(
-        const arma::mat& lin_sol_L_Basis_nrow_nbasis_mat, const double mean_model_eta) {
-    arma::mat L_mean_model_gram_mat_lower = lin_sol_L_Basis_nrow_nbasis_mat.t() * lin_sol_L_Basis_nrow_nbasis_mat;
+        const arma::mat& lin_sol_L_Basis_nrow_nbasis_mat, const double cond_max, const double mean_model_eta) {
+    const MeanModelBasisQR basis_qr = factorize_mean_model_basis(lin_sol_L_Basis_nrow_nbasis_mat, cond_max);
+    arma::mat L_mean_model_gram_mat_lower = basis_qr.Q_nrow_nbasis_mat.t() * basis_qr.Q_nrow_nbasis_mat;
     if (L_mean_model_gram_mat_lower.is_empty()) return L_mean_model_gram_mat_lower;
 
     // The same refusal calc_mean_model_weights makes, for a file whose stored solve is zero.
@@ -134,6 +197,8 @@ inline arma::mat calc_L_mean_model_gram_mat_lower(
                 + " has a zero diagonal entry, so it cannot be factorized.");
     L_mean_model_gram_mat_lower.diag() *= 1.0 + mean_model_eta;
     gpflash::detail::factorize_chol_inplace(L_mean_model_gram_mat_lower, "calc_L_mean_model_gram_mat_lower/dpotrf");
+    // A product of two lower triangles, so a lower triangle.
+    L_mean_model_gram_mat_lower = basis_qr.R_mat_upper.t() * L_mean_model_gram_mat_lower;
 
     return L_mean_model_gram_mat_lower;
 }

@@ -15,19 +15,12 @@ from sklearn.utils.validation import check_is_fitted, validate_data
 
 from . import _core  # pyright: ignore[reportPrivateUsage]  (the package's own compiled module)
 from ._gp import GaussianProcess
+from ._named_opts import make_optz_opts
 
 __all__ = ["GpFlashRegressor"]
 
 # The largest seed sample_y draws from a random_state that is not an int.
 _SEED_MAX = 2**31 - 1
-
-# x_spread_method's names, as the kernels' are: lower case with underscores.
-_X_SPREAD_METHOD_BY_NAME = {
-    "none": _core.XSpreadMethod.None_,
-    "std_dev": _core.XSpreadMethod.StdDev,
-    "percentile_range": _core.XSpreadMethod.PercentileRange,
-    "mad": _core.XSpreadMethod.Mad,
-}
 
 
 class GpFlashRegressor(RegressorMixin, BaseEstimator):
@@ -46,12 +39,12 @@ class GpFlashRegressor(RegressorMixin, BaseEstimator):
     n_ind_optz : int, default 1
         The number of optimizations of the MLL, from different starts, the best kept: 1 for one optimization from the
         default start, more for a multistart fit.
-    x_spread_method : str or XSpreadMethod, default "none"
+    x_spread_method : str or XSpreadMethod, default "auto"
         Search each length scale in units of its input dimension's spread: "std_dev", "percentile_range" (from the
         5th to 95th percentiles, robust to outliers), "mad" (from the median absolute deviation, more robust still) or
-        "none". Each is scaled to equal the standard deviation for normally distributed inputs. The length-scale
-        bounds are then read relative to the spread, so inputs in any units, such as a raw [0, 1e6] range, are fitted
-        as if scaled; the model and every result stay in the inputs' units.
+        "none"; "auto" is "std_dev". Each is scaled to equal the standard deviation for normally distributed inputs.
+        The length-scale bounds are then read relative to the spread, so inputs in any units, such as a raw [0, 1e6]
+        range, are fitted as if scaled; the model and every result stay in the inputs' units.
     x_scale_vec : array-like or None, default None
         The spread given, 1 entry or n_features, each > 0, in place of x_spread_method.
     n_ind_optz_at_once : int, default 1
@@ -82,7 +75,7 @@ class GpFlashRegressor(RegressorMixin, BaseEstimator):
         mean_model_degree: int = 0,
         sig2_f_val: float | str = "estimate",
         n_ind_optz: int = 1,
-        x_spread_method: str | _core.XSpreadMethod = "none",
+        x_spread_method: str | _core.XSpreadMethod = "auto",
         x_scale_vec: ArrayLike | None = None,
         n_ind_optz_at_once: int = 1,
     ) -> None:
@@ -96,29 +89,14 @@ class GpFlashRegressor(RegressorMixin, BaseEstimator):
         self.n_ind_optz_at_once = n_ind_optz_at_once
 
     def _make_optz_opts(self) -> _core.OptzOptions:
-        optz_opts = _core.OptzOptions()
-        optz_opts.model_options.kernel_spec = self.kernel
-        optz_opts.model_options.mean_model_degree_vec = [int(self.mean_model_degree)]
-        n_ind_optz = int(self.n_ind_optz)
-        if n_ind_optz < 1:
-            raise ValueError(f"n_ind_optz must be at least 1; got {self.n_ind_optz}.")
-        optz_opts.n_ind_optz = n_ind_optz
-        n_ind_optz_at_once = int(self.n_ind_optz_at_once)
-        if n_ind_optz_at_once < 1:
-            raise ValueError(f"n_ind_optz_at_once must be at least 1; got {self.n_ind_optz_at_once}.")
-        optz_opts.n_ind_optz_at_once = n_ind_optz_at_once
-        if isinstance(self.x_spread_method, _core.XSpreadMethod):
-            optz_opts.x_spread_method = self.x_spread_method
-        elif isinstance(self.x_spread_method, str) and self.x_spread_method in _X_SPREAD_METHOD_BY_NAME:
-            optz_opts.x_spread_method = _X_SPREAD_METHOD_BY_NAME[self.x_spread_method]
-        else:
-            raise ValueError(
-                f"x_spread_method must be one of {sorted(_X_SPREAD_METHOD_BY_NAME)} or an XSpreadMethod; "
-                f"got {self.x_spread_method!r}."
-            )
-        if self.x_scale_vec is not None:
-            optz_opts.x_scale_vec = np.atleast_1d(np.asarray(self.x_scale_vec, dtype=np.float64))
-        return optz_opts
+        return make_optz_opts(
+            kernel=self.kernel,
+            mean_model_degree=self.mean_model_degree,
+            n_ind_optz=self.n_ind_optz,
+            n_ind_optz_at_once=self.n_ind_optz_at_once,
+            x_spread_method=self.x_spread_method,
+            x_scale_vec=self.x_scale_vec,
+        )
 
     def fit(self, X: ArrayLike, y: ArrayLike) -> GpFlashRegressor:
         """Fit the hyperparameters to the (n_samples, n_features) points X and their values y, (n_samples)."""

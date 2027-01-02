@@ -21,7 +21,8 @@
 #include <armadillo>
 #include <cstddef>  // std::ptrdiff_t
 
-#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, OMP constants
+#include "gpflash/core/PerformanceConstants.hpp"     // PERF_*
+#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT
 #include "gpflash/kernels/KernelBase.hpp"            // kernel::KernelBase
 #include "gpflash/linear_algebra/InnerProducts.hpp"  // fill_inner_prod_self_lower_tri
 

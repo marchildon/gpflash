@@ -89,6 +89,7 @@ inline KernHpGrad make_eta_term_hp_grad(
     eta_term_hp_grad.d_mll_d_hp_kern_extra_vec =
             calc_d_mll_d_hp_vec(d_eta_pair_d_hp_kern_extra_vec, d_kern_diag_d_hp_kern_extra_nrow_nextra_mat);
 
+    static_cast<void>(caller);  // read only by the check
     GPFLASH_CHECK(check_kern_hp_grad(eta_term_hp_grad, caller));
     return eta_term_hp_grad;
 }

@@ -37,10 +37,12 @@
 #include <cstddef>  // std::ptrdiff_t
 #include <vector>
 
-#include "gpflash/assembly/KernHpGrad.hpp"       // KernHpGrad
-#include "gpflash/assembly/SumKernelMatrix.hpp"  // SumTermValues
-#include "gpflash/core/Platform.hpp"             // the OpenMP helpers, calc_n_elem_unshared
-#include "gpflash/kernels/HpGradInputs.hpp"      // HpGradInputs
+#include "gpflash/assembly/KernHpGrad.hpp"        // KernHpGrad
+#include "gpflash/assembly/SumKernelMatrix.hpp"   // SumTermValues
+#include "gpflash/core/PerformanceConstants.hpp"  // PERF_*
+#include "gpflash/core/Platform.hpp"              // the OpenMP helpers
+#include "gpflash/core/ThreadLimit.hpp"           // calc_n_elem_unshared
+#include "gpflash/kernels/HpGradInputs.hpp"       // HpGradInputs
 #include "gpflash/kernels/sum_of_products/BoundSumOfProducts.hpp"
 #include "gpflash/kernels/sum_of_products/PairRun.hpp"
 #include "gpflash/preconditioning/EtaTerms.hpp"  // EtaTerms

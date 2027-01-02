@@ -279,6 +279,7 @@ class Periodic final : public ProfileLoops<KernelStationaryFGrad<PeriodicHrTerms
             const double x_center = x_center_vec(i_dim);
             for (int i_point = 0; i_point < n_point; ++i_point) {
                 const double phase = phase_per_x * (X_ndim_npoint_mat(i_dim, i_point) - x_center);
+                // The std:: pair, which GCC joins into one sincos call: this loop does not vectorize.
                 Y_nfeature_npoint_mat(i_dim, i_point) = std::cos(phase);
                 Y_nfeature_npoint_mat(n_dim + i_dim, i_point) = std::sin(phase);
             }

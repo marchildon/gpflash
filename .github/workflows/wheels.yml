@@ -1,5 +1,6 @@
-# Builds the Python wheels and sdist and tests each wheel, after every push to main, and publishes to PyPI when a
-# GitHub release is published. A manual run (workflow_dispatch) tests any branch, and can publish to TestPyPI to try a
+# Builds the Python wheels and sdist and tests each wheel, and publishes to PyPI when a GitHub release is published. A
+# push to main also builds them in a private repository, before the release; in the public one the release's own run is
+# enough. A manual run (workflow_dispatch) tests any branch, and can publish to TestPyPI to try a
 # release first. Pull requests do not run it, since a full run takes over an hour of runner time.
 #
 # Publishing uses PyPI trusted publishing: no token is stored. Before the first release, add this repository and
@@ -33,6 +34,7 @@ jobs:
   # keep one platform, so a fix for it costs one runner rather than four.
   plan:
     name: Choose platforms
+    if: github.event_name != 'push' || github.event.repository.private
     runs-on: ubuntu-24.04
     outputs:
       include: ${{ steps.pick.outputs.include }}
@@ -95,6 +97,7 @@ jobs:
 
   build_sdist:
     name: Source distribution
+    if: github.event_name != 'push' || github.event.repository.private
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1

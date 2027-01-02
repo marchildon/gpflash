@@ -384,7 +384,8 @@ bool test_batch_vs_single(const KernelCase& kernel_case, const DerCase& der_case
                         single_result.d_var_post_d_x_post_ndim_npost_mat));
     }
 
-    // The batch in blocks of two queries, as a batch past PERF_POST_VAR_BLOCK_N_ELEM goes, against it taken at once.
+    // The batch in blocks of two queries, as a batch past PERF_POST_VAR_BLOCK_N_ELEM goes, against it taken at
+    // once.
     const gpflash::cache::PosteriorContents post_contents = gpflash::detail::build_posterior_precompute(
             kernel_case.kern_fun, post_inputs.train_data, post_inputs.hp_val_struct, post_inputs.model_opts);
     const gpflash::PosteriorResult block_result = gpflash::detail::eval_precompute_in_blocks(

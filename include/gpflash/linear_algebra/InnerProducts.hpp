@@ -16,6 +16,7 @@
 #include <cstddef>
 
 #include <armadillo>
+#include "gpflash/core/PerformanceConstants.hpp"  // PERF_*
 #include "gpflash/core/Platform.hpp"              // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD_REDUCTION, GPFLASH_SIMD_CLONES
 #include "gpflash/linear_algebra/BlasLapack.hpp"  // gpflash::blas and gpflash::lapack
 

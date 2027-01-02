@@ -2,6 +2,7 @@
 
 import os
 import platform
+import warnings
 from typing import Any
 
 import numpy as np
@@ -18,6 +19,19 @@ _ENV_NAMES = (
     "MKL_NUM_THREADS",
     "VECLIB_MAXIMUM_THREADS",
 )
+
+
+def _warn_if_blas_threads_differ(n_blas_thread: int, n_thread: int) -> None:
+    """Warns where OpenBLAS runs threads of its own (0 of them otherwise) and their number is not GpFlash's."""
+    if n_blas_thread in (0, n_thread):
+        return
+    warnings.warn(
+        f"This build of GpFlash links an OpenBLAS that uses its own threads, {n_blas_thread}, not GpFlash's "
+        f"{n_thread}, which can make fits much slower. Set OPENBLAS_NUM_THREADS and OMP_NUM_THREADS to the same "
+        "number, or build GpFlash with an OpenBLAS that uses OpenMP.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
 
 
 def _count_usable_cpus() -> int | None:

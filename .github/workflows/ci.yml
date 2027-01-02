@@ -1,13 +1,13 @@
 # The C++ and Python tests, after every push to main, weekly (weekly.yml), and on request (workflow_dispatch):
 #
 # - Linux (GCC): every C++ test, with the clang-format and ruff checks and the MPI test.
-# - Linux (GCC), reduced: the same without the posterior cache or HDF5, with Armadillo's bounds checks, and with one
-#   version of each SIMD loop.
+# - Linux (GCC), reduced: the same without the posterior cache or HDF5, with one version of each SIMD loop, without
+#   GpFlash's debug checks, as a consumer compiles the headers, and with Armadillo's bounds checks.
 # - Linux (GCC), sanitizers: the same without the MPI test, stopping at a memory error or undefined behavior.
 # - macOS (Apple clang): the C++ tests, without the MPI test or the clang-format check.
-# - Python with BoTorch, Ax and scikit-learn (Linux): the package built from source with the botorch, ax and sklearn
-#   extras and scikit-optimize, so the tests of gpflash.torch, the BoTorch models, Ax, gpflash.sklearn and its use by
-#   scikit-optimize run, which the wheels skip.
+# - Python with the optional packages (Linux): the package built from source with the botorch, ax, sklearn and openmdao
+#   extras and scikit-optimize, so the tests of gpflash.torch, the BoTorch models, Ax, gpflash.sklearn, its use by
+#   scikit-optimize, and gpflash.openmdao run, which the wheels skip.
 name: CI
 
 on:
@@ -32,7 +32,10 @@ jobs:
             cmake_args: ""
           - name: Linux (GCC), reduced
             os: ubuntu-24.04
-            cmake_args: -DGPFLASH_USE_HDF5=OFF -DGPFLASH_ARMA_NO_DEBUG=OFF -DCMAKE_CXX_FLAGS=-DGPFLASH_NO_SIMD_CLONES
+            cmake_args: >-
+              -DGPFLASH_USE_HDF5=OFF -DGPFLASH_ARMA_NO_DEBUG=OFF -DGPFLASH_TEST_DEBUG_CHECKS=OFF
+              -DCMAKE_CXX_FLAGS=-DGPFLASH_NO_SIMD_CLONES
+              -DGPFLASH_PERFORMANCE_CONSTANTS_HEADER=include/gpflash/core/PerformanceConstantsDefault.hpp
           - name: Linux (GCC), sanitizers
             os: ubuntu-24.04
             cmake_args: -DGPFLASH_SANITIZE=ON -DGPFLASH_BUILD_MPI_TEST=OFF
@@ -85,7 +88,7 @@ jobs:
           python3 benchmarks/compare_benchmarks.py bench.txt bench.txt
 
   python_botorch:
-    name: Python with BoTorch, Ax and scikit-learn (Linux)
+    name: Python with the optional packages (Linux)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
@@ -99,12 +102,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake g++ libarmadillo-dev libopenblas-dev libhdf5-dev libnlopt-cxx-dev
 
-      # The CPU build of torch: a fraction of the default download, and the tests need no GPU.
+      # The CPU build of torch: a fraction of the default download, and the tests need no GPU. botorch and Ax are the
+      # versions of pyproject.toml's minimums, so a new release of theirs cannot fail a push; the weekly run takes the
+      # latest.
       # scikit-optimize only for the test of GpFlashRegressor in its Bayesian optimization; no extra requires it.
-      - name: Install the package with the botorch, ax and sklearn extras, and scikit-optimize
+      - name: Install the package with the botorch, ax, sklearn and openmdao extras, and scikit-optimize
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install ".[botorch,ax,sklearn,test]" scikit-optimize
+          pip install ".[botorch,ax,sklearn,openmdao,test]" scikit-optimize \
+              ${{ github.event_name != 'schedule' && 'botorch==0.18.1 ax-platform==1.3.1' || '' }}
 
+      # Every optional package is installed here, so a test skipped for a missing one fails.
       - name: Test
         run: pytest python/tests
+        env:
+          GPFLASH_TEST_REQUIRE_EXTRAS: "1"

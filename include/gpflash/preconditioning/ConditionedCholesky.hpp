@@ -20,7 +20,8 @@
 #include <cmath>
 
 #include "gpflash/core/Errors.hpp"                   // ErrorNumericalFailure, ErrorInvalidInput, check_enum_val
-#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, the OMP macros and constants, GPFLASH_CHECK
+#include "gpflash/core/PerformanceConstants.hpp"     // PERF_OMP_MIN_N_POINT, PERF_OMP_ROW_SUM_CHUNK
+#include "gpflash/core/Platform.hpp"                 // GPFLASH_RESTRICT, the OMP macros, GPFLASH_CHECK
 #include "gpflash/inputs/EigMaxUbMethod.hpp"         // EigMaxUbMethod
 #include "gpflash/linear_algebra/Cholesky.hpp"       // factorize_chol_inplace
 #include "gpflash/preconditioning/EtaTerms.hpp"      // EtaTerms

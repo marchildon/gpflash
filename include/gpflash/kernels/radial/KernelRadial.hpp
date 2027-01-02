@@ -38,7 +38,8 @@
 #include <random>       // std::mt19937_64
 #include <type_traits>  // std::false_type
 
-#include "gpflash/core/Platform.hpp"                  // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD, GPFLASH_SIMD_CLONES, PERF_*
+#include "gpflash/core/PerformanceConstants.hpp"      // PERF_GRAD_MIN_PAIR_PER_DIM
+#include "gpflash/core/Platform.hpp"                  // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD, GPFLASH_SIMD_CLONES
 #include "gpflash/core/RandomDraw.hpp"                // draw_gamma_val
 #include "gpflash/kernels/HpGradInputs.hpp"           // HpGradInputs
 #include "gpflash/kernels/KernelStationaryFGrad.hpp"  // KernelStationaryFGrad
@@ -163,6 +164,7 @@ struct RadialHrTerms {
 class KernelRadial : public KernelStationaryFGrad<RadialHrTerms> {
    public:
     bool is_symmetrizable() const final { return true; }
+    bool is_radial() const final { return true; }
 
     // A radial kernel runs no feature map, so the mirror acts on Ydot as it does on the inputs.
     arma::vec calc_feature_mirror_sign_vec(const arma::vec& mirror_sign_vec) const final { return mirror_sign_vec; }

@@ -255,7 +255,7 @@ bool test_sample_paths(const KernelId kernel_id) {
     const gpflash::PosteriorSamplePaths paths = posterior.make_sample_paths(n_path, /*seed=*/5);
     double val_err = 0.0, der_err = 0.0;
     for (int i_path = 0; i_path < n_path; ++i_path) {
-        const arma::uvec idx_path_vec(kNtrain, arma::fill::value(static_cast<arma::uword>(i_path)));
+        const arma::uvec idx_path_vec = arma::uvec(kNtrain).fill(static_cast<arma::uword>(i_path));
         const gpflash::SamplePathResult result =
                 paths.eval_paired(pair.listed_data.X_ndim_ntrain_mat, idx_path_vec, /*return_grad=*/true);
         val_err = std::max(val_err, arma::abs(result.path_val_vec - pair.listed_data.f_val_train_vec).max());
@@ -344,7 +344,7 @@ bool test_leading_lists() {
     // Every input, in another order.
     TrainingData every_data = pair.listed_data;
     every_data.idx_dim_w_der_vec = kDimOrder;
-    every_data.f_grad_train_nder_ntrainwder_mat = arma::mat(4, 6, arma::fill::value(0.3));
+    every_data.f_grad_train_nder_ntrainwder_mat = arma::mat(4, 6).fill(0.3);
     every_data.f_grad_train_nder_ntrainwder_mat.row(2) *= -2.0;
     every_data.sig2_f_grad = 0.1;
     TrainingData natural_data = every_data;

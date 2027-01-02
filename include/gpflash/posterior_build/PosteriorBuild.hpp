@@ -28,6 +28,7 @@
 #include "gpflash/assembly/KernelAssembly.hpp"                // KernelAssembly, build_kern_assembly
 #include "gpflash/assembly/SigmaMatrix.hpp"                   // build_sigma_corr_inplace
 #include "gpflash/core/Platform.hpp"                          // GPFLASH_CHECK
+#include "gpflash/core/ThreadLimit.hpp"                       // ScopedThreadLimit, calc_n_thread_train
 #include "gpflash/inputs/HpVal.hpp"                           // HpVal
 #include "gpflash/inputs/ModelOptions.hpp"                    // ModelOptions
 #include "gpflash/inputs/TrainingData.hpp"                    // TrainingData, the noise selectors, calc_noise_var_vec
@@ -236,7 +237,9 @@ inline cache::PosteriorContents build_posterior_precompute(
     // the Gram matrix the weights were solved against, O(n_train n_basis^2). Its back solve, Sigma^-1 Basis, is what
     // the joint posterior's gradient reads, O(n_train^2 n_basis) once here rather than per evaluation.
     post_precompute.L_mean_model_gram_mat_lower = mean::detail::calc_L_mean_model_gram_mat_lower(
-            chol_terms.lin_sol_L_Basis_nrow_nbasis_mat, chol_terms.mean_model_weights.mean_model_eta);
+            chol_terms.lin_sol_L_Basis_nrow_nbasis_mat,
+            model_opts.cond_max,
+            chol_terms.mean_model_weights.mean_model_eta);
     post_precompute.lin_sol_sigma_Basis_nrow_nbasis_mat = chol_terms.lin_sol_L_Basis_nrow_nbasis_mat;
     solve_chol_transpose_mat_inplace(L_Sigma_mat_lower, post_precompute.lin_sol_sigma_Basis_nrow_nbasis_mat);
     post_precompute.lin_sol_L_Basis_nrow_nbasis_mat = std::move(chol_terms.lin_sol_L_Basis_nrow_nbasis_mat);

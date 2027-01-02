@@ -17,7 +17,8 @@
 #include <cstddef>  // std::ptrdiff_t
 #include <vector>
 
-#include "gpflash/core/Platform.hpp"  // the OpenMP helpers
+#include "gpflash/core/PerformanceConstants.hpp"  // PERF_*
+#include "gpflash/core/Platform.hpp"              // the OpenMP helpers
 #include "gpflash/kernels/sum_of_products/BoundSumOfProducts.hpp"
 #include "gpflash/kernels/sum_of_products/PairRun.hpp"
 

@@ -72,7 +72,8 @@ With a prior on a searched block, the fit maximizes the log posterior of the hyp
 logarithm once, after checking the bounds in natural space; from there the search is in log space, and
 `MllOptzObjective` exponentiates per evaluation. `MultistartReport` exponentiates again, for display only.
 
-**The spread of the inputs.** With `OptzOptions::x_spread_method` or `x_scale_vec`, `search_space/XSpread.hpp` gives
+**The spread of the inputs.** With `OptzOptions::x_spread_method` (by default `Auto`, `resolve_x_spread_method`) or
+`x_scale_vec`, `search_space/XSpread.hpp` gives
 each input dimension a spread `s_d`, and the fit searches `hp_gamma_d` relative to it. The kernel reads the inputs only
 through `hp_gamma .* (x - x_center)`, so this is a fit on inputs divided by `s` without dividing them: `OptzRegion`
 reads the `hp_gamma` bounds and `init_val_vec` as multiples of `1 / s_d` and otherwise starts at `1 / s_d`,

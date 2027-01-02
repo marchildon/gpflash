@@ -44,12 +44,13 @@
 #include <string>
 #include <utility>  // std::move
 
-#include "gpflash/core/Errors.hpp"                          // ErrorInvalidInput, the checks
-#include "gpflash/core/Platform.hpp"                        // ScopedThreadLimit
-#include "gpflash/core/RandomDraw.hpp"                      // draw_std_normal_val, draw_uniform_val
-#include "gpflash/inputs/HpVal.hpp"                         // calc_hp_kern_extra_ptr
-#include "gpflash/inputs/KernMatRowLayout.hpp"              // KernMatRowLayout
-#include "gpflash/kernels/KernelBase.hpp"                   // kernel::KernelBase
+#include "gpflash/core/Errors.hpp"                // ErrorInvalidInput, the checks
+#include "gpflash/core/PerformanceConstants.hpp"  // PERF_OMP_POST_ENTRY_PER_THREAD
+#include "gpflash/core/RandomDraw.hpp"            // draw_std_normal_val, draw_uniform_val
+#include "gpflash/core/ThreadLimit.hpp"           // ScopedThreadLimit, calc_n_thread_post_batch, calc_n_thread_post_var
+#include "gpflash/inputs/HpVal.hpp"               // calc_hp_kern_extra_ptr
+#include "gpflash/inputs/KernMatRowLayout.hpp"    // KernMatRowLayout
+#include "gpflash/kernels/KernelBase.hpp"         // kernel::KernelBase
 #include "gpflash/linear_algebra/InnerProducts.hpp"         // calc_dot_prod_simd
 #include "gpflash/linear_algebra/ReservedCholFactor.hpp"    // the solves against the factor
 #include "gpflash/linear_algebra/VecLoops.hpp"              // add_scaled_inplace, multiply_inplace

@@ -176,7 +176,8 @@ void time_posterior(Benchmark& benchmark, const Problem& problem) {
             prefix + "/mean+var/1000q",
             prefix + "/all_grads/1q",
             prefix + "/all_grads/1000q",
-            prefix + "/joint/100q"};
+            prefix + "/joint/100q",
+            prefix + "/mean/8q"};
     // The posterior itself takes a while to build, so not for cases that will not run.
     if (std::none_of(case_names.begin(), case_names.end(), [&benchmark](const std::string& name) {
             return benchmark.is_wanted(name);
@@ -190,6 +191,7 @@ void time_posterior(Benchmark& benchmark, const Problem& problem) {
     const int n_dim = static_cast<int>(problem.train_data.X_ndim_ntrain_mat.n_rows);
     const arma::mat X_batch_mat = make_uniform_points(n_dim, 1000, 3);
     const arma::mat X_joint_mat = X_batch_mat.head_cols(100);
+    const arma::mat X_small_batch_mat = X_batch_mat.head_cols(8);
     const arma::vec x_vec = X_batch_mat.col(0);
 
     benchmark.time_case(case_names[0], [&build, &x_vec] { return build().eval(x_vec).mean_post_vec(0); });
@@ -207,6 +209,12 @@ void time_posterior(Benchmark& benchmark, const Problem& problem) {
     benchmark.time_case(case_names[7], [&posterior, &X_joint_mat] {
         return arma::accu(posterior.eval_joint_post(X_joint_mat).result().mean_ngrouppoint_ngroup_mat);
     });
+    // Too little work for several threads, which a BLAS may start all the same.
+    gpflash::PosteriorOptions mean_opts;
+    mean_opts.return_var = false;
+    benchmark.time_case(case_names[8], [&posterior, &X_small_batch_mat, &mean_opts] {
+        return arma::accu(posterior.eval(X_small_batch_mat, mean_opts).mean_post_vec);
+    });
 }
 
 void run_all(Benchmark& benchmark, const bool runs_large) {
@@ -214,6 +222,8 @@ void run_all(Benchmark& benchmark, const bool runs_large) {
         if (n_train < kLargeNTrain || runs_large) time_mll(benchmark, make_problem(kMatern52, n_train, 5, false));
     for (const KernelName& kernel_name : {kSqExp, kMatern32, kRatQuad, kPeriodic})
         time_mll(benchmark, make_problem(kernel_name, 500, 5, false));
+    // From 10 inputs on, hp_gamma's gradient is matrix products, which at 200 points are too small for several threads.
+    time_mll(benchmark, make_problem(kMatern52, 200, 10, false));
     time_mll(benchmark, make_problem(kMatern52, 500, 50, false));
     for (const KernelName& kernel_name : {kSqExp, kMatern52, kRatQuad, kPeriodic})
         time_mll(benchmark, make_problem(kernel_name, 100, 5, true));
@@ -223,6 +233,7 @@ void run_all(Benchmark& benchmark, const bool runs_large) {
     time_fit(benchmark, make_problem(kMatern52, 50, 5, true));
 
     time_posterior(benchmark, make_problem(kMatern52, 100, 5, false));
+    time_posterior(benchmark, make_problem(kMatern52, 200, 10, false));
     time_posterior(benchmark, make_problem(kMatern52, 500, 5, false));
     time_posterior(benchmark, make_problem(kMatern52, 2000, 5, false));
     if (runs_large) time_posterior(benchmark, make_problem(kMatern52, kLargeNTrain, 5, false));

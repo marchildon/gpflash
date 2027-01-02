@@ -26,13 +26,15 @@
 #include <algorithm>  // std::fill_n, std::max, std::min
 #include <armadillo>
 
-#include "gpflash/core/Errors.hpp"                          // the checks
-#include "gpflash/core/Platform.hpp"                        // GPFLASH_SIMD_CLONES, ScopedThreadLimit
-#include "gpflash/kernels/KernelBase.hpp"                   // kernel::KernelBase
-#include "gpflash/linear_algebra/BlasLapack.hpp"            // gpflash::blas
-#include "gpflash/linear_algebra/Cholesky.hpp"              // factorize_chol_inplace and its solves
-#include "gpflash/linear_algebra/InnerProducts.hpp"         // calc_dot_prod_simd
-#include "gpflash/linear_algebra/RecursiveInv.hpp"          // recursive_trtri_lower
+#include "gpflash/core/Errors.hpp"                   // the checks
+#include "gpflash/core/PerformanceConstants.hpp"     // PERF_*
+#include "gpflash/core/Platform.hpp"                 // GPFLASH_SIMD_CLONES
+#include "gpflash/core/ThreadLimit.hpp"              // ScopedThreadLimit, calc_n_thread_train, calc_n_thread_post_var
+#include "gpflash/kernels/KernelBase.hpp"            // kernel::KernelBase
+#include "gpflash/linear_algebra/BlasLapack.hpp"     // gpflash::blas
+#include "gpflash/linear_algebra/Cholesky.hpp"       // factorize_chol_inplace and its solves
+#include "gpflash/linear_algebra/InnerProducts.hpp"  // calc_dot_prod_simd
+#include "gpflash/linear_algebra/RecursiveInv.hpp"   // recursive_trtri_lower
 #include "gpflash/posterior_cache/PosteriorPrecompute.hpp"  // PosteriorPrecompute
 #include "gpflash/posterior_eval/PosteriorEval.hpp"         // calc_kern_diag_post_val_vec, calc_scaled_post_points_mat
 #include "gpflash/posterior_eval/PosteriorQuery.hpp"        // check_post_points, check_has_variance_data, the prior
@@ -59,11 +61,6 @@ struct PriorResult {
 };
 
 namespace detail {
-
-// Rows per chunk of the sum below, which keeps a chunk of the result in the first-level cache.
-constexpr arma::uword PERF_LOO_ROW_CHUNK = 128;
-// The largest order of a point's block of Sigma^-1 formed an entry at a time.
-constexpr arma::uword PERF_LOO_BLK_ENTRY_MAX = 5;
 
 // Adds the squares of x_ptr's entries idx_begin to idx_end - 1 to sum_ptr's.
 GPFLASH_SIMD_CLONES inline void add_squares_inplace(
@@ -141,7 +138,10 @@ inline LeaveOneOutResult calc_leave_one_out_precompute(
     const int n_train_w_der = kern_mat_row_layout.n_train_w_der;
     arma::cube P_cube(n_row_blk, n_row_blk, static_cast<arma::uword>(n_train_w_der), arma::fill::none);
     arma::vec sigma_inv_diag_vec(n_train, arma::fill::none);  // at the value rows of the points without derivatives
-#pragma omp parallel for schedule(guided) if (n_row >= static_cast <arma::uword>(PERF_OMP_MIN_N_POINT))
+    const int n_thread = (n_row >= static_cast<arma::uword>(PERF_OMP_MIN_N_POINT)) ? calc_n_thread_calling_blas() : 1;
+    // One thread per BLAS call, as in calc_mean_post_val_vec_in_blocks.
+    const ScopedThreadLimit thread_limit_blk(n_thread);
+#pragma omp parallel for schedule(guided) if (n_thread > 1) num_threads(n_thread)
     for (int i_train = 0; i_train < static_cast<int>(n_train); ++i_train) {
         const arma::uword idx_val_row = static_cast<arma::uword>(kern_mat_row_layout.idx_val_row(i_train));
         double* W_blk_ptr = W_mat_lower.colptr(idx_val_row) + idx_val_row;

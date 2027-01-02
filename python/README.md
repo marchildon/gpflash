@@ -10,8 +10,8 @@ analytic gradient, and its posterior gives:
 - conditioning on new observations, without a refit.
 
 `gpflash.torch` passes these gradients to torch's autograd, `gpflash.sklearn` makes GpFlash a scikit-learn regressor,
-and `gpflash.botorch` makes GpFlash a model for Bayesian optimization with BoTorch and Ax. Python bindings to the
-header-only C++ library [GpFlash](https://github.com/marchildon/gpflash).
+`gpflash.openmdao` an OpenMDAO surrogate model, and `gpflash.botorch` a model for Bayesian optimization with BoTorch and
+Ax. Python bindings to the header-only C++ library [GpFlash](https://github.com/marchildon/gpflash).
 
 ```
 pip install gpflash
@@ -193,6 +193,22 @@ mll_result = gpflash.eval_mll(train_data, hp_val_struct, gpflash.ModelOptions(),
 print(mll_result.mll, mll_result.mll_hp_grad_struct.d_mll_d_hp_gamma_vec)
 ```
 
+`eval_mll_with_metric_grad` adds the derivative with respect to the metric of the kernel's distance, for a search of
+your own over rotated and scaled inputs, `L` being lower triangular. Before the search, divide each input by its
+standard deviation, and multiply its gradients by it, so that `L = I` is a reasonable start:
+
+```python
+L_mat = np.array([[1.0, 0.0], [0.5, 2.0]])
+train_data.X_ntrain_ndim_mat = X_train_mat @ L_mat
+hp_val_struct.hp_gamma_vec = [1.0, 1.0]  # L_mat scales the inputs instead
+model_opts = gpflash.ModelOptions()
+model_opts.kmat_eig_max_ub_method = gpflash.EigMaxUbMethod.Trace
+
+mll_result = gpflash.eval_mll_with_metric_grad(train_data, hp_val_struct, model_opts)
+d_mll_d_metric_mat = mll_result.mll_hp_grad_struct.d_mll_d_metric_ndim_ndim_mat
+d_mll_d_L_mat = np.tril(2.0 * np.linalg.solve(L_mat.T, d_mll_d_metric_mat))
+```
+
 Numerical failures raise `gpflash.NumericalFailureError`, an `ArithmeticError`. The enums
 (`KernelId`, `OptzStopReason`, ...) are Python `enum.Enum` subclasses.
 
@@ -273,10 +289,9 @@ result = gp_minimize(
 - **Parameters:** `kernel`, a name, a `KernelId` or a `gpflash.KernelSpec`; `mean_model_degree`; `sig2_f_val`, the noise
   variance, `"estimate"` by default; `n_ind_optz`, the number of optimizations, more than 1 for a multistart fit, and
   `n_ind_optz_at_once`, how many of them run at once, for more memory; and `x_spread_method` (`"std_dev"`,
-  `"percentile_range"`, `"mad"` or `"none"`, the default) or
-  `x_scale_vec`, which search the length scales relative to each input's spread. scikit-optimize's `Optimizer` passes
-  a model its points unscaled, so set one for ranges far from unit size, such as `[0, 1e6]`. Priors, bounds and
-  symmetry are `GaussianProcess`'s, through `OptzOptions`, which cannot be pickled and so is not a parameter.
+  `"percentile_range"`, `"mad"`, `"none"` or `"auto"`, the default, which is `"std_dev"`) or
+  `x_scale_vec`, which search the length scales relative to each input's spread. Priors, bounds and symmetry are
+  `GaussianProcess`'s, through `OptzOptions`, which cannot be pickled and so is not a parameter.
 - **Predictions:** `predict` returns the mean, and with `return_std` its standard deviation or with `return_cov` the
   joint covariance, of the target function without the noise. `return_mean_grad` and `return_std_grad` add their
   gradients in the points, `(n_samples, n_features)` each, which scikit-optimize reads when it optimizes its
@@ -285,6 +300,37 @@ result = gp_minimize(
 - **The fitted model:** `gp_` is the `GaussianProcess`, for sample paths, leave-one-out and the rest; `mll_` is the
   fit's MLL. A pickled regressor keeps its data and hyperparameters and rebuilds the posterior when loaded, without
   the fit's record, `mll_optz_result()`.
+
+## OpenMDAO
+
+`pip install gpflash[openmdao]` adds `gpflash.openmdao.GpFlashSurrogate`, a surrogate model for
+[OpenMDAO](https://openmdao.org)'s `MetaModelUnStructuredComp`. It predicts the posterior mean and gives OpenMDAO the
+mean's exact gradient, so a gradient-based driver can optimize through it.
+
+```python
+import openmdao.api as om
+from gpflash.openmdao import GpFlashSurrogate
+
+comp = om.MetaModelUnStructuredComp(default_surrogate=GpFlashSurrogate())
+comp.add_input("x", np.zeros(2), training_data=X_train_mat)
+comp.add_output("f", 0.0, training_data=f_val_train_vec)
+
+prob = om.Problem()
+prob.model.add_subsystem("surrogate", comp, promotes=["*"])
+prob.setup()
+prob.set_val("x", [0.4, 0.6])
+prob.run_model()
+print(prob.get_val("f"), prob.compute_totals(of=["f"], wrt=["x"]))
+```
+
+- **Options:** `GpFlashRegressor`'s, except that `sig2_f_val`, the noise variance, is 0 by default, as for the data most
+  simulations give. With `eval_rmse=True`, OpenMDAO also keeps the posterior standard deviation, as the output's
+  `"rmse"` metadata.
+- **Gradient data:** `f_grad_train`, `(n_train, n_output, n_dim)`, or `(n_train, n_dim)` for a scalar output, and its
+  noise `sig2_f_grad`. OpenMDAO passes only values to a surrogate, so give the gradients to the output's own one:
+  `comp.add_output("f", 0.0, training_data=f_val_train_vec, surrogate=GpFlashSurrogate(f_grad_train=f_grad_train_mat))`.
+- **Several outputs** each get a fit of their own, as does each entry of an array output; `gp_list` has the fitted
+  `GaussianProcess` of each entry.
 
 ## BoTorch and Ax
 

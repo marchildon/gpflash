@@ -320,8 +320,9 @@ bool test_warm_start_is_clamped() {
     std::mt19937_64 rng(2);
     const gpflash::TrainingData train_data = make_train_data(rng, /*sig2_f_val=*/0.0);
     gpflash::OptzOptions optz_opts = make_optz_opts();
-    optz_opts.local_optz.max_evals = 1;                      // only the start is read
-    optz_opts.hp_val_init_struct.hp_gamma_vec = {1e9, 0.5};  // its first entry above hp_gamma.ub_vec
+    optz_opts.local_optz.max_evals = 1;                        // only the start is read
+    optz_opts.x_spread_method = gpflash::XSpreadMethod::None;  // so that the bounds are in the inputs' units
+    optz_opts.hp_val_init_struct.hp_gamma_vec = {1e9, 0.5};    // its first entry above hp_gamma.ub_vec
 
     const arma::vec bounded_ln_start_vec = gpflash::select_hp_with_max_mll(train_data, optz_opts).optz_region.start_vec;
     optz_opts.use_bounds = false;

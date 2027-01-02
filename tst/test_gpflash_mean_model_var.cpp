@@ -191,7 +191,8 @@ arma::mat calc_sigma_ref_mat(const MeanModelVarCase& test_case) {
 }
 
 // The universal Kriging covariance of X_post, from Sigma, Basis and the mean model nugget alone:
-//   sigma_k^2 K_pp - sigma_k^4 K_tp^T Sigma^-1 K_tp + U^T Zt^-1 U,  U = Basis_p^T - sigma_k^2 Basis^T Sigma^-1 K_tp
+//   sigma_k^2 K_pp - sigma_k^4 K_tp^T Sigma^-1 K_tp + U^T Zt^-1 U,  U = Q_p^T - sigma_k^2 Q^T Sigma^-1 K_tp
+// with Q = Basis R^-1 and Q_p = Basis_p R^-1, the basis the weights are solved in.
 arma::mat calc_cov_ref_mat(
         const MeanModelVarCase& test_case,
         const gpflash::GpPosterior& posterior,
@@ -203,15 +204,18 @@ arma::mat calc_cov_ref_mat(
     const double mean_model_eta = posterior.post_model_info().mean_model_eta;
     const arma::mat Sigma_inv_mat = arma::inv_sympd(calc_sigma_ref_mat(test_case));
     const arma::mat Basis_mat = calc_basis_ref_mat(X_train_mat, is_linear);
-    arma::mat Zt_mat = Basis_mat.t() * Sigma_inv_mat * Basis_mat;
+    const arma::mat Gram_mat = Basis_mat.t() * Sigma_inv_mat * Basis_mat;
+    const arma::mat R_inv_mat = gpflash_test::calc_mean_model_R_inv_ref_mat(Gram_mat);
+    arma::mat Zt_mat = R_inv_mat.t() * Gram_mat * R_inv_mat;
     Zt_mat.diag() *= 1.0 + mean_model_eta;
 
     const arma::mat K_tp_mat =
             gpflash_test::calc_kmat_ref(KernelId::SqExp, X_train_mat, X_ndim_npost_mat, hp_gamma_vec);
     const arma::mat K_pp_mat =
             gpflash_test::calc_kmat_ref(KernelId::SqExp, X_ndim_npost_mat, X_ndim_npost_mat, hp_gamma_vec);
-    const arma::mat U_mat =
-            calc_basis_ref_mat(X_ndim_npost_mat, is_linear).t() - hp_sig2_k * Basis_mat.t() * Sigma_inv_mat * K_tp_mat;
+    const arma::mat U_mat = R_inv_mat.t()
+            * (calc_basis_ref_mat(X_ndim_npost_mat, is_linear).t()
+               - hp_sig2_k * Basis_mat.t() * Sigma_inv_mat * K_tp_mat);
     return hp_sig2_k * K_pp_mat - hp_sig2_k * hp_sig2_k * K_tp_mat.t() * Sigma_inv_mat * K_tp_mat
             + U_mat.t() * arma::solve(Zt_mat, U_mat);
 }

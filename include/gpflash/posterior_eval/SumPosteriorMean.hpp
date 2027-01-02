@@ -13,7 +13,8 @@
 #include <cstddef>  // std::ptrdiff_t
 #include <vector>
 
-#include "gpflash/core/Platform.hpp"  // the OpenMP helpers
+#include "gpflash/core/Platform.hpp"     // the OpenMP helpers
+#include "gpflash/core/ThreadLimit.hpp"  // ScopedThreadLimit
 #include "gpflash/kernels/sum_of_products/BoundSumOfProducts.hpp"
 #include "gpflash/kernels/sum_of_products/PairRun.hpp"
 #include "gpflash/linear_algebra/InnerProducts.hpp"  // fill_mat_*_prod, calc_dot_prod_simd
@@ -247,6 +248,8 @@ inline arma::vec calc_sum_mean_post_val_vec(
     // mean_post_vec memory: IN the sums over the training points, OUT the means. The gradient's likewise.
     arma::vec mean_post_vec(n_post, arma::fill::zeros);
     if (has_grad) d_mean_post_d_x_post_ndim_npost_mat_out->zeros(X_ndim_npost_mat.n_rows, n_post);
+    // One thread per BLAS call, as in calc_mean_post_val_vec_in_blocks.
+    const ScopedThreadLimit thread_limit(blocks.n_thread);
 #pragma omp parallel for schedule(dynamic, 1) if (blocks.n_thread > 1) num_threads(blocks.n_thread)
     for (int i_block = 0; i_block < static_cast<int>(blocks.n_block); ++i_block) {
         const arma::uword idx_post_first = static_cast<arma::uword>(i_block) * blocks.n_post_block_max;

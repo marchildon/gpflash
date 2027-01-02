@@ -35,7 +35,7 @@
 
 #include "gpflash/assembly/SumKernelMatrix.hpp"             // find_sum_point_on_mirror_plane
 #include "gpflash/core/Errors.hpp"                          // ErrorInvalidInput, the checks
-#include "gpflash/core/Platform.hpp"                        // ScopedThreadLimit
+#include "gpflash/core/ThreadLimit.hpp"                     // ScopedThreadLimit, calc_n_thread_post_var
 #include "gpflash/inputs/HpVal.hpp"                         // calc_hp_kern_extra_ptr
 #include "gpflash/inputs/TrainingData.hpp"                  // TrainingData and its checks, has_f_grad_train
 #include "gpflash/kernels/KernelBase.hpp"                   // kernel::KernelBase

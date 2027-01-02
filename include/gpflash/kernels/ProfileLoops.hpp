@@ -25,6 +25,7 @@
 #include <algorithm>  // std::min
 #include <cstddef>    // std::ptrdiff_t
 
+#include "gpflash/core/PerformanceConstants.hpp"  // PERF_EXP_CHUNK_LEN
 #include "gpflash/core/Platform.hpp"              // GPFLASH_RESTRICT, GPFLASH_OMP_SIMD(_REDUCTION), GPFLASH_SIMD_CLONES
 #include "gpflash/linear_algebra/VectorMath.hpp"  // fill_exp
 
